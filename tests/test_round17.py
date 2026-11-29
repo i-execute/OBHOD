@@ -159,7 +159,17 @@ def test_round17_tui_inline_disabled_warning_text_and_check(tmp_path: Path, caps
     assert ok is False
     assert expected in err
     assert err.isascii()
-    assert "\033[1;31m" in err
+    assert "\033[" not in err
+
+
+def test_round17_terminal_alerts_follow_the_cold_palette(monkeypatch: pytest.MonkeyPatch) -> None:
+    from BOT.app import terminal_alert
+
+    monkeypatch.setenv("OBHOD_FORCE_COLOR", "1")
+    warning = terminal_alert("warning", "warn")
+    failure = terminal_alert("failure", "bad")
+    assert warning == "\033[1;38;2;124;146;224mwarning\033[0m"
+    assert failure == "\033[1;38;2;88;98;196mfailure\033[0m"
 
 
 def test_round17_auto_protect_updates_identity_without_changing_the_freeturn_firewall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

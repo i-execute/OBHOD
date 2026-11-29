@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.request
 from pathlib import Path
 
@@ -48,15 +49,16 @@ def probe_bot_inline(token: str, timeout: float = 5.0) -> tuple[bool, bool | Non
     uname = str(result.get("username") or "")
     supports = result.get("supports_inline_queries")
     return True, (bool(supports) if isinstance(supports, bool) else None), uname
-MIN_WIDTH = 44
+MIN_WIDTH = 24
 ESC_TIMEOUT = 0.15
 SEQ_TIMEOUT = 0.25
 CRLF_TIMEOUT = 0.015
 SECRET_ENV = ("BOT_TOKEN", "API_HASH")
 TOKEN_RE = re.compile(r"^[0-9]{5,}:[A-Za-z0-9_-]{30,}$")
 HASH_RE = re.compile(r"^[0-9a-fA-F]{32}$")
-ANSI_RE = re.compile("\033\\[[0-9;?]*[A-Za-z]")
-SGR_PART_RE = re.compile("(\033\\[[0-9;?]*[A-Za-z])")
+ANSI_RE = re.compile("\033\\[[0-?]*[ -/]*[@-~]")
+SGR_PART_RE = re.compile("(\033\\[[0-9;?]*m)")
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 
 def glyph(code: str) -> str:
@@ -98,32 +100,57 @@ class g:
     dots = glyph("2026")
 
 
+class palette:
+    bg_darkest = (12, 18, 48)
+    bg_dark = (28, 36, 92)
+    blue = (52, 64, 148)
+    accent = (88, 98, 196)
+    periwinkle = (124, 146, 224)
+    ice = (160, 198, 238)
+    lavender = (214, 224, 250)
+    white = (242, 246, 255)
+    eyes = (150, 152, 170)
+    neon = (96, 176, 255)
+    metal = (90, 102, 134)
+
+
+def fg(value: tuple[int, int, int]) -> str:
+    return "38;2;%d;%d;%d" % value
+
+
+def bg(value: tuple[int, int, int]) -> str:
+    return "48;2;%d;%d;%d" % value
+
+
 class theme:
     reset = "\033[0m"
     bold = "1"
     dim = "2"
-    frame = "38;5;68"
-    frame_active = "38;5;111"
-    frame_dim = "38;5;239"
-    title = "1;38;5;81"
-    subtitle = "38;5;153"
-    accent = "38;5;45"
-    good = "38;5;48"
-    warn = "38;5;214"
-    bad = "38;5;203"
-    muted = "38;5;244"
-    subtle = "38;5;240"
-    text = "38;5;253"
-    bright = "1;38;5;255"
-    chip = "48;5;236;38;5;252"
-    keycap = "1;48;5;238;38;5;159"
-    badge_ok = "1;48;5;22;38;5;120"
-    badge_warn = "1;48;5;58;38;5;221"
-    badge_bad = "1;48;5;52;38;5;217"
-    badge_info = "1;48;5;24;38;5;159"
-    row_focus = "48;5;235"
-    key = "38;5;117"
-    cursor = "1;38;5;45"
+    surface = bg(palette.bg_darkest)
+    surface_active = bg(palette.bg_dark)
+    surface_soft = bg(palette.blue)
+    frame = fg(palette.periwinkle)
+    frame_active = fg(palette.neon)
+    frame_dim = fg(palette.blue)
+    title = "1;" + fg(palette.white)
+    subtitle = fg(palette.ice)
+    accent = fg(palette.neon)
+    good = fg(palette.ice)
+    warn = fg(palette.periwinkle)
+    bad = fg(palette.accent)
+    muted = fg(palette.eyes)
+    subtle = fg(palette.metal)
+    text = fg(palette.lavender)
+    bright = "1;" + fg(palette.white)
+    chip = "1;" + bg(palette.bg_dark) + ";" + fg(palette.ice)
+    keycap = "1;" + bg(palette.blue) + ";" + fg(palette.white)
+    badge_ok = "1;" + bg(palette.bg_dark) + ";" + fg(palette.ice)
+    badge_warn = "1;" + bg(palette.blue) + ";" + fg(palette.lavender)
+    badge_bad = "1;" + bg(palette.accent) + ";" + fg(palette.white)
+    badge_info = "1;" + bg(palette.bg_dark) + ";" + fg(palette.neon)
+    row_focus = bg(palette.bg_dark)
+    key = fg(palette.periwinkle)
+    cursor = "1;" + fg(palette.neon)
 
 
 def color_enabled() -> bool:
@@ -209,8 +236,28 @@ def pill(label: str, style: str = theme.badge_info) -> str:
     return paint(" " + label + " ", style)
 
 
+def cell_width(char: str) -> int:
+    if not char or unicodedata.combining(char) or unicodedata.category(char) in {"Cf", "Mn", "Me"}:
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
+
+
+def terminal_text(value: object) -> str:
+    parts = SGR_PART_RE.split(str(value))
+    clean: list[str] = []
+    for part in parts:
+        if not part:
+            continue
+        if SGR_PART_RE.fullmatch(part):
+            clean.append(part)
+        else:
+            clean.append(CONTROL_RE.sub("", ANSI_RE.sub("", part)))
+    return "".join(clean)
+
+
 def vlen(text: str) -> int:
-    return len(ANSI_RE.sub("", str(text)))
+    plain = CONTROL_RE.sub("", ANSI_RE.sub("", str(text)))
+    return sum(cell_width(char) for char in plain)
 
 
 def term_size() -> tuple[int, int]:
@@ -240,47 +287,61 @@ def term_size() -> tuple[int, int]:
 
 def width() -> int:
     columns, _rows = term_size()
-    return max(MIN_WIDTH, min(columns - 2, MAX_WIDTH))
+    return max(MIN_WIDTH, min(max(1, columns - 2), MAX_WIDTH))
 
 
 def clip(text: str, limit: int) -> str:
-    raw = str(text)
+    raw = terminal_text(text)
     if limit <= 0:
         return ""
-    plain = ANSI_RE.sub("", raw)
-    if len(plain) <= limit:
+    if vlen(raw) <= limit:
         return raw
-    if limit == 1:
+    dots_width = vlen(g.dots)
+    if limit <= dots_width:
         return g.dots
-    target = limit - 1
+    target = limit - dots_width
     parts = SGR_PART_RE.split(raw)
     out: list[str] = []
     seen = 0
     saw_ansi = False
+    done = False
     for part in parts:
-        if not part:
+        if not part or done:
             continue
         if SGR_PART_RE.fullmatch(part):
             out.append(part)
             saw_ansi = True
             continue
-        remain = target - seen
-        if remain <= 0:
-            break
-        take = part[:remain]
-        out.append(take)
-        seen += len(take)
-        if seen >= target:
-            break
+        for char in part:
+            char_width = cell_width(char)
+            if seen + char_width > target:
+                done = True
+                break
+            out.append(char)
+            seen += char_width
     out.append(g.dots)
     if saw_ansi:
         out.append(theme.reset)
     return "".join(out)
 
 
+def cut_cells(text: str, limit: int) -> tuple[str, str]:
+    if limit <= 0:
+        return "", str(text)
+    raw = str(text)
+    used = 0
+    index = 0
+    for index, char in enumerate(raw):
+        char_width = cell_width(char)
+        if used + char_width > limit:
+            return raw[:index], raw[index:]
+        used += char_width
+    return raw, ""
+
+
 def wrap(text: str, limit: int) -> list[str]:
     limit = max(8, limit)
-    words = str(text).split(" ")
+    words = terminal_text(text).split(" ")
     lines: list[str] = []
     current = ""
     for word in words:
@@ -291,12 +352,14 @@ def wrap(text: str, limit: int) -> list[str]:
         if current:
             lines.append(current)
         plain = ANSI_RE.sub("", word)
-        if len(plain) <= limit:
+        if vlen(plain) <= limit:
             current = word
             continue
-        while len(plain) > limit:
-            lines.append(plain[:limit])
-            plain = plain[limit:]
+        while vlen(plain) > limit:
+            piece, plain = cut_cells(plain, limit)
+            if not piece:
+                break
+            lines.append(piece)
         current = plain
     if current:
         lines.append(current)
@@ -328,6 +391,13 @@ def flush(text: str) -> None:
     sys.stdout.flush()
 
 
+def backdrop(text: str, style: str = theme.surface) -> str:
+    if not COLOR or not style:
+        return str(text)
+    prefix = "\033[%sm" % style
+    return prefix + str(text).replace(theme.reset, theme.reset + prefix) + theme.reset
+
+
 def frame_top(title: str, limit: int, tone: str = theme.frame, right_note: str = "") -> str:
     right_part = ""
     reserve = 6
@@ -338,27 +408,28 @@ def frame_top(title: str, limit: int, tone: str = theme.frame, right_note: str =
     label = clip(title, max(6, limit - reserve))
     left_body = paint(g.h, tone) + " " + (label if "\033[" in label else paint(label, theme.title)) + " "
     rest = limit - 2 - vlen(left_body) - vlen(right_part)
-    return paint(g.tl, tone) + left_body + paint(g.h * max(0, rest), tone) + right_part + paint(g.tr, tone)
+    body = left_body + paint(g.h * max(0, rest), tone) + right_part
+    return paint(g.tl, tone) + backdrop(body) + paint(g.tr, tone)
 
 
 def frame_rule(limit: int, tone: str = theme.frame, dashed: bool = True) -> str:
     fill = g.dash if dashed else g.h
     mid_tone = theme.frame_dim if dashed else tone
-    return paint(g.ml, tone) + paint(fill * max(0, limit - 2), mid_tone) + paint(g.mr, tone)
+    body = paint(fill * max(0, limit - 2), mid_tone)
+    return paint(g.ml, tone) + backdrop(body) + paint(g.mr, tone)
 
 
 def frame_bottom(limit: int, tone: str = theme.frame) -> str:
-    return paint(g.bl + g.h * max(0, limit - 2) + g.br, tone)
+    body = paint(g.h * max(0, limit - 2), tone)
+    return paint(g.bl, tone) + backdrop(body) + paint(g.br, tone)
 
 
-def frame_line(body: str, limit: int, tone: str = theme.frame, bg: str = "") -> str:
+def frame_line(body: str, limit: int, tone: str = theme.frame, bg: str = theme.surface) -> str:
     inner = max(4, limit - 4)
     clipped = clip(body, inner)
     spaces = " " * max(0, inner - vlen(clipped))
-    cell = clipped + spaces
-    if bg and COLOR:
-        cell = "\033[%sm" % bg + cell.replace(theme.reset, theme.reset + "\033[%sm" % bg) + theme.reset
-    return paint(g.v, tone) + " " + cell + " " + paint(g.v, tone)
+    cell = clipped + (theme.reset if COLOR else "") + spaces
+    return paint(g.v, tone) + " " + backdrop(cell, bg) + " " + paint(g.v, tone)
 
 
 def frame_lines(body: str, limit: int, tone: str = theme.frame) -> list[str]:
@@ -863,7 +934,7 @@ class Menu:
             if focused and not chosen:
                 suffix += "  " + paint("[Space]", theme.accent)
             row_body = pointer + " " + radio + "  " + label + suffix
-            lines.append(frame_line(row_body, limit, tone, bg=theme.row_focus if focused else ""))
+            lines.append(frame_line(row_body, limit, tone, bg=theme.row_focus if focused else theme.surface))
         current = self.items[self.index] if self.items else None
         if current and current.description:
             lines.append(frame_line("", limit, tone))
@@ -901,10 +972,12 @@ class Menu:
         return [frame_top(self.title, limit, tone, self.step_note), frame_line(body, limit, tone), frame_bottom(limit, tone)]
 
     def ask(self, default: int = 0) -> int:
+        if not self.items:
+            return -1
         self.index = max(0, min(default, len(self.items) - 1))
         self.selected = self.index
         stream = tty_stream()
-        if stream is None or not COLOR or not has_tty():
+        if stream is None or not has_tty():
             return self.fallback(default)
         fd = stream.fileno()
         if not fd_is_tty(fd):
@@ -990,7 +1063,7 @@ class CheckMenu:
                 box = paint("[ ]", theme.muted)
             label = paint(item.label, theme.bright if focused else (theme.text if item.checked else theme.muted))
             tail = "  " + pill(item.badge_text, theme.badge_info if item.checked else theme.chip) if item.badge_text else ""
-            lines.append(frame_line(pointer + " " + box + "  " + label + tail, limit, tone, bg=theme.row_focus if focused else ""))
+            lines.append(frame_line(pointer + " " + box + "  " + label + tail, limit, tone, bg=theme.row_focus if focused else theme.surface))
         if self.items:
             cur = self.items[self.index]
             lines.append(frame_line("", limit, tone))
@@ -1032,8 +1105,10 @@ class CheckMenu:
         ]
 
     def ask(self) -> dict[str, bool] | None:
+        if not self.items:
+            return {}
         stream = tty_stream()
-        if stream is None or not COLOR or not has_tty() or not fd_is_tty(stream.fileno()):
+        if stream is None or not has_tty() or not fd_is_tty(stream.fileno()):
             return {item.key: item.checked for item in self.items}
         fd = stream.fileno()
         custom_read = read_key is not _DEFAULT_READ_KEY
@@ -1081,11 +1156,14 @@ class Field:
         self.error = ""
 
     def shown(self) -> str:
-        if not self.value:
+        value = CONTROL_RE.sub("", ANSI_RE.sub("", self.value))
+        if not value:
             return paint("not set", theme.muted)
-        return paint(mask_secret(self.name, self.value) if self.secret else self.value, theme.text)
+        return paint(mask_secret(self.name, value) if self.secret else value, theme.text)
 
     def check(self) -> str:
+        if CONTROL_RE.search(self.value) or ANSI_RE.search(self.value) or "=" in self.value:
+            return "contains a forbidden character"
         if self.name == "BOT_TOKEN" and not TOKEN_RE.match(self.value):
             return "must look like 123456:ABC-DEF"
         if self.name == "API_ID" and not (self.value.isdigit() and int(self.value) > 0):
@@ -1098,9 +1176,6 @@ class Field:
             return "must be an absolute path starting with /"
         if self.name == "PYTHON" and not self.value.strip():
             return "cannot be empty"
-        for char in "\n\r\x00=":
-            if char in self.value:
-                return "contains a forbidden character"
         return ""
 
 
@@ -1114,13 +1189,14 @@ class FieldEditor:
         self.index = 0
         self.editing = False
         self.draft = ""
+        self.draft_dirty = False
         self.banner_error = ""
 
     def _edit_preview(self, field: Field) -> str:
         if not self.draft:
             return paint("_", theme.accent, theme.bold)
         if field.secret:
-            visible = self.draft[:6] + ("*" * max(0, len(self.draft) - 6))
+            visible = g.bullet * min(24, len(self.draft)) + (g.dots if len(self.draft) > 24 else "")
             return paint(visible, theme.accent) + paint("_", theme.bright)
         return paint(self.draft, theme.accent) + paint("_", theme.bright)
 
@@ -1154,7 +1230,7 @@ class FieldEditor:
                 val = field.shown()
                 if focused:
                     val += "  " + paint("[Space]" if limit < 62 else "[Space to edit]", theme.accent)
-            lines.append(frame_line(pointer + " " + status + " " + lbl + " " + val, limit, tone, bg=theme.row_focus if focused else ""))
+            lines.append(frame_line(pointer + " " + status + " " + lbl + " " + val, limit, tone, bg=theme.row_focus if focused else theme.surface))
         cur = self.fields[self.index]
         lines.append(frame_line("", limit, tone))
         lines.append(frame_rule(limit, tone, dashed=True))
@@ -1206,6 +1282,8 @@ class FieldEditor:
         return rows
 
     def ask(self) -> bool:
+        if not self.fields:
+            return True
         stream = tty_stream()
         if stream is None or not has_tty() or not fd_is_tty(stream.fileno()):
             if not self.validate_all:
@@ -1227,34 +1305,42 @@ class FieldEditor:
                 cur = self.fields[self.index]
                 if self.editing:
                     if key == "enter":
-                        if self.draft.strip():
+                        if self.draft_dirty:
                             cur.value = self.draft.strip()
                         cur.error = cur.check() if self.validate_all else ""
                         self.banner_error = ("%s: %s" % (cur.label, cur.error)) if cur.error else ""
                         self.editing = False
+                        self.draft_dirty = False
                         hide_cursor()
                     elif key in ("esc", "eof"):
                         self.editing = False
+                        self.draft_dirty = False
                         self.banner_error = ""
                         hide_cursor()
                     elif key == "backspace":
                         self.draft = self.draft[:-1]
+                        self.draft_dirty = True
                     elif key == "ctrl_u":
                         self.draft = ""
+                        self.draft_dirty = True
                     elif key == "ctrl_w":
                         self.draft = self.draft.rstrip()
                         pos = self.draft.rfind(" ")
                         self.draft = self.draft[: pos + 1] if pos >= 0 else ""
+                        self.draft_dirty = True
                     elif key == "tab" and cur.choices:
                         if self.draft in cur.choices:
                             nxt = (cur.choices.index(self.draft) + 1) % len(cur.choices)
                             self.draft = cur.choices[nxt]
                         else:
                             self.draft = cur.choices[0]
+                        self.draft_dirty = True
                     elif key == "space":
                         self.draft += " "
+                        self.draft_dirty = True
                     elif len(key) == 1 and key.isprintable():
                         self.draft += key
+                        self.draft_dirty = True
                         while reader is not None and reader.buf:
                             nxt_byte = reader.buf[0]
                             if 0x20 <= nxt_byte <= 0x7E:
@@ -1263,6 +1349,7 @@ class FieldEditor:
                                     self.draft += " "
                                 elif len(ch) == 1 and ch.isprintable():
                                     self.draft += ch
+                                self.draft_dirty = True
                                 continue
                             break
                     box.render(self._draw_lines())
@@ -1283,6 +1370,7 @@ class FieldEditor:
                 elif key == "space":
                     self.editing = True
                     self.draft = "" if cur.secret else cur.value
+                    self.draft_dirty = False
                     self.banner_error = ""
                     show_cursor()
                 elif key == "enter":
@@ -1297,6 +1385,7 @@ class FieldEditor:
                         if not target.value:
                             self.editing = True
                             self.draft = ""
+                            self.draft_dirty = False
                             self.banner_error = "%s is required, type it and press Enter" % target.label
                             show_cursor()
                         else:
@@ -1845,13 +1934,12 @@ class Setup:
         alive, supports, uname = probe_bot_inline(token)
         if alive and supports is False:
             handle = ("@" + uname) if uname else "@your_bot"
-            red_line = "\033[1;31m" + INLINE_WARN_TEXT + "\033[0m"
             rows = [
                 mark(BAD) + " " + paint(INLINE_WARN_TEXT, theme.bad, theme.bold),
                 paint("BotFather -> /setinline -> " + handle, theme.warn, theme.bold),
             ]
             panel("inline warning", rows, width(), theme.bad)
-            write("  " + red_line)
+            write("  " + paint(INLINE_WARN_TEXT, theme.bad, theme.bold))
 
     def read_credentials(self) -> bool:
         if self.action not in ("install", "reinstall"):

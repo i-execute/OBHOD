@@ -87,6 +87,17 @@ NOTIFY_IPSCAN_TIMEOUT = 8.0
 TOAST_TIMEOUT = 6.0
 ACTION_TIMEOUT = 240.0
 JOB_CACHE = 64
+TERMINAL_ALERT_TONES = {
+    "warn": "124;146;224",
+    "bad": "88;98;196",
+}
+
+
+def terminal_alert(message: object, tone: str) -> str:
+    text = str(message)
+    enabled = os.environ.get("OBHOD_FORCE_COLOR") == "1" or (sys.stderr.isatty() and not os.environ.get("NO_COLOR"))
+    rgb = TERMINAL_ALERT_TONES.get(tone, TERMINAL_ALERT_TONES["warn"])
+    return "\033[1;38;2;%sm%s\033[0m" % (rgb, text) if enabled else text
 CLICK_QUIET = 2.0
 ACTION_LOCK_QUIET = 5.0
 
@@ -930,14 +941,14 @@ class Bot:
             self.serverless_status = await asyncio.to_thread(serverless.check_app, bot_id)
             if self.serverless_status.get("status") == "missing":
                 banner = i18n.t("TUI_SERVERLESS_WARN", "en", app_id=bot_id)
-                print("\033[1;33m%s\033[0m" % banner, file=sys.stderr, flush=True)
+                print(terminal_alert(banner, "warn"), file=sys.stderr, flush=True)
                 log.warning("%s", banner)
         supports = me.get("supports_inline_queries")
         if supports is None and "bot_inline_placeholder" in me:
             supports = me.get("bot_inline_placeholder") is not None
         if supports is False:
             banner = i18n.t("TUI_INLINE_WARN", "en")
-            print("\033[1;31m%s\033[0m" % banner, file=sys.stderr, flush=True)
+            print(terminal_alert(banner, "bad"), file=sys.stderr, flush=True)
             log.warning("%s", banner)
             self.inline_enabled = False
             return False
