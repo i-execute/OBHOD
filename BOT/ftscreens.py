@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import i18n, traffic
-from .freeturn import FtClient, FtConfig, FtShare, FtState
+from .freeturn import FtClient, FtConfig, FtShare, FtState, valid_name
 from .ui import (
     bold,
     bullet_list,
@@ -12,6 +12,7 @@ from .ui import (
     button_cell,
     code,
     details,
+    esc,
     input_row,
     fitted,
     long_block,
@@ -25,6 +26,25 @@ from .ui import (
 )
 
 MAX_CLIENT_BUTTONS = 6
+CLIENT_INLINE_VALUE_LIMIT = 400
+CLIENT_PAYLOAD_LIMIT = 2200
+
+
+def _payload_chunks(value: str, limit: int = CLIENT_PAYLOAD_LIMIT) -> list[str]:
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for char in str(value or ""):
+        width = len(esc(char))
+        if current and size + width > limit:
+            chunks.append("".join(current))
+            current = []
+            size = 0
+        current.append(char)
+        size += width
+    if current:
+        chunks.append("".join(current))
+    return chunks or [""]
 
 
 @dataclass
@@ -122,14 +142,23 @@ def home(view: FtView) -> Any:
     blocks.append(table([("calls", t("VKCALLS_TITLE"), code(vk_status))], (t("UI_FIELD"), t("UI_VALUE"))))
     if state.installed:
         buttons = [
-            row(button(t("FT_BTN_SHARE"), "ft:share", icon="gift"), button(t("FT_BTN_CLIENTS"), "ft:clients", icon="users")),
-            row(button(t("FT_BTN_PLAN"), "ft:plan", icon="settings"), button(t("FT_BTN_RESTART"), "ft:restart", icon="restart"), button(t("FT_BTN_STOP"), "ft:stop", icon="stop")),
+            row(
+                button(t("FT_BTN_SHARE"), "ft:share", icon="gift"),
+                button(t("FT_BTN_CLIENTS"), "ft:clients", icon="users"),
+                button(t("FT_BTN_TRAFFIC"), "ft:tr", icon="chart"),
+            ),
+            row(
+                button(t("FT_BTN_PLAN"), "ft:plan", icon="settings"),
+                button(t("FT_BTN_STATUS"), "ft:check", icon="refresh"),
+                button(t("FT_FW_TITLE"), "ft:fw", icon="shield"),
+            ),
+            row(button(t("FT_BTN_RESTART"), "ft:restart", icon="restart"), button(t("FT_BTN_STOP"), "ft:stop", icon="stop")),
             row(button(t("FT_BTN_LOGS"), "ft:logs", icon="logs"), button(t("FT_BTN_UNINSTALL"), "ft:un", icon="delete")),
         ]
     else:
         buttons = [
             row(button(t("FT_BTN_INSTALL"), "ft:apply", icon="ok"), button(t("FT_BTN_PLAN"), "ft:plan", icon="settings")),
-            row(button(t("FT_BTN_CHECK"), "ft:check", icon="refresh")),
+            row(button(t("FT_BTN_STATUS"), "ft:check", icon="refresh")),
         ]
     buttons.append(back_row("nav:home", view.lang))
     return screen(t("FT_TITLE"), t("FT_SUBTITLE"), blocks, buttons, icon="tunnel")
@@ -263,15 +292,19 @@ def clients_screen(view: FtView) -> Any:
         for item in view.page_rows():
             usage = view.usage_of(item.name)
             kind = t("FT_CLIENTS_OWNER") if item.owner else t("FT_CLIENTS_GUEST")
+            action = button_cell(button(t("FT_BTN_CLIENT_DETAILS"), "ft:cl:%s" % item.name, icon="user")) if valid_name(item.name) else ""
             rows.append(
                 (
                     "user",
                     item.name,
                     "%s %s %s" % (kind, usage_line(usage, view.lang), tone(usage, view.lang)),
-                    button_cell(button(t("UI_OPEN"), "ft:cl:%s" % item.name, icon="user")),
+                    action,
                 )
             )
-        blocks.append(table(rows, (t("FT_CLIENTS_TITLE"), t("FT_CLIENTS_SUBTITLE"), t("UI_ACTION"))))
+        if rows:
+            blocks.append(table(rows, (t("FT_CLIENTS_TITLE"), t("FT_CLIENTS_SUBTITLE"), t("UI_ACTION"))))
+        else:
+            blocks.append(quote(muted(t("FT_CLIENTS_EMPTY"))))
         total = view.totals or {}
         if total:
             blocks.append(
@@ -290,24 +323,33 @@ def clients_screen(view: FtView) -> Any:
     if view.traffic_error:
         blocks.append(quote(muted(view.traffic_error)))
     buttons = [input_row(t("FT_BTN_CLIENT_ADD"), "ft_client", "-", view.lang)]
-    buttons.append(row(button(t("FT_BTN_REFRESH"), "ft:clients:%d" % (view.page + 1), icon="users"), button(t("FT_BTN_TRAFFIC"), "ft:tr:%d" % (view.page + 1), icon="chart")))
+    buttons.append(
+        row(
+            button(t("FT_BTN_REFRESH_CLIENTS"), "ft:clients:%d" % (view.page + 1), icon="users"),
+            button(t("FT_BTN_TRAFFIC"), "ft:tr:%d" % (view.page + 1), icon="chart"),
+            button(t("FT_BTN_SHARE"), "ft:share", icon="gift"),
+        )
+    )
     buttons.extend(pager(view, t, "ft:clients"))
     buttons.append(back_row("ft:home", view.lang))
     return screen(t("FT_CLIENTS_TITLE"), t("FT_CLIENTS_SUBTITLE"), blocks, buttons, icon="users")
 
 
 def client_screen(view: FtView, name: str) -> Any:
+    clean = str(name or "").strip()
+    if not valid_name(clean):
+        return clients_screen(view)
     t = view.tr()
     blocks = banner(view, t)
-    client = next((item for item in view.clients if item.name == name), None)
-    usage = view.usage_of(name)
+    client = next((item for item in view.clients if item.name == clean), None)
+    usage = view.usage_of(clean)
     pairs = [
         ("user", t("FT_CLIENTS_SUBTITLE"), code(t("FT_CLIENTS_OWNER") if client is not None and client.owner else t("FT_CLIENTS_GUEST"))),
         ("world", t("FT_CLIENTS_IP"), code(client.ip if client is not None and client.ip else "-")),
         ("clock", t("FT_CLIENTS_HANDSHAKE"), code(client.handshake if client is not None and client.handshake else t("FT_CLIENTS_NEVER"))),
         ("chart", t("FT_TRAFFIC_TOTAL"), code(traffic.human(usage.total if usage else 0))),
     ]
-    blocks.append(table(pairs, (t("FT_CLIENT_TITLE", name=name), t("UI_VALUE"))))
+    blocks.append(table(pairs, (t("FT_CLIENT_TITLE", name=clean), t("UI_VALUE"))))
     traffic_pairs = [
         ("save", t("FT_TRAFFIC_RX"), code(traffic.human(usage.rx if usage else 0))),
         ("link", t("FT_TRAFFIC_TX"), code(traffic.human(usage.tx if usage else 0))),
@@ -323,23 +365,80 @@ def client_screen(view: FtView, name: str) -> Any:
         blocks.append(quote(muted(view.traffic_error)))
     buttons = []
     if view.link:
-        link_button, link_block = fitted(t("FT_BTN_LINK"), view.link, view.lang)
+        link_button = ""
+        if len(esc(view.link)) <= CLIENT_INLINE_VALUE_LIMIT:
+            link_button, _link_block = fitted(t("FT_BTN_LINK"), view.link, view.lang)
         if link_button:
             buttons.append(link_button)
         else:
-            blocks.append(link_block)
+            buttons.append(row(button(t("FT_BTN_OPEN_LINK"), "ft:cl:%s:link" % clean, icon="link")))
     if view.conf:
-        blocks.append(long_block(t("FT_BTN_CONF"), view.conf))
+        if len(esc(view.conf)) <= CLIENT_INLINE_VALUE_LIMIT:
+            blocks.append(long_block(t("FT_BTN_CONF"), view.conf, limit=CLIENT_INLINE_VALUE_LIMIT))
+        else:
+            buttons.append(row(button(t("FT_BTN_OPEN_CONF"), "ft:cl:%s:conf" % clean, icon="docs")))
     if view.vk_join_link:
-        blocks.append(long_block(t("VKCALLS_CONFIG_LINK"), view.vk_join_link))
-        buttons.append(row(url_button(t("VKCALLS_JOIN"), view.vk_join_link, icon="calls")))
-    buttons.append(row(button(t("FT_BTN_REFRESH_TRAFFIC"), "ft:cl:%s:t" % name, icon="refresh")))
-    if name == "owner" or (client is not None and client.owner):
+        if len(esc(view.vk_join_link)) <= CLIENT_INLINE_VALUE_LIMIT:
+            buttons.append(row(url_button(t("VKCALLS_JOIN"), view.vk_join_link, icon="calls")))
+        else:
+            buttons.append(row(button(t("VKCALLS_JOIN"), "ft:cl:%s:vk" % clean, icon="calls")))
+    buttons.append(
+        row(
+            button(t("FT_BTN_REFRESH_CLIENT"), "ft:cl:%s" % clean, icon="refresh"),
+            button(t("FT_BTN_REFRESH_TRAFFIC"), "ft:cl:%s:t" % clean, icon="chart"),
+        )
+    )
+    buttons.append(
+        row(
+            button(t("FT_BTN_TRAFFIC"), "ft:tr:%d" % (view.page + 1), icon="chart"),
+            button(t("FT_BTN_CLIENTS"), "ft:clients:%d" % (view.page + 1), icon="users"),
+        )
+    )
+    if clean == "owner" or (client is not None and client.owner):
         buttons.append(row(button(t("FT_BTN_REVOKE_OWNER"), "ft:rm:owner", icon="delete")))
     else:
-        buttons.append(row(button(t("FT_BTN_REMOVE"), "ft:rm:%s" % name, icon="delete")))
+        buttons.append(row(button(t("FT_BTN_REMOVE"), "ft:rm:%s" % clean, icon="delete")))
     buttons.append(back_row("ft:clients:%d" % (view.page + 1), view.lang))
-    return screen(t("FT_CLIENT_TITLE", name=name), client.ip if client and client.ip else "", blocks, buttons, icon="user")
+    return screen(t("FT_CLIENT_TITLE", name=clean), client.ip if client and client.ip else "", blocks, buttons, icon="user")
+
+
+def _payload_pager(name: str, kind: str, page: int, pages: int, t: i18n.Translator) -> list[str]:
+    if pages <= 1:
+        return []
+    clean = str(name or "").strip()
+    prefix = "ft:cl:%s:%s" % (clean, kind)
+    buttons = []
+    if page > 0:
+        buttons.append(button(t("FT_PAGE_PREV"), "%s:%d" % (prefix, page), icon="back"))
+    buttons.append(button(t("FT_PAGE_OF", page=page + 1, pages=pages), "%s:%d" % (prefix, page + 1), icon="docs"))
+    if page + 1 < pages:
+        buttons.append(button(t("FT_PAGE_NEXT"), "%s:%d" % (prefix, page + 2), icon="add"))
+    return [row(*buttons)]
+
+
+def client_payload_screen(view: FtView, name: str, kind: str, page: int = 0) -> Any:
+    clean = str(name or "").strip()
+    if not valid_name(clean):
+        return clients_screen(view)
+    t = view.tr()
+    labels = {"link": t("FT_BTN_LINK"), "conf": t("FT_BTN_CONF"), "vk": t("VKCALLS_CONFIG_LINK")}
+    label = labels.get(kind, "")
+    value = view.link if kind == "link" else view.conf if kind == "conf" else view.vk_join_link if kind == "vk" else ""
+    if not label or not value:
+        return client_screen(view, clean)
+    chunks = _payload_chunks(value)
+    current = min(max(int(page), 0), len(chunks) - 1)
+    blocks = banner(view, t)
+    blocks.append(pre(chunks[current]))
+    if len(chunks) > 1:
+        blocks.append(quote(muted(t("FT_PAGE_OF", page=current + 1, pages=len(chunks)))))
+    buttons = []
+    copy_button, _copy_block = fitted(label, value, view.lang)
+    if copy_button:
+        buttons.append(copy_button)
+    buttons.extend(_payload_pager(clean, kind, current, len(chunks), t))
+    buttons.append(row(button(t("FT_BTN_CLIENT_DETAILS"), "ft:cl:%s" % clean, icon="user")))
+    return screen("%s · %s" % (t("FT_CLIENT_TITLE", name=clean), label), "", blocks, buttons, icon="user")
 
 
 def traffic_screen(view: FtView) -> Any:
@@ -362,14 +461,16 @@ def traffic_screen(view: FtView) -> Any:
             (t("UI_FIELD"), t("FT_TRAFFIC_TITLE")),
         )
     )
-    if view.usage:
-        blocks.append(table([("user", item.name, "%s %s %s" % (traffic.human(item.total), traffic.human(item.rx), tone(item, view.lang))) for item in view.page_rows()], (t("FT_TRAFFIC_TOP"), t("UI_VALUE"))))
+    page_rows = view.page_rows()
+    safe_rows = [item for item in page_rows if valid_name(item.name)]
+    if page_rows:
+        blocks.append(table([("user", item.name, "%s %s %s" % (traffic.human(item.total), traffic.human(item.rx), tone(item, view.lang))) for item in page_rows], (t("FT_TRAFFIC_TOP"), t("UI_VALUE"))))
     else:
         blocks.append(quote(muted(t("FT_TRAFFIC_EMPTY"))))
     if view.traffic_error:
         blocks.append(quote(muted(view.traffic_error)))
-    buttons = [row(button(t("FT_BTN_REFRESH_TRAFFIC"), "ft:tr:%d" % (view.page + 1), icon="refresh"))]
-    for item in view.page_rows()[:4]:
+    buttons = [row(button(t("FT_BTN_REFRESH_TRAFFIC"), "ft:tr:%d" % (view.page + 1), icon="refresh"), button(t("FT_BTN_CLIENTS"), "ft:clients:%d" % (view.page + 1), icon="users"))]
+    for item in safe_rows[:4]:
         buttons.append(row(button(item.name, "ft:cl:%s:t" % item.name, icon="user")))
     buttons.extend(pager(view, t, "ft:tr"))
     buttons.append(back_row("ft:clients:%d" % (view.page + 1), view.lang))
@@ -392,17 +493,30 @@ def share_screen(view: FtView) -> Any:
         blocks.append(table(pairs, (t("FT_SHARE_TITLE"), t("UI_VALUE"))))
     buttons = []
     if view.link:
-        link_button, link_block = fitted(t("FT_BTN_LINK"), view.link, view.lang)
+        link_button = ""
+        if len(esc(view.link)) <= CLIENT_INLINE_VALUE_LIMIT:
+            link_button, _link_block = fitted(t("FT_BTN_LINK"), view.link, view.lang)
         if link_button:
             buttons.append(link_button)
         else:
-            blocks.append(link_block)
+            buttons.append(row(button(t("FT_BTN_OPEN_LINK"), "ft:cl:owner:link", icon="link")))
     if view.conf:
-        blocks.append(long_block(t("FT_BTN_CONF"), view.conf))
+        if len(esc(view.conf)) <= CLIENT_INLINE_VALUE_LIMIT:
+            blocks.append(long_block(t("FT_BTN_CONF"), view.conf, limit=CLIENT_INLINE_VALUE_LIMIT))
+        else:
+            buttons.append(row(button(t("FT_BTN_OPEN_CONF"), "ft:cl:owner:conf", icon="docs")))
     if view.vk_join_link:
-        blocks.append(long_block(t("VKCALLS_CONFIG_LINK"), view.vk_join_link))
-        buttons.append(row(url_button(t("VKCALLS_JOIN"), view.vk_join_link, icon="calls")))
+        if len(esc(view.vk_join_link)) <= CLIENT_INLINE_VALUE_LIMIT:
+            buttons.append(row(url_button(t("VKCALLS_JOIN"), view.vk_join_link, icon="calls")))
+        else:
+            buttons.append(row(button(t("VKCALLS_JOIN"), "ft:cl:owner:vk", icon="calls")))
     if view.link:
+        buttons.append(
+            row(
+                button(t("FT_BTN_REFRESH_CLIENT"), "ft:share", icon="refresh"),
+                button(t("FT_BTN_CLIENTS"), "ft:clients", icon="users"),
+            )
+        )
         buttons.append(
             row(
                 button(t("FT_BTN_REVOKE_OWNER"), "ft:rm:owner", icon="delete"),

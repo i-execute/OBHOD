@@ -1256,6 +1256,9 @@ class Bot:
     async def render(self, chat_id: int, msg_id: int, rich: object) -> None:
         if self.app is None:
             return
+        if not chat_id:
+            log.warning("render skipped without a chat target")
+            return
         key = (int(chat_id or 0), int(msg_id or 0))
         digest = self.render_digest(rich)
         now = time.monotonic()
@@ -1504,6 +1507,73 @@ class Bot:
         except Exception:
             return ""
         return ""
+
+    @staticmethod
+    def _callback_int(value: object, positive: bool = False) -> int:
+        if isinstance(value, bool):
+            return 0
+        if isinstance(value, int):
+            number = value
+        elif isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value.strip()):
+            try:
+                number = int(value.strip())
+            except ValueError:
+                return 0
+        else:
+            return 0
+        if not number or (positive and number < 0):
+            return 0
+        return number
+
+    @classmethod
+    def _callback_peer_chat(cls, peer: object) -> int:
+        if not isinstance(peer, dict):
+            return 0
+        kind = str(peer.get("_") or "")
+        if kind == "peerUser":
+            return cls._callback_int(peer.get("user_id"), positive=True)
+        if kind == "peerChat":
+            ident = cls._callback_int(peer.get("chat_id"), positive=True)
+            return -ident if ident else 0
+        if kind == "peerChannel":
+            ident = cls._callback_int(peer.get("channel_id"), positive=True)
+            return -1000000000000 - ident if ident else 0
+        return 0
+
+    @classmethod
+    def _callback_target_from_raw(cls, raw: object, chat_id: int = 0, msg_id: int = 0) -> tuple[int, int]:
+        if not isinstance(raw, dict):
+            return chat_id, msg_id
+        sources = [raw]
+        for key in ("callback_query", "raw_update", "message"):
+            value = raw.get(key)
+            if isinstance(value, dict):
+                sources.append(value)
+        for source in sources:
+            message = source.get("message")
+            message = message if isinstance(message, dict) else {}
+            chat = source.get("chat")
+            chat = chat if isinstance(chat, dict) else {}
+            message_chat = message.get("chat")
+            message_chat = message_chat if isinstance(message_chat, dict) else {}
+            raw_chat = cls._callback_int(source.get("chat_id"))
+            raw_chat = raw_chat or cls._callback_int(chat.get("id"))
+            raw_chat = raw_chat or cls._callback_int(message_chat.get("id"))
+            raw_chat = raw_chat or cls._callback_peer_chat(source.get("peer"))
+            raw_msg = cls._callback_int(source.get("msg_id"), positive=True)
+            raw_msg = raw_msg or cls._callback_int(source.get("message_id"), positive=True)
+            raw_msg = raw_msg or cls._callback_int(message.get("message_id"), positive=True)
+            raw_msg = raw_msg or cls._callback_int(message.get("id"), positive=True)
+            target_chat = chat_id or raw_chat
+            target_msg = msg_id or raw_msg
+            if target_chat and target_msg:
+                return target_chat, target_msg
+        return chat_id, msg_id
+
+    def callback_target(self, evt: object) -> tuple[int, int]:
+        chat_id = self._callback_int(getattr(evt, "chat_id", 0))
+        msg_id = self._callback_int(getattr(evt, "msg_id", 0), positive=True)
+        return self._callback_target_from_raw(getattr(evt, "raw", None), chat_id, msg_id)
 
     def extract_inline_id(self, evt: object) -> Any:
         direct = getattr(evt, "inline_message_id", None)
@@ -1919,10 +1989,7 @@ class Bot:
                 await self.toast(evt, self.tr()("TOAST_RATE"), alert=True)
             return
         data = str(getattr(evt, "data", "") or "")
-        raw_chat = getattr(evt, "chat_id", 0)
-        raw_msg = getattr(evt, "msg_id", 0)
-        chat_id = int(raw_chat or 0) if isinstance(raw_chat, (int, str)) and str(raw_chat).lstrip("-").isdigit() else 0
-        msg_id = int(raw_msg or 0) if isinstance(raw_msg, (int, str)) and str(raw_msg).lstrip("-").isdigit() else 0
+        chat_id, msg_id = self.callback_target(evt)
         who = int(getattr(evt, "from_id", 0) or 0)
         if data.startswith("ipscan:"):
             inline_id = self.extract_inline_id(evt)
@@ -1930,6 +1997,10 @@ class Bot:
             await self.toast(evt, self.tr()("IPSCAN_TOAST_START"))
             back = "nav:protect" if inline_id is None and chat_id and msg_id else ""
             await self.run_callback_ipscan(inline_id, chat_id, msg_id, target, back=back, retry=data if back else "")
+            return
+        if data.startswith("ft:") and not (chat_id and msg_id):
+            log.warning("FreeTurn callback ignored without an editable source message: %s", data[:48])
+            await self.toast(evt, self.tr()("UI_ACTION_FAILED"), alert=True)
             return
         if self.is_busy() and not is_navigation(data) and not CONFIRM_STEPS.match(data):
             if self.quiet("busy", BUSY_QUIET):
