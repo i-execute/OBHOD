@@ -137,6 +137,7 @@ class FtPanel:
         head = parts[1] if len(parts) > 1 else "home"
         arg1 = parts[2] if len(parts) > 2 else ""
         arg2 = parts[3] if len(parts) > 3 else ""
+        arg3 = parts[4] if len(parts) > 4 else ""
         self.error = ""
         if head in {"", "home"}:
             await self.render(chat_id, msg_id, ftscreens.home(self.view()))
@@ -169,7 +170,7 @@ class FtPanel:
             await self.read_clients(chat_id, msg_id)
             return
         if head == "cl":
-            await self.open_client(chat_id, msg_id, arg1, arg2)
+            await self.open_client(chat_id, msg_id, arg1, arg2, arg3)
             return
         if head == "tr":
             self.page = _page(arg1)
@@ -531,7 +532,6 @@ class FtPanel:
         if not valid_name(clean):
             await self.send(chat_id, ftscreens.clients_screen(self.view(error=t("FT_CLIENT_INPUT"))))
             return
-        await self.send(chat_id, ftscreens.busy_screen(t("FT_BUSY_ACTION"), self.tr().language))
         try:
             client, link, conf = await self.control.client_add(clean)
         except FtError as exc:
@@ -548,7 +548,7 @@ class FtPanel:
             self.clients.append(client)
         await self.send(chat_id, ftscreens.client_screen(self.view(notice=t("FT_NOTICE_ADDED", name=clean)), clean))
 
-    async def open_client(self, chat_id: int, msg_id: int, name: str, action: str = "") -> None:
+    async def open_client(self, chat_id: int, msg_id: int, name: str, action: str = "", page: str = "") -> None:
         t = self.tr()
         clean = (name or "").strip()
         if not valid_name(clean):
@@ -573,6 +573,9 @@ class FtPanel:
             except FtError as exc:
                 await self.render(chat_id, msg_id, ftscreens.clients_screen(self.view(error=self.describe(exc))))
                 return
+        if action in {"link", "conf", "vk"}:
+            await self.render(chat_id, msg_id, ftscreens.client_payload_screen(self.view(), clean, action, _page(page)))
+            return
         await self.refresh_traffic()
         await self.render(chat_id, msg_id, ftscreens.client_screen(self.view(), clean))
 

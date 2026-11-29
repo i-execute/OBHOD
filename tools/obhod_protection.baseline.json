@@ -1,7 +1,7 @@
 {
   "files": {
     "BOT/antiddos.py": "aafe36ce51b3570f4a147d3ccea7ca9d31584c8f9ff4231d131dfbd0154fccd6",
-    "BOT/app.py": "ffef14c2a2f7a85ea1d6cac55133cb299a350e2edbe75558ea972b7c1fda79dd",
+    "BOT/app.py": "9e9d436d16c8db6d6ae242d7aa4d7f7f73a0c2acc7d3c523a0983a178f76e1fd",
     "BOT/audit.py": "10df919dc8bb9d0affdc513dfa4ad0c78870d43619cca60cddb44269cbc71676",
     "BOT/cloudflared.py": "240f6b4072b23520851c450a0f1efb358065eb69c7921dad450f13cbe67a3307",
     "BOT/guard.py": "b8e99740605d8c7ffe6f7380e9177995d9ed38670162eab80b45868f7ce23c15",

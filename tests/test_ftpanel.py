@@ -118,7 +118,10 @@ def test_clients_list_and_add(tmp_path: Path) -> None:
     run(panel.add_client(1, "phone"))
     assert ["client-add", "phone"] in control.calls
     html = last(bot, sent=True)
-    assert "freeturn://" in html
+    assert 'data="ft:cl:phone:link"' in html
+    assert all(i18n.t("FT_BUSY_ACTION") not in item.to_html() for item in bot.sent)
+    run(panel.route(1, 0, "ft:cl:phone:link"))
+    assert "freeturn://" in last(bot)
     client = bot.state.freeturn
     assert client.key_present is True
 
@@ -134,10 +137,12 @@ def test_open_client_shows_the_link_and_config(tmp_path: Path) -> None:
     bot, panel, control = panel_for(tmp_path)
     run(panel.route(1, 0, "ft:cl:phone"))
     html = last(bot)
-    assert "freeturn://" in html
+    assert 'data="ft:cl:phone:link"' in html
     assert "PrivateKey" in html
     assert "MTU" not in html
     assert ["client-conf", "phone"] in control.calls
+    run(panel.route(1, 0, "ft:cl:phone:link"))
+    assert "freeturn://" in last(bot)
     assert ["wg-peers", "all"] in control.calls
 
 
@@ -171,8 +176,10 @@ def test_share_screen_of_the_owner(tmp_path: Path) -> None:
     run(panel.route(1, 0, "ft:share"))
     assert ["client-conf", "owner"] in control.calls
     html = last(bot)
-    assert "freeturn://" in html
+    assert 'data="ft:cl:owner:link"' in html
     assert "c" * 64 not in html
+    run(panel.route(1, 0, "ft:cl:owner:link"))
+    assert "freeturn://" in last(bot)
 
 
 def test_uninstall_needs_confirmation(tmp_path: Path) -> None:
@@ -288,7 +295,9 @@ def test_a_long_link_never_becomes_a_copy_button(tmp_path: Path) -> None:
     panel.clients = [FtClient(name="phone", client_id="0123456789abcdef0123456789abcdef")]
     html = str(ftscreens.client_screen(panel.view(), "phone"))
     assert "copy_text" not in html
-    assert "freeturn://" in html
+    assert 'data="ft:cl:phone:link"' in html
+    payload = str(ftscreens.client_payload_screen(panel.view(), "phone", "link"))
+    assert "freeturn://" in payload
     panel.link = "freeturn://short"
     html = str(ftscreens.client_screen(panel.view(), "phone"))
     assert "copy_text" in html
