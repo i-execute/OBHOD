@@ -58,6 +58,7 @@ class DebugPanel:
         self.notify: Any = self.make_centre()
         self.honeypot: Any = None
         self.honey_busy = False
+        self.honey_ban_ready: bool | None = None
         self.ddos: Any = None
         self.ddos_exposure: Any = None
         self.ddos_busy = False
@@ -95,6 +96,7 @@ class DebugPanel:
             notify=self.notify,
             honeypot=self.honeypot,
             honey_busy=self.honey_busy,
+            honey_ban_ready=self.honey_ban_ready,
             ddos=self.ddos,
             ddos_exposure=self.ddos_exposure,
             ddos_busy=self.ddos_busy,
@@ -513,11 +515,19 @@ class DebugPanel:
     async def honey_refresh(self) -> None:
         cfg = getattr(self.bot.state, "ssh", None)
         client = guard.GuardClient(self.bot.control)
+        self.honey_ban_ready = None
         try:
             self.honeypot = await guard.honey_call(client, cfg, guard.honey_argv("status"), 120)
         except Exception as exc:
             self.honeypot = None
             self.error = str(getattr(exc, "message", exc))[:160]
+            return
+        self.error = ""
+        try:
+            bans = await self.bot.guard.status(cfg, int(getattr(self.bot.state.xray, "sub_port", 0) or 0))
+            self.honey_ban_ready = bool(bans.installed and bans.honeypot_jail in bans.jails)
+        except Exception:
+            self.honey_ban_ready = None
 
     async def honeypot_action(self, chat_id: int, msg_id: int, action: str) -> None:
         t = self.tr()
