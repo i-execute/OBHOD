@@ -505,6 +505,25 @@ def ddos_status(**fields) -> Any:
     return antiddos.Status.from_dict(fields)
 
 
+def test_the_honeypot_screen_makes_fail2ban_state_explicit(tmp_path: Path) -> None:
+    from BOT import guard
+
+    _bot, debug, _control = panel_for(tmp_path)
+    state = guard.HoneypotState(installed=True, running=True, ports=[2222], profiles={"2222": "ssh"})
+    debug.honeypot = state
+    debug.honey_ban_ready = False
+    unarmed = dscreens.honeypot_screen(debug.view()).to_html()
+    assert i18n.t("HP_BAN_OFF") in unarmed
+    assert i18n.t("HP_QUOTE_NO_BAN") in unarmed
+    debug.honey_ban_ready = True
+    armed = dscreens.honeypot_screen(debug.view()).to_html()
+    assert i18n.t("HP_BAN_READY") in armed
+    assert i18n.t("HP_QUOTE_ON", days=7) in armed
+    state.running = False
+    stopped = dscreens.honeypot_screen(debug.view()).to_html()
+    assert i18n.t("HP_QUOTE_STOPPED") in stopped
+
+
 def test_the_ddos_screen_survives_a_dead_agent(tmp_path: Path) -> None:
     bot, debug, _control = panel_for(tmp_path)
     run(debug.route(1, 2, "dbg:dd"))
