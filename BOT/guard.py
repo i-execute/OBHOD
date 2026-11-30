@@ -279,22 +279,58 @@ class HoneypotState:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> "HoneypotState":
-        data = raw or {}
+        data = raw if isinstance(raw, dict) else {}
         summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+        ports: list[int] = []
+        for item in data.get("ports") or []:
+            try:
+                port = int(item)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= port <= 65535 and port not in ports:
+                ports.append(port)
+        profiles = {}
+        raw_profiles = data.get("profiles") if isinstance(data.get("profiles"), dict) else {}
+        for key, value in raw_profiles.items():
+            try:
+                port = int(key)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= port <= 65535:
+                profiles[str(port)] = str(value or "")[:16]
+        events = {}
+        raw_events = summary.get("events") if isinstance(summary.get("events"), dict) else {}
+        for key, value in raw_events.items():
+            try:
+                count = int(value or 0)
+            except (TypeError, ValueError):
+                continue
+            if count >= 0:
+                events[str(key)[:32]] = count
         top = []
         for item in summary.get("top") or []:
-            if isinstance(item, (list, tuple)) and len(item) == 2:
-                top.append([str(item[0]), int(item[1] or 0)])
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                continue
+            try:
+                count = int(item[1] or 0)
+            except (TypeError, ValueError):
+                continue
+            if count >= 0:
+                top.append([str(item[0] or "")[:64], count])
+        try:
+            total = max(0, int(summary.get("total", 0) or 0))
+        except (TypeError, ValueError):
+            total = 0
         return cls(
             installed=bool(data.get("installed", False)),
             running=bool(data.get("running", False)),
-            ports=[int(item) for item in data.get("ports") or []],
-            profiles={str(key): str(value) for key, value in (data.get("profiles") or {}).items()},
-            log=str(data.get("log", "") or ""),
-            version=str(data.get("version", "") or ""),
-            events={str(key): int(value or 0) for key, value in (summary.get("events") or {}).items()},
-            top=top,
-            total=int(summary.get("total", 0) or 0),
+            ports=ports,
+            profiles=profiles,
+            log=str(data.get("log", "") or "")[:256],
+            version=str(data.get("version", "") or "")[:32],
+            events=events,
+            top=top[:8],
+            total=total,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -365,8 +401,17 @@ def honey_argv(action: str, ports: str = "", limit: int = 0) -> list[str]:
     return argv
 
 
+def honey_install_argv(argv: list[str]) -> list[str]:
+    args = [str(item) for item in argv]
+    if args[:1] != ["install"] or any(item.startswith("--agent-b64=") for item in args[1:]):
+        return args
+    source = script_code(HONEYPOT_SCRIPT, "honeypot script")
+    args.append("--agent-b64=" + b64(source.encode("utf-8")))
+    return args
+
+
 async def honey_call(guard: "GuardClient", cfg: SshSettings, argv: list[str], timeout: float = 180.0) -> HoneypotState:
-    response = await guard._call(cfg, HONEYPOT_SCRIPT, "honeypot script", argv, timeout)
+    response = await guard._call(cfg, HONEYPOT_SCRIPT, "honeypot script", honey_install_argv(argv), timeout)
     return HoneypotState.from_dict(response.data)
 
 

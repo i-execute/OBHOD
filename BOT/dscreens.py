@@ -44,6 +44,7 @@ class DbgView:
     notify: Any = None
     honeypot: Any = None
     honey_busy: bool = False
+    honey_ban_ready: bool | None = None
     ddos: Any = None
     ddos_exposure: Any = None
     ddos_busy: bool = False
@@ -956,14 +957,20 @@ def notify_screen(view: "DbgView") -> Any:
     return screen(t("NTF_TITLE"), t("NTF_SUBTITLE"), blocks, buttons, icon="bell")
 
 
-def honey_quote(t: Any, state: Any, error: str = "", busy: bool = False) -> str:
+def honey_quote(t: Any, state: Any, error: str = "", busy: bool = False, ban_ready: bool | None = None) -> str:
     if error:
         return t("HP_ERR", value=error[:90])
     if busy:
         return t("HP_QUOTE_BUSY")
     if state is None or not getattr(state, "installed", False):
         return t("HP_QUOTE_OFF")
-    return t("HP_QUOTE_ON", days=7)
+    if not getattr(state, "running", False):
+        return t("HP_QUOTE_STOPPED")
+    if ban_ready is True:
+        return t("HP_QUOTE_ON", days=7)
+    if ban_ready is False:
+        return t("HP_QUOTE_NO_BAN")
+    return t("HP_QUOTE_CHECK_BAN")
 
 
 def honeypot_screen(view: "DbgView") -> Any:
@@ -971,7 +978,7 @@ def honeypot_screen(view: "DbgView") -> Any:
     state = view.honeypot
     scan_ips: list[str] = []
     blocks = banner(view, t)
-    blocks.append(quote(bold(honey_quote(t, state, view.error, view.honey_busy))))
+    blocks.append(quote(bold(honey_quote(t, state, view.error, view.honey_busy, view.honey_ban_ready))))
     if state is not None:
         ports = ", ".join(str(item) for item in state.ports) or "-"
         profiles = ", ".join("%s %s" % (key, value) for key, value in sorted(state.profiles.items())) or "-"
@@ -980,6 +987,7 @@ def honeypot_screen(view: "DbgView") -> Any:
                 [
                     ("target" if state.active else "mute", t("HP_INSTALLED"), code(t("HP_ON") if state.installed else t("HP_OFF"))),
                     ("radar" if state.running else "mute", t("HP_RUNNING"), code(t("HP_ON") if state.running else t("HP_OFF"))),
+                    ("shield" if view.honey_ban_ready is True else "warn", t("HP_BAN"), code(t("HP_BAN_READY") if view.honey_ban_ready is True else t("HP_BAN_OFF") if view.honey_ban_ready is False else t("UI_NOT_SET"))),
                     ("plug", t("HP_PORTS"), code(ports)),
                     ("route", t("HP_PROFILES"), code(profiles)),
                     ("logs", t("HP_TOTAL"), code(int(state.total))),

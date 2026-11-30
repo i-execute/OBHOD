@@ -75,7 +75,7 @@ SUB_FILTER = "\n".join(
 HONEY_FILTER = "\n".join(
     [
         "[Definition]",
-        "failregex = ^honeypot ip=<HOST> port=\\d+ proto=\\w+ event=\\w+ ",
+        "failregex = ^honeypot ip=<HOST> port=\\d+ proto=\\w+ event=\\w+(?:\\s|$)",
         "ignoreregex =",
         "",
     ]
