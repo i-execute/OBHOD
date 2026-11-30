@@ -46,17 +46,21 @@ ui_init() {
   fi
   if [ "$COLOR" = "1" ]; then
     C_RESET=$'\033[0m'
-    C_DIM=$'\033[2m'
+    C_DIM=$'\033[38;2;150;152;170m'
     C_BOLD=$'\033[1m'
-    C_ACC=$'\033[38;5;44m'
-    C_OK=$'\033[38;5;42m'
-    C_WARN=$'\033[38;5;214m'
-    C_BAD=$'\033[38;5;203m'
-    C_HEAD=$'\033[38;5;141m'
+    C_SURFACE=$'\033[48;2;12;18;48m'
+    C_FRAME=$'\033[38;2;124;146;224m'
+    C_ACC=$'\033[38;2;96;176;255m'
+    C_OK=$'\033[38;2;160;198;238m'
+    C_WARN=$'\033[38;2;214;224;250m'
+    C_BAD=$'\033[38;2;88;98;196m'
+    C_HEAD=$'\033[1;38;2;242;246;255m'
   else
     C_RESET=""
     C_DIM=""
     C_BOLD=""
+    C_SURFACE=""
+    C_FRAME=""
     C_ACC=""
     C_OK=""
     C_WARN=""
@@ -97,10 +101,10 @@ banner() {
   fi
   printf '\n'
   if [ "$COLOR" = "1" ]; then
-    printf '  %s+===============================================+%s\n' "$C_HEAD" "$C_RESET"
-    printf '  %s|%s  %sOBHOD%s                                        %s|%s\n' "$C_HEAD" "$C_RESET" "$C_BOLD" "$C_HEAD" "$C_RESET" "$C_RESET"
-    printf '  %s|%s  telegram control bot: xray-core & freeturn   %s|%s\n' "$C_HEAD" "$C_DIM" "$C_HEAD" "$C_RESET"
-    printf '  %s+===============================================+%s\n' "$C_HEAD" "$C_RESET"
+    printf '  %s+===============================================+%s\n' "$C_FRAME" "$C_RESET"
+    printf '  %s|%s  %sOBHOD%s                                        %s|%s\n' "$C_FRAME" "$C_SURFACE" "$C_HEAD" "$C_SURFACE" "$C_FRAME" "$C_RESET"
+    printf '  %s|%s  %stelegram control bot: xray-core & freeturn%s   %s|%s\n' "$C_FRAME" "$C_SURFACE" "$C_DIM" "$C_SURFACE" "$C_FRAME" "$C_RESET"
+    printf '  %s+===============================================+%s\n' "$C_FRAME" "$C_RESET"
   else
     printf '  %s%sOBHOD%s\n' "$C_HEAD" "$C_BOLD" "$C_RESET"
     printf '  %stelegram control bot: xray-core & freeturn%s\n' "$C_DIM" "$C_RESET"
@@ -821,9 +825,16 @@ check_bot_inline_mode() {
   local py="${PYTHON_BIN:-python3}"
   command -v "$py" >/dev/null 2>&1 || py="python3"
   command -v "$py" >/dev/null 2>&1 || return 0
+  OBHOD_TUI_COLOR="$COLOR"
+  export OBHOD_TUI_COLOR
   OBHOD_PROBE_TOKEN="$tok" "$py" -c '
 import json, os, sys, urllib.error, urllib.request
 tok = os.environ.get("OBHOD_PROBE_TOKEN", "").strip()
+color = os.environ.get("OBHOD_TUI_COLOR") == "1"
+def alert(message, tone):
+    start = "\033[1;38;2;%sm" % tone if color else ""
+    end = "\033[0m" if color else ""
+    sys.stderr.write("\n  %s%s%s\n\n" % (start, message, end))
 if not tok or ":" not in tok:
     raise SystemExit(0)
 try:
@@ -838,7 +849,7 @@ if isinstance(res, dict):
         uname = str(res.get("username") or "").strip()
         handle = ("@" + uname) if uname else "@your_bot"
         msg = "THE BOT IS ALIVE AND WILL BE CONFIGURED, BUT ENABLE INLINE MODE (BotFather -> /setinline -> %s)" % handle
-        sys.stderr.write("\n  \033[1;31m%s\033[0m\n\n" % msg)
+        alert(msg, "88;98;196")
     bot_id = res.get("id")
     if isinstance(bot_id, int) and bot_id > 0:
         webhook_url = "https://cloud.telegram.org/app%s/webhook" % bot_id
@@ -863,7 +874,7 @@ if isinstance(res, dict):
         missing = kind == "APP_NOT_FOUND" or (not kind and status == 404)
         if missing:
             msg = "TELEGRAM SERVERLESS IS NOT ENABLED FOR BOT %s; ENABLE IT IN BOTFATHER -> SERVERLESS" % bot_id
-            sys.stderr.write("\n  \033[1;33m%s\033[0m\n\n" % msg)
+            alert(msg, "124;146;224")
 ' || true
 }
 
@@ -1505,23 +1516,40 @@ cmd_reinstall() {
 }
 
 cmd_status() {
+  ui_init
+  banner
+  local service_state config_state runtime_state service_tone config_tone runtime_tone
   if [ -n "$SERVICE" ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl --no-pager --full status obhod.service || true
+    service_state="$(systemctl is-active obhod.service 2>/dev/null || true)"
+    [ -n "$service_state" ] || service_state="unknown"
+    case "$service_state" in
+      active) service_tone="$C_OK" ;;
+      *) service_tone="$C_WARN" ;;
+    esac
   else
-    say "no systemd unit for this install"
+    service_state="no systemd unit for this install"
+    service_tone="$C_DIM"
   fi
   if [ -f "$ENV_FILE" ]; then
-    say "config present: $ENV_FILE"
+    config_state="config present: $ENV_FILE"
+    config_tone="$C_OK"
   else
-    say "config missing: $ENV_FILE"
+    config_state="config missing: $ENV_FILE"
+    config_tone="$C_BAD"
   fi
   if [ -x "$PREFIX/venv/bin/python" ]; then
-    say "runtime present: $PREFIX/venv"
+    runtime_state="runtime present: $PREFIX/venv"
+    runtime_tone="$C_OK"
   else
-    say "runtime missing: $PREFIX/venv"
+    runtime_state="runtime missing: $PREFIX/venv"
+    runtime_tone="$C_WARN"
   fi
-  say "xray-core: $(core_xray_summary)"
-  say "freeturn: $(core_freeturn_summary)"
+  kv "service" "${service_tone}${service_state}${C_RESET}"
+  kv "config" "${config_tone}${config_state}${C_RESET}"
+  kv "runtime" "${runtime_tone}${runtime_state}${C_RESET}"
+  kv "xray-core:" "$(core_xray_summary)"
+  kv "freeturn:" "$(core_freeturn_summary)"
+  note_line "use systemctl --no-pager --full status obhod.service for the complete journal"
 }
 
 cmd_service() {

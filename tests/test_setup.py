@@ -37,16 +37,39 @@ def test_the_glyphs_come_from_codepoints_not_from_the_source() -> None:
 
 def test_paint_respects_the_color_switch() -> None:
     setup.COLOR = True
-    painted = setup.paint("x", "38;5;48")
-    assert painted.startswith("\033[38;5;48m") and painted.endswith("\033[0m")
+    painted = setup.paint("x", setup.theme.good)
+    assert painted.startswith("\033[38;2;160;198;238m") and painted.endswith("\033[0m")
     setup.COLOR = False
-    assert setup.paint("x", "38;5;48") == "x"
+    assert setup.paint("x", setup.theme.good) == "x"
+
+
+def test_the_terminal_theme_uses_the_requested_cold_rgb_palette() -> None:
+    assert setup.palette.bg_darkest == (12, 18, 48)
+    assert setup.palette.accent == (88, 98, 196)
+    assert setup.palette.neon == (96, 176, 255)
+    assert setup.fg(setup.palette.neon) == "38;2;96;176;255"
+    assert setup.bg(setup.palette.bg_darkest) == "48;2;12;18;48"
+    setup.COLOR = True
+    line = setup.frame_line("operator", 44)
+    assert "\033[48;2;12;18;48m" in line
+    assert "\033[38;2;124;146;224m" in line
+    setup.COLOR = False
+
+
+def test_the_shell_installer_uses_the_same_cold_palette() -> None:
+    source = (ROOT / "Storage" / "obhod_install.sh").read_text(encoding="utf-8")
+    assert "38;5;" not in source
+    assert "\033[1;31m" not in source
+    assert "38;2;96;176;255" in source
+    assert "48;2;12;18;48" in source
 
 
 def test_the_width_stays_inside_the_window(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(setup, "term_size", lambda: (200, 40))
     assert setup.width() == setup.MAX_WIDTH
     monkeypatch.setattr(setup, "term_size", lambda: (30, 20))
+    assert setup.width() == 28
+    monkeypatch.setattr(setup, "term_size", lambda: (20, 20))
     assert setup.width() == setup.MIN_WIDTH
 
 
@@ -69,6 +92,23 @@ def test_wrap_keeps_the_frame_aligned() -> None:
     setup.COLOR = False
 
 
+def test_wide_terminal_glyphs_keep_cells_aligned() -> None:
+    wide = chr(int("4e2d", 16))
+    setup.COLOR = True
+    assert setup.vlen(wide * 2) == 4
+    clipped = setup.clip(wide * 3, 5)
+    assert setup.vlen(clipped) == 5
+    assert clipped.endswith(setup.g.dots)
+    setup.COLOR = False
+
+
+def test_terminal_controls_are_not_rendered_from_field_values() -> None:
+    value = "/tmp/\x1b[2Junsafe"
+    field = setup.Field("PREFIX", "prefix", False, value)
+    assert field.check() == "contains a forbidden character"
+    assert setup.ANSI_RE.sub("", field.shown()) == "/tmp/unsafe"
+
+
 def test_a_panel_draws_a_closed_frame(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(setup, "width", lambda: 44)
     setup.COLOR = False
@@ -77,6 +117,13 @@ def test_a_panel_draws_a_closed_frame(capsys: pytest.CaptureFixture[str], monkey
     body = [line for line in out if line]
     assert body[0].startswith(setup.g.tl) and body[-1].startswith(setup.g.bl)
     assert all(setup.vlen(line) == 44 for line in body)
+
+
+def test_a_narrow_menu_fits_the_available_terminal_cells(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(setup, "term_size", lambda: (30, 20))
+    setup.COLOR = False
+    menu = setup.Menu("Control Center", ["Quick Install / Self-Heal", "Custom / Advanced Setup"], subtitle="Choose an action and confirm it with Enter.")
+    assert all(setup.vlen(line) == 28 for line in menu._draw_lines())
 
 
 def test_the_secrets_are_masked() -> None:
@@ -179,6 +226,67 @@ def test_field_editor_edits_with_space_and_validates_on_enter(monkeypatch: pytes
     assert fields[1].value == "42"
     setup.COLOR = False
     capsys.readouterr()
+
+
+def test_field_editor_masks_live_secret_input() -> None:
+    token = "123456:" + "A" * 30
+    editor = setup.FieldEditor("credentials", [setup.Field("BOT_TOKEN", "token", True, token)])
+    editor.draft = token
+    preview = setup.ANSI_RE.sub("", editor._edit_preview(editor.fields[0]))
+    assert token[:6] not in preview
+    assert setup.g.bullet * 4 in preview
+
+
+def test_field_editor_can_clear_a_changed_value_without_erasing_an_untouched_secret(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    editable = setup.Field("OTHER", "label", False, "old")
+    editor = setup.FieldEditor("fields", [editable])
+    keys = iter(["space", "ctrl_u", "enter", "enter"])
+    monkeypatch.setattr(setup, "read_key", lambda stream: next(keys))
+    monkeypatch.setattr(setup, "has_tty", lambda: True)
+    monkeypatch.setattr(setup, "tty_stream", lambda: _FakeStream())
+    monkeypatch.setattr(setup, "fd_is_tty", lambda fd: True)
+    monkeypatch.setattr(setup, "COLOR", True)
+    assert editor.ask() is True
+    assert editable.value == ""
+
+    token = "123456:" + "A" * 30
+    secret = setup.Field("BOT_TOKEN", "token", True, token)
+    protected = setup.FieldEditor("credentials", [secret])
+    keys = iter(["space", "enter", "enter"])
+    monkeypatch.setattr(setup, "read_key", lambda stream: next(keys))
+    assert protected.ask() is True
+    assert secret.value == token
+    capsys.readouterr()
+
+
+def test_menu_remains_interactive_without_color(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    menu = setup.Menu("actions", ["One", "Two"])
+    keys = iter(["down", "enter"])
+    monkeypatch.setattr(setup, "read_key", lambda stream: next(keys))
+    monkeypatch.setattr(setup, "has_tty", lambda: True)
+    monkeypatch.setattr(setup, "tty_stream", lambda: _FakeStream())
+    monkeypatch.setattr(setup, "fd_is_tty", lambda fd: True)
+    monkeypatch.setattr(setup, "COLOR", False)
+    assert menu.ask() == 1
+    capsys.readouterr()
+
+
+def test_check_menu_remains_interactive_without_color(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    check = setup.CheckMenu("options", [setup.CheckOption("safe", "Safe", "desc", False)])
+    keys = iter(["space", "enter"])
+    monkeypatch.setattr(setup, "read_key", lambda stream: next(keys))
+    monkeypatch.setattr(setup, "has_tty", lambda: True)
+    monkeypatch.setattr(setup, "tty_stream", lambda: _FakeStream())
+    monkeypatch.setattr(setup, "fd_is_tty", lambda fd: True)
+    monkeypatch.setattr(setup, "COLOR", False)
+    assert check.ask() == {"safe": True}
+    capsys.readouterr()
+
+
+def test_empty_interaction_models_fail_closed() -> None:
+    assert setup.Menu("empty", []).ask() == -1
+    assert setup.CheckMenu("empty", []).ask() == {}
+    assert setup.FieldEditor("empty", []).ask() is True
 
 
 def test_the_menu_cancels_with_esc(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
