@@ -106,7 +106,7 @@ def transport_screen(t, title_key: str, body_key: str, steps: list[str], cards, 
     buttons = [row(button("%s %s" % (t("CMD_TRANSPORT_CORES"), card.label(t)), card.route, icon=card.icon)) for card in cards]
     buttons.extend(clients_buttons(t, title_key))
     buttons.append(row(button(t("NAV_HELP"), "nav:help", icon="docs"), button(t("UI_HOME"), "nav:home", icon="home")))
-    subtitle = "/%s" % command if command else t("CMD_TRANSPORT_CORES")
+    subtitle = "/%s" % command if command else ""
     return screen(t(title_key), subtitle, [item for item in blocks if item], buttons, icon=icon)
 
 
@@ -117,4 +117,4 @@ def whitelist_screen(t, cards):
 
 def vless_screen(t, cards):
     steps = [t("CMD_VLESS_STEP_TLS"), t("CMD_VLESS_STEP_PQ"), t("CMD_VLESS_STEP_TRANSPORT"), t("CMD_VLESS_STEP_FALLBACK")]
-    return transport_screen(t, "CMD_VLESS_TITLE", "CMD_VLESS_BODY", steps, cards, icon="xray", command="vless_raw_xhttp_reality_raskur")
+    return transport_screen(t, "CMD_VLESS_TITLE", "CMD_VLESS_BODY", steps, cards, icon="xray")

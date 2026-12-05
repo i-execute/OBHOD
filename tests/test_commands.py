@@ -260,13 +260,15 @@ def test_the_clients_table_keys_are_gone(tmp_path: Path) -> None:
         assert not hasattr(catalog, "CMD_CLIENTS_LINK")
 
 
-def test_every_command_screen_shows_its_own_name(tmp_path: Path) -> None:
+def test_the_long_whitelist_name_is_shown_but_vless_is_not_repeated(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
-    for name, shown in (
-        ("wg", "/wireguard_whitelist_bypass_raskur"),
-        ("wireguard_whitelist_bypass_raskur", "/wireguard_whitelist_bypass_raskur"),
-        ("vless", "/vless_raw_xhttp_reality_raskur"),
-        ("vless_raw_xhttp_reality_raskur", "/vless_raw_xhttp_reality_raskur"),
-    ):
+    for name in ("wg", "wireguard_whitelist_bypass_raskur"):
         run(bot.on_command(FakeEvt("/" + name)))
-        assert shown in last(bot)
+        assert "/wireguard_whitelist_bypass_raskur" in last(bot)
+
+    for name in ("vless", "vless_raw_xhttp_reality_raskur"):
+        run(bot.on_command(FakeEvt("/" + name)))
+        assert "/vless_raw_xhttp_reality_raskur" not in last(bot)
+        assert i18n.t("CMD_VLESS_BODY") in last(bot)
+
+    assert commands.known("vless_raw_xhttp_reality_raskur") is not None

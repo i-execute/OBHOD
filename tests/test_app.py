@@ -363,6 +363,36 @@ def test_callback_pipeline_registers_admin(tmp_path: Path) -> None:
     assert bot.rendered
 
 
+def test_qr_callback_sends_a_local_photo_only_for_the_admin(tmp_path: Path) -> None:
+    bot = make_bot(tmp_path)
+    inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound.make_client("owner")
+    bot.state.xray.add(inbound)
+    bot.state.xray.sub_address = "203.0.113.10"
+    data = f"xr:qr:{inbound.id}:0"
+
+    admin_event = FakeEvent(chat_id=7, msg_id=41, from_id=7, data=data)
+
+    async def finish_admin_callback() -> None:
+        await bot.on_callback(admin_event)
+        await bot.idle()
+
+    run(finish_admin_callback())
+    assert len(bot.app.photos) == 1
+    sent = bot.app.photos[0]
+    assert sent["chat_id"] == 7
+    assert sent["photo"].startswith(b"\x89PNG\r\n\x1a\n")
+    assert sent["caption"] == i18n.t("XR_LINKS_QR", name="owner")
+    assert sent["via"] == "mt"
+    assert sent["file_name"] == "vless-qr.png"
+    assert sent["reply_to"] == 41
+    assert bot.rendered == []
+
+    outsider_event = FakeEvent(chat_id=99, msg_id=42, from_id=99, data=data)
+    run(bot.on_callback(outsider_event))
+    assert len(bot.app.photos) == 1
+
+
 def test_ban_and_sshd_callbacks(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     for data in ("fb:install", "fb:status", "fb:reset", "fb:remove", "sshd:status", "sshd:auth:no", "sshd:root:no", "sshd:remove"):

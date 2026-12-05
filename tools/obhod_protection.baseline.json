@@ -1,7 +1,7 @@
 {
   "files": {
     "BOT/antiddos.py": "aafe36ce51b3570f4a147d3ccea7ca9d31584c8f9ff4231d131dfbd0154fccd6",
-    "BOT/app.py": "8f82938e2595b8b1bd14b6dca6bd18fa31e7243c5fdee7422f65189d3e01d948",
+    "BOT/app.py": "87b4b860ffca7501a5917769a830f1ba0eaeb6128c92ec815cbe48fc697f27d4",
     "BOT/audit.py": "10df919dc8bb9d0affdc513dfa4ad0c78870d43619cca60cddb44269cbc71676",
     "BOT/cloudflared.py": "240f6b4072b23520851c450a0f1efb358065eb69c7921dad450f13cbe67a3307",
     "BOT/guard.py": "bea381db2ce10d69806a88495e48e6d272f57f7db94fe3e82a54cebef7003f8d",
@@ -18,13 +18,13 @@
     "Storage/remote/cloudflared_agent.py": "59ddb207b91dc1a44cfcb65cde8f939a06d1a8dfd57327606d597494bf3dcda8",
     "Storage/remote/ddos_agent.py": "2c8691a17ca6e3168901335382358d5fbb140d1d76076dcb64c8d27bfe8436cb",
     "Storage/remote/fail2ban_agent.py": "e7a4929a5e170928b2594317a3f650dd61760732b5ef2a9065b0b7088676b184",
-    "Storage/remote/freeturn_agent.py": "abc54429154662cc59ee4e782330d8567b28d9c2bf1bb28e821749499ee38c81",
+    "Storage/remote/freeturn_agent.py": "5d6472164033f58419eec4d13a52f5138218c74e84e2ed1b6181d13e974d14e4",
     "Storage/remote/freeturn_install.b64": "46ea4924fb5167967ba7f035e67f22705dae132bcf61a637a0a476434ed67798",
     "Storage/remote/rkn_upstream_agent.py": "47eb3352cb758281b8ba22fb0f5f64087d4d3a815294d11fb09f7bd62c484cee",
     "Storage/remote/ssh_agent.py": "474d2d480a96bdaf2d79c94c74908128aff70dfd141207e6e69f7005fc545e6b",
     "Storage/remote/sub_server.py": "f769499d19bf398f0933a7bc507cc97c19e6190eb9c0cce2b689839c7bdca49d",
     "Storage/remote/xray_agent.py": "3b274a9e2443dfa0cdfd777b1c52ba96bff39ed77dba6ec5c56268b888bfe0ef",
-    "tools/obhod_watchdog.py": "40f9548af61fe796b35a849b81f38f72cd9e538b6c8c78f5250d8a80775e4a44"
+    "tools/obhod_watchdog.py": "cf24ccb5225d36dd4f52325d198db15cd4efe9aa4264d27a4816464fa02e9384"
   },
   "policy": [
     "dangerous_calls",

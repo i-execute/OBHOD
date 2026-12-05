@@ -752,12 +752,29 @@ class XrayInbound:
     def post_quantum(self) -> bool:
         return bool(self.encryption.private_key and self.encryption.public_key)
 
+    def effective_flow(self, client: XrayClient) -> str:
+        flow = str(client.flow or "").strip()
+        if flow not in FLOWS:
+            return ""
+        if flow == VISION_FLOW and (self.network != "raw" or self.security not in {"reality", "tls"}):
+            return ""
+        return flow
+
     def settings(self) -> dict[str, Any]:
         if not self.post_quantum():
             raise XrayError("vless encryption needs a generated post quantum key pair")
         creds = self.clients if self.clients else [self.ensure_credential()]
+        clients: list[dict[str, Any]] = []
+        for client in creds:
+            entry = client.entry()
+            flow = self.effective_flow(client)
+            if flow:
+                entry["flow"] = flow
+            else:
+                entry.pop("flow", None)
+            clients.append(entry)
         return {
-            "clients": [client.entry() for client in creds],
+            "clients": clients,
             "decryption": self.encryption.decryption(),
         }
 
@@ -1021,6 +1038,7 @@ def client_config(inbound: XrayInbound, client: XrayClient, address: str, port: 
         raise XrayError("the inbound has no post quantum vless key pair")
     remark_head = inbound.remark or inbound.network
     remarks = "%s-%s" % (remark_head, client.email) if client.email else remark_head
+    flow = inbound.effective_flow(client)
     outbound: dict[str, Any] = {
         "protocol": "vless",
         "settings": {
@@ -1032,7 +1050,7 @@ def client_config(inbound: XrayInbound, client: XrayClient, address: str, port: 
                         {
                             "id": client.ident,
                             "encryption": inbound.encryption.encryption("0rtt"),
-                            "flow": client.flow if inbound.network == "raw" and inbound.security in {"reality", "tls"} else "",
+                            "flow": flow,
                         }
                     ],
                 }
@@ -1041,7 +1059,7 @@ def client_config(inbound: XrayInbound, client: XrayClient, address: str, port: 
         "streamSettings": client_stream(inbound),
         "tag": "proxy",
     }
-    mux = mux_block(client.flow) if inbound.network == "raw" else {}
+    mux = mux_block(flow) if inbound.network == "raw" else {}
     if mux:
         outbound["mux"] = mux
     return {
@@ -1241,8 +1259,9 @@ def vless_link(inbound: XrayInbound, client: XrayClient, address: str, port: int
     _stream_params(inbound, params)
     _security_params(inbound, params)
     params["encryption"] = inbound.encryption.encryption("0rtt")
-    if client.flow and inbound.network == "raw" and inbound.security in {"reality", "tls"}:
-        params["flow"] = client.flow
+    flow = inbound.effective_flow(client)
+    if flow:
+        params["flow"] = flow
     host = join_authority(address, port or inbound.port)
     remark = _remark_suffix(inbound, client.email)
     return "vless://%s@%s?%s#%s" % (client.ident, host, _query(params), _remark_url(remark))

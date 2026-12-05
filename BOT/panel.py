@@ -6,6 +6,7 @@ import ipaddress
 import logging
 import os
 import re
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -448,6 +449,9 @@ class XrayPanel:
             return
         if head == "link":
             await self.show_links(chat_id, msg_id, arg1)
+            return
+        if head == "qr":
+            await self.send_qr(chat_id, msg_id, arg1, arg2)
             return
         if head == "subscan":
             await self.subscan_action(chat_id, msg_id, arg1, arg2, parts[4] if len(parts) > 4 else "")
@@ -1314,8 +1318,46 @@ class XrayPanel:
 
     async def show_links(self, chat_id: int, msg_id: int, ident: str) -> None:
         inbound = self.get(ident)
-        links = self.links_of(inbound)
-        await self.render(chat_id, msg_id, xscreens.links_screen(self.view(), inbound, self.address(), links))
+        address = self.address()
+        links = self.links_of(inbound) if address else []
+        await self.render(chat_id, msg_id, xscreens.links_screen(self.view(), inbound, address, links))
+
+    async def send_qr(self, chat_id: int, msg_id: int, ident: str, index_text: str) -> None:
+        t = self.tr()
+        try:
+            index = int(index_text)
+        except (TypeError, ValueError):
+            raise PanelError(t("XR_LINKS_QR_FAILED")) from None
+        if index < 0 or index >= xscreens.MAX_LINKS:
+            raise PanelError(t("XR_LINKS_QR_FAILED"))
+        if not self.address():
+            raise PanelError(t("XR_LINKS_NO_ADDRESS"))
+
+        inbound = self.get(ident)
+        links = self.links_of(inbound)[: xscreens.MAX_LINKS]
+        if index >= len(links):
+            raise PanelError(t("XR_LINKS_QR_FAILED"))
+        name, link = links[index]
+        app = getattr(self.bot, "app", None)
+        send_photo = getattr(app, "send_photo", None)
+        if not callable(send_photo):
+            raise PanelError(t("XR_LINKS_QR_FAILED"))
+        try:
+            from .qr import png_for
+
+            with BytesIO(png_for(link)) as photo:
+                photo.name = "vless-qr.png"
+                await send_photo(
+                    chat_id,
+                    photo,
+                    caption=t("XR_LINKS_QR", name=name),
+                    file_name="vless-qr.png",
+                    via="mt",
+                    reply_to=msg_id or None,
+                )
+        except Exception as exc:
+            log.warning("the local VLESS QR code could not be generated or sent (%s)", type(exc).__name__)
+            raise PanelError(t("XR_LINKS_QR_FAILED")) from None
 
     def sub_rows(self) -> list[tuple[str, str, str]]:
         out: list[tuple[str, str, str]] = []

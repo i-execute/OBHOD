@@ -190,6 +190,7 @@ def literal(name: str, body: str):
 
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+FREETURN_EXTRA_PINNED_VERSIONS = frozenset({"v5.0.0"})
 
 
 def check_release_pins() -> list[str]:
@@ -219,10 +220,12 @@ def check_release_pins() -> list[str]:
         problems.append("freeturn.py must pin the digest of its fallback version")
     if sorted(bot_pins) != sorted(scripts):
         problems.append("freeturn.py and freeturn_agent.py must pin the same versions")
-    if set(scripts) != {str(literal("MIN_VERSION", turn) or ""), fallback}:
-        problems.append("freeturn_agent.py must pin its minimum and fallback versions")
-    if set(bot_pins) != {str(literal("MIN_VERSION", bot) or ""), bot_fallback}:
-        problems.append("freeturn.py must pin its minimum and fallback versions")
+    agent_versions = {str(literal("MIN_VERSION", turn) or ""), fallback} | set(FREETURN_EXTRA_PINNED_VERSIONS)
+    bot_versions = {str(literal("MIN_VERSION", bot) or ""), bot_fallback} | set(FREETURN_EXTRA_PINNED_VERSIONS)
+    if set(scripts) != agent_versions:
+        problems.append("freeturn_agent.py must pin only the minimum, fallback, and approved release versions")
+    if set(bot_pins) != bot_versions:
+        problems.append("freeturn.py must pin only the minimum, fallback, and approved release versions")
     if scripts != bot_pins or fallback != bot_fallback:
         problems.append("freeturn bot and agent pins must match")
     if "if not expected:" not in turn:

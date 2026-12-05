@@ -25,11 +25,14 @@ from BOT.xray import (
     VLESS_COMBOS,
     VLESS_HANDSHAKE,
     VLESS_MODES,
+    VISION_FLOW,
     VlessEncryption,
     XrayError,
     XrayState,
+    client_config,
     config_json,
     config_text,
+    inbound_link,
     gen_sub_segment,
     link_for,
     links_for,
@@ -148,6 +151,61 @@ def test_config_json_is_valid_and_post_quantum_only() -> None:
     assert "mlkem768x25519plus" in text
     for name in ("vmess", "trojan", "shadowsocks", "kcp", "httpupgrade"):
         assert f'"{name}"' not in text
+
+
+def test_default_profile_is_encrypted_and_does_not_disable_tls_verification() -> None:
+    inbound = new_inbound()
+    config = config_json([inbound])
+    client = inbound.ensure_credential()
+    client_json = client_config(inbound, client, "203.0.113.10")
+    link = inbound_link(inbound, "203.0.113.10")
+
+    assert inbound.network == "raw"
+    assert inbound.security == "reality"
+    assert inbound.post_quantum()
+    assert inbound.effective_flow(client) == VISION_FLOW
+    assert "allowInsecure" not in json.dumps(config)
+    assert "allowInsecure" not in json.dumps(client_json)
+    assert "security=reality" in link
+    assert "encryption=mlkem768x25519plus" in link
+
+    tls_inbound = new_inbound("vless", 443, "raw", "tls")
+    tls_client = tls_inbound.make_client("tls-owner")
+    tls_json = client_config(tls_inbound, tls_client, "203.0.113.10")
+    tls_settings = tls_json["outbounds"][0]["streamSettings"]["tlsSettings"]
+    assert tls_settings["serverName"] == tls_inbound.sni
+    assert "allowInsecure" not in json.dumps(tls_json)
+
+
+@pytest.mark.parametrize(
+    ("network", "security", "flow", "expected"),
+    [
+        ("raw", "reality", VISION_FLOW, VISION_FLOW),
+        ("raw", "tls", VISION_FLOW, VISION_FLOW),
+        ("xhttp", "reality", VISION_FLOW, ""),
+        ("grpc", "reality", VISION_FLOW, ""),
+        ("raw", "none", VISION_FLOW, ""),
+        ("raw", "reality", "unsupported-flow", ""),
+    ],
+)
+def test_profile_serialization_drops_incompatible_or_unknown_flows(
+    network: str, security: str, flow: str, expected: str
+) -> None:
+    inbound = new_inbound("vless", 443, network, security)
+    client = inbound.make_client("owner")
+    client.flow = flow
+
+    server_entry = inbound.to_json()["settings"]["clients"][0]
+    client_json = client_config(inbound, client, "203.0.113.10")
+    user = client_json["outbounds"][0]["settings"]["vnext"][0]["users"][0]
+    link = link_for(inbound, client, "203.0.113.10")
+
+    assert server_entry.get("flow", "") == expected
+    assert user["flow"] == expected
+    if expected:
+        assert "flow=" + expected in link
+    else:
+        assert "flow=" not in link
 
 
 def test_reality_stream_carries_server_names_and_keys() -> None:
