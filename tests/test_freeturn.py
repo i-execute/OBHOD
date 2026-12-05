@@ -363,7 +363,7 @@ async def test_control_apply_raw_response_probes_and_keeps_fresh_owner_link() ->
             return ShellOutput(text=self.replies.pop(0), code=0)
 
     shell = SequenceShell()
-    control = FtControl(shell=shell)
+    control = FtControl(shell=shell, version=freeturn.FALLBACK_VERSION)
     state = await control.apply(FtConfig(method="docker", backend="new", listen_port=56696))
     assert state.installed is True
     assert state.running is True
@@ -423,7 +423,7 @@ def test_normalize_conf_drops_comments_and_mtu() -> None:
 @pytest.mark.asyncio
 async def test_control_sends_the_pinned_script_flags() -> None:
     shell = FakeShell(ok_envelope({"installed": False, "euid": 0, "arch": "x86_64"}))
-    control = FtControl(shell=shell)
+    control = FtControl(shell=shell, version=freeturn.FALLBACK_VERSION)
     state = await control.probe()
     assert state.installed is False
     argv, timeout = shell.calls[0]
@@ -437,7 +437,7 @@ async def test_control_sends_the_pinned_script_flags() -> None:
 @pytest.mark.asyncio
 async def test_control_apply_passes_the_key_only_when_given() -> None:
     shell = FakeShell(ok_envelope({"installed": True}))
-    control = FtControl(shell=shell)
+    control = FtControl(shell=shell, version=freeturn.FALLBACK_VERSION)
     await control.apply(FtConfig(listen_port=56123))
     assert not any("--obf-key" in item for item in shell.calls[-1][0])
     await control.apply(FtConfig(listen_port=56123), obf_key="a" * 64)
@@ -449,7 +449,7 @@ async def test_control_apply_passes_the_key_only_when_given() -> None:
 @pytest.mark.asyncio
 async def test_control_allows_the_owner_revocation_call() -> None:
     shell = FakeShell(ok_envelope({"removed": True, "name": "owner"}))
-    control = FtControl(shell=shell)
+    control = FtControl(shell=shell, version=freeturn.FALLBACK_VERSION)
     res = await control.client_remove("owner")
     assert res.result == "ok"
     assert any("--name=owner" in item for item in shell.calls[-1][0])
@@ -458,7 +458,7 @@ async def test_control_allows_the_owner_revocation_call() -> None:
 @pytest.mark.asyncio
 async def test_control_validates_names_before_touching_the_server() -> None:
     shell = FakeShell(ok_envelope({"client": {}}))
-    control = FtControl(shell=shell)
+    control = FtControl(shell=shell, version=freeturn.FALLBACK_VERSION)
     with pytest.raises(FtError):
         await control.client_add("bad name")
     assert shell.calls == []
@@ -476,7 +476,7 @@ async def test_control_logs_and_clients_parse() -> None:
         }
     )
     shell = FakeShell(payload)
-    control = FtControl(shell=shell)
+    control = FtControl(shell=shell, version=freeturn.FALLBACK_VERSION)
     assert await control.logs(50) == ["a", "b"]
     clients, share = await control.client_list()
     assert clients[0].owner
@@ -486,7 +486,7 @@ async def test_control_logs_and_clients_parse() -> None:
 @pytest.mark.asyncio
 async def test_control_uninstall_target_is_checked() -> None:
     shell = FakeShell(ok_envelope({}))
-    control = FtControl(shell=shell)
+    control = FtControl(shell=shell, version=freeturn.FALLBACK_VERSION)
     with pytest.raises(FtError):
         await control.uninstall("everything")
     await control.uninstall("all", True)
@@ -777,14 +777,18 @@ def test_the_plan_rewrites_latest_to_the_resolved_tag(monkeypatch: pytest.Monkey
     assert "--script-sha256=" + freeturn.PINNED_SCRIPT_SHA256[freeturn.FALLBACK_VERSION] in joined
 
 
-def test_the_plan_follows_the_api_when_it_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_plan_uses_the_v5_pin_when_the_api_reports_it(monkeypatch: pytest.MonkeyPatch) -> None:
     control = FtControl(shell=FakeShell())
-    monkeypatch.setitem(freeturn.PINNED_SCRIPT_SHA256, "v4.2.0", "b" * 64)
-    monkeypatch.setattr(freeturn.releases, "latest_tag", lambda repo: ("v4.2.0", ""))
+    monkeypatch.setattr(freeturn.releases, "latest_tag", lambda repo: ("v5.0.0", ""))
+    monkeypatch.setattr(
+        freeturn,
+        "release_digest",
+        lambda tag: pytest.fail("the approved v5.0.0 digest must not require a live checksum lookup"),
+    )
     items = control.plan_argv(["apply", "--version=latest"])
-    assert "--version=v4.2.0" in items
-    assert " ".join(items).count("releases/download/v4.2.0/install.sh") == 1
-    assert "--script-sha256=" + "b" * 64 in items
+    assert "--version=v5.0.0" in items
+    assert " ".join(items).count("releases/download/v5.0.0/install.sh") == 1
+    assert "--script-sha256=" + freeturn.PINNED_SCRIPT_SHA256["v5.0.0"] in items
 
 
 def test_the_local_version_keeps_its_flag_and_a_pinned_script(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -795,10 +799,11 @@ def test_the_local_version_keeps_its_flag_and_a_pinned_script(monkeypatch: pytes
     assert "releases/download/%s/install.sh" % freeturn.FALLBACK_VERSION in " ".join(items)
 
 
-def test_the_version_choices_are_all_pinned() -> None:
+def test_the_version_choices_are_backed_by_approved_pins() -> None:
     assert freeturn.VERSION_CHOICES == ("latest", "v4.1.2")
     assert freeturn.MIN_VERSION in freeturn.VERSION_CHOICES
-    assert set(freeturn.PINNED_SCRIPT_SHA256) == {freeturn.MIN_VERSION, freeturn.FALLBACK_VERSION}
+    assert set(freeturn.PINNED_SCRIPT_SHA256) == {freeturn.MIN_VERSION, freeturn.FALLBACK_VERSION, "v5.0.0"}
+    assert freeturn.PINNED_SCRIPT_SHA256["v5.0.0"] == "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b"
     for item in freeturn.VERSION_CHOICES:
         if item == "latest":
             continue
@@ -813,8 +818,10 @@ def test_the_agent_resolves_the_version_the_same_way() -> None:
     assert module.DEFAULT_SHA256 == module.SCRIPT_SHA256[module.FALLBACK_VERSION]
     assert module.resolve_version("", lookup=lambda repo: ("", "rate_limited"))[0] == module.FALLBACK_VERSION
     assert module.resolve_version("v4.1.2") == ("v4.1.2", "pinned")
+    assert module.resolve_version("v5.0.0") == ("v5.0.0", "pinned")
     assert module.resolve_version("local") == (module.FALLBACK_VERSION, "local")
     assert module.resolve_version("latest", lookup=lambda repo: ("v4.1.2", "")) == ("v4.1.2", "api")
+    assert module.resolve_version("latest", lookup=lambda repo: ("v5.0.0", "")) == ("v5.0.0", "api")
     module.release_digest = lambda tag: ""
     with pytest.raises(module.AgentError, match="no published"):
         module.resolve_version("latest", lookup=lambda repo: ("v4.2.0", ""))
@@ -825,11 +832,10 @@ def test_the_agent_resolves_the_version_the_same_way() -> None:
         assert caught.value.code == ("bad_arg" if gone == "v4.1.0" else "not_pinned"), gone
 
 
-def test_the_agent_passes_the_resolved_tag_to_the_script(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_agent_passes_the_pinned_v5_tag_to_the_script() -> None:
     module = load_agent()
-    monkeypatch.setitem(module.SCRIPT_SHA256, "v4.2.0", "c" * 64)
-    plan = module.command_argv("apply", {"version": "latest"}, lookup=lambda repo: ("v4.2.0", ""))
-    assert "--version=v4.2.0" in plan
+    plan = module.command_argv("apply", {"version": "latest"}, lookup=lambda repo: ("v5.0.0", ""))
+    assert "--version=v5.0.0" in plan
     assert "--version=latest" not in plan
     assert "--version=local" in module.command_argv("apply", {"version": "local"})
     assert "--version=" + module.FALLBACK_VERSION in module.command_argv("apply", {"version": "latest"}, lookup=lambda repo: ("", "rate_limited"))
@@ -849,9 +855,12 @@ def test_the_agent_downloads_the_script_of_the_resolved_version(monkeypatch: pyt
     module.script_source({"version": "v4.1.2"})
     assert seen["url"].endswith("/v4.1.2/install.sh")
     assert seen["digest"] == module.SCRIPT_SHA256["v4.1.2"]
-    module.script_source({})
+    module.script_source({}, lookup=lambda repo: ("", "rate_limited"))
     assert seen["url"].endswith("/%s/install.sh" % module.FALLBACK_VERSION)
     assert seen["digest"] == module.SCRIPT_SHA256[module.FALLBACK_VERSION]
+    module.script_source({"version": "latest"}, lookup=lambda repo: ("v5.0.0", ""))
+    assert seen["url"].endswith("/v5.0.0/install.sh")
+    assert seen["digest"] == module.SCRIPT_SHA256["v5.0.0"]
 
 
 def test_the_agent_recognises_a_rate_limited_api() -> None:
@@ -934,13 +943,18 @@ def test_the_agent_api_lookup_gets_a_real_timeout(monkeypatch: pytest.MonkeyPatc
     assert module.resolve_version("latest") == ("v4.1.2", "api")
 
 
-def test_only_one_freeturn_version_is_pinned() -> None:
-    assert set(freeturn.PINNED_SCRIPT_SHA256) == {"v4.1.2", "v4.2.1"}
+def test_bot_and_agent_share_the_approved_freeturn_pins() -> None:
+    expected = {
+        "v4.1.2": "91fcea2aa5558d019431da31aa1f32baa0ffb943600529810e073ffa22f83100",
+        "v4.2.1": "e17725c29237d344c1607d1391c91d977521834508640dc158f9b21c06414916",
+        "v5.0.0": "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b",
+    }
+    assert freeturn.PINNED_SCRIPT_SHA256 == expected
     assert freeturn.MIN_VERSION == "v4.1.2"
     assert freeturn.FALLBACK_VERSION == freeturn.DEFAULT_VERSION == "v4.2.1"
     assert freeturn.VERSION_CHOICES == ("latest", "v4.1.2")
     module = load_agent()
-    assert module.SCRIPT_SHA256 == freeturn.PINNED_SCRIPT_SHA256
+    assert module.SCRIPT_SHA256 == expected
     assert module.MIN_VERSION == freeturn.MIN_VERSION
     assert module.FALLBACK_VERSION == freeturn.FALLBACK_VERSION
 
