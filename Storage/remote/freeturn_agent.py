@@ -62,20 +62,36 @@ ensure_sbin_path()
 PROTO = 3
 SCRIPT_REPO = "hackdiaz-dev/free-turn-proxy"
 SCRIPT_URL = "https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/%s/install.sh"
-MIN_VERSION = "v4.1.2"
-FALLBACK_VERSION = "v4.2.1"
-SCRIPT_SHA256 = {
-    "v4.1.2": "91fcea2aa5558d019431da31aa1f32baa0ffb943600529810e073ffa22f83100",
-    "v4.2.1": "e17725c29237d344c1607d1391c91d977521834508640dc158f9b21c06414916",
-    "v5.0.0": "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b",
-    "v5.1.0": "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b",
-}
+def _central_release_config():
+    config = globals().get("_OBHOD_RELEASE_CONFIG")
+    if isinstance(config, dict):
+        return config
+    try:
+        from BOT import release_versions
+    except ImportError:
+        import importlib.util
+
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        path = os.path.join(root, "BOT", "release_versions.py")
+        spec = importlib.util.spec_from_file_location("obh_release_versions", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("the central release registry is not available")
+        release_versions = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release_versions)
+    return release_versions.agent_config("freeturn")
+
+
+_RELEASE_CONFIG = _central_release_config()
+MIN_VERSION = _RELEASE_CONFIG["min_version"]
+FALLBACK_VERSION = _RELEASE_CONFIG["fallback_version"]
+SCRIPT_SHA256 = dict(_RELEASE_CONFIG["script_sha256"])
 RECOMMENDED_VERSION = FALLBACK_VERSION
 API_URL = "https://api.github.com/repos/%s/releases/latest"
 API_TIMEOUT = 8
 API_TTL = 600
 API_FAIL_TTL = 300
 PIN_RE = re.compile(r"^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
 CHECKSUMS_ASSET = "checksums.txt"
 CHECKSUMS_URL = "https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/%s/" + CHECKSUMS_ASSET
 CHECKSUMS_MAX = 512 * 1024
@@ -209,29 +225,75 @@ def script_url(version):
     return SCRIPT_URL % version
 
 
+def allowed_api_url(url):
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except (TypeError, ValueError):
+        return False
+    if (
+        parts.scheme != "https"
+        or (parts.hostname or "").lower() != "api.github.com"
+        or parts.username is not None
+        or parts.password is not None
+        or port not in (None, 443)
+        or parts.query
+        or parts.fragment
+    ):
+        return False
+    match = re.fullmatch(r"/repos/([A-Za-z0-9_.-]{1,100})/([A-Za-z0-9_.-]{1,100})/releases/latest", parts.path)
+    return bool(match and REPO_RE.fullmatch(match.group(1) + "/" + match.group(2)))
+
+
+class GuardedRedirect(urllib.request.HTTPRedirectHandler):
+    max_redirections = 3
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if allowed_api_url(req.full_url):
+            if not allowed_api_url(newurl):
+                raise ValueError("the metadata redirect is not allowed")
+        elif not allowed_url(newurl):
+            raise ValueError("the asset redirect is not allowed")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def open_url(request, timeout):
+    opener = urllib.request.build_opener(GuardedRedirect)
+    return opener.open(request, timeout=timeout)
+
+
 def api_tag(repo=SCRIPT_REPO, timeout=API_TIMEOUT):
+    repo = str(repo or "").strip()
+    if not REPO_RE.fullmatch(repo):
+        return "", "unreachable"
+    url = API_URL % repo
+    if not allowed_api_url(url):
+        return "", "unreachable"
     cached = API_CACHE.get(repo)
     now = time.monotonic()
     if cached and cached[0] > now:
         return cached[1], cached[2]
     request = urllib.request.Request(
-        API_URL % repo,
+        url,
         headers={"User-Agent": "obhod-freeturn/3", "Accept": "application/vnd.github+json"},
     )
     tag = ""
     reason = "unreachable"
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_url(request, timeout=timeout) as response:
+            final_url = getattr(response, "geturl", lambda: url)()
+            if not allowed_api_url(final_url):
+                raise ValueError("the metadata URL is not allowed")
             payload = json.loads(response.read(1024 * 1024).decode("utf-8"))
-        candidate = str(payload.get("tag_name", "") or "").strip()
-        if candidate and PIN_RE.match(candidate):
+        candidate = str(payload.get("tag_name", "") or "").strip() if isinstance(payload, dict) else ""
+        if candidate and PIN_RE.fullmatch(candidate):
             tag = candidate
             reason = ""
         else:
             reason = "no_tag"
     except urllib.error.HTTPError as exc:
         reason = "rate_limited" if rate_limited(exc) else "http_%d" % int(getattr(exc, "code", 0) or 0)
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         reason = "unreachable"
     API_CACHE[repo] = (now + (API_TTL if tag else API_FAIL_TTL), tag, reason)
     return tag, reason
@@ -271,8 +333,9 @@ def fetch_release_digest(tag):
         return ""
     request = urllib.request.Request(url, headers={"User-Agent": "obhod-freeturn/3"})
     try:
-        with urllib.request.urlopen(request, timeout=API_TIMEOUT) as response:
-            if not allowed_url(response.geturl()):
+        with open_url(request, timeout=API_TIMEOUT) as response:
+            final_url = getattr(response, "geturl", lambda: url)()
+            if not allowed_url(final_url):
                 return ""
             body = response.read(CHECKSUMS_MAX + 1)
     except (OSError, ValueError):
@@ -322,12 +385,17 @@ def resolve_version(requested, lookup=None, digest_lookup=None):
 def allowed_url(url):
     try:
         parts = urllib.parse.urlsplit(url)
-    except ValueError:
+        port = parts.port
+    except (TypeError, ValueError):
         return False
-    if parts.scheme != "https":
-        return False
-    host = (parts.hostname or "").lower()
-    return host in ALLOWED_HOSTS
+    return (
+        parts.scheme == "https"
+        and (parts.hostname or "").lower() in ALLOWED_HOSTS
+        and parts.username is None
+        and parts.password is None
+        and port in (None, 443)
+        and not parts.fragment
+    )
 
 
 def cache_path(digest):
@@ -416,8 +484,8 @@ def download(url, expected):
         raise AgentError("bad_arg", "the script address must be https on github", "fetch")
     request = urllib.request.Request(url, headers={"User-Agent": "obhod-freeturn/3"})
     try:
-        with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT) as response:
-            final = response.geturl()
+        with open_url(request, timeout=FETCH_TIMEOUT) as response:
+            final = getattr(response, "geturl", lambda: url)()
             if not allowed_url(final):
                 raise AgentError("bad_arg", "the download ended outside github", "fetch")
             body = response.read(MAX_SCRIPT_BYTES + 1)
@@ -919,8 +987,8 @@ def scripts_probe(flags):
         raise AgentError("bad_arg", "the script address must be https on github", "scripts_probe")
     request = urllib.request.Request(url, headers={"User-Agent": "obhod-freeturn/3"})
     try:
-        with urllib.request.urlopen(request, timeout=PROBE_TIMEOUT) as response:
-            final = response.geturl()
+        with open_url(request, timeout=PROBE_TIMEOUT) as response:
+            final = getattr(response, "geturl", lambda: url)()
             if not allowed_url(final):
                 raise AgentError("bad_arg", "the download ended outside github", "scripts_probe")
             body = response.read(MAX_SCRIPT_BYTES + 1)

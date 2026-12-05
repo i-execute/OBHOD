@@ -21,6 +21,7 @@ PROTECTED = (
     "BOT/inline.py",
     "BOT/ratelimit.py",
     "BOT/releases.py",
+    "BOT/release_versions.py",
     "BOT/rkn_live.py",
     "BOT/rkn_update.py",
     "BOT/seclog.py",
@@ -190,50 +191,147 @@ def literal(name: str, body: str):
 
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
-FREETURN_EXTRA_PINNED_VERSIONS = frozenset({"v5.0.0", "v5.1.0"})
+VERSION_TAG = re.compile(r"^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$")
 
 
 def check_release_pins() -> list[str]:
     problems: list[str] = []
-    xray = read(ROOT / "Storage" / "remote" / "xray_agent.py")
-    assets = literal("ASSETS", xray) or {}
-    digests = literal("DIGESTS", xray) or {}
-    pinned = str(literal("PINNED", xray) or "")
-    if not re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+$", pinned):
-        problems.append("xray_agent.py must keep a pinned core version")
-    for asset in sorted(set(assets.values())):
-        value = str(digests.get(asset, "") or "")
-        if not HEX64.match(value):
-            problems.append("xray_agent.py has no pinned digest for the %s asset" % asset)
+    registry = read(ROOT / "BOT" / "release_versions.py")
+    freeturn_releases = literal("FREETURN_RELEASES", registry) or {}
+    xray_releases = literal("XRAY_RELEASES", registry) or {}
     turn = read(ROOT / "Storage" / "remote" / "freeturn_agent.py")
-    scripts = literal("SCRIPT_SHA256", turn) or {}
-    fallback = str(literal("FALLBACK_VERSION", turn) or "")
-    if fallback not in scripts:
-        problems.append("freeturn_agent.py must pin the digest of its fallback version")
-    for version, value in sorted(scripts.items()):
-        if not HEX64.match(str(value or "")):
-            problems.append("freeturn_agent.py has a broken digest for %s" % version)
+    xray_agent = read(ROOT / "Storage" / "remote" / "xray_agent.py")
     bot = read(ROOT / "BOT" / "freeturn.py")
-    bot_pins = literal("PINNED_SCRIPT_SHA256", bot) or {}
-    bot_fallback = str(literal("FALLBACK_VERSION", bot) or "")
-    if bot_fallback not in bot_pins:
-        problems.append("freeturn.py must pin the digest of its fallback version")
-    if sorted(bot_pins) != sorted(scripts):
-        problems.append("freeturn.py and freeturn_agent.py must pin the same versions")
-    agent_versions = {str(literal("MIN_VERSION", turn) or ""), fallback} | set(FREETURN_EXTRA_PINNED_VERSIONS)
-    bot_versions = {str(literal("MIN_VERSION", bot) or ""), bot_fallback} | set(FREETURN_EXTRA_PINNED_VERSIONS)
-    if set(scripts) != agent_versions:
-        problems.append("freeturn_agent.py must pin only the minimum, fallback, and approved release versions")
-    if set(bot_pins) != bot_versions:
-        problems.append("freeturn.py must pin only the minimum, fallback, and approved release versions")
-    if scripts != bot_pins or fallback != bot_fallback:
-        problems.append("freeturn bot and agent pins must match")
+    xrayrpc = read(ROOT / "BOT" / "xrayrpc.py")
+    dpi = read(ROOT / "BOT" / "dpi.py")
+
+    if not isinstance(freeturn_releases, dict):
+        problems.append("release_versions.py must define the FreeTurn release registry")
+        freeturn_releases = {}
+    if not isinstance(xray_releases, dict):
+        problems.append("release_versions.py must define the Xray release registry")
+        xray_releases = {}
+    if set(freeturn_releases) != {"minimum", "compatibility", "fallback"}:
+        problems.append("release_versions.py must define approved FreeTurn minimum, compatibility, and fallback releases")
+
+    minimum_release = freeturn_releases.get("minimum")
+    fallback_release = freeturn_releases.get("fallback")
+    compatibility_releases = freeturn_releases.get("compatibility")
+    if not isinstance(minimum_release, dict) or not isinstance(fallback_release, dict):
+        problems.append("release_versions.py must pin FreeTurn minimum and fallback releases")
+        minimum_release = minimum_release if isinstance(minimum_release, dict) else {}
+        fallback_release = fallback_release if isinstance(fallback_release, dict) else {}
+    if not isinstance(compatibility_releases, (list, tuple)):
+        problems.append("release_versions.py must list approved FreeTurn compatibility releases")
+        compatibility_releases = ()
+
+    entries = [minimum_release, *compatibility_releases, fallback_release]
+    freeturn_pins: dict[str, str] = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            problems.append("release_versions.py contains an invalid FreeTurn release entry")
+            continue
+        version = str(item.get("version", "") or "")
+        value = str(item.get("sha256", "") or "")
+        if not VERSION_TAG.fullmatch(version):
+            problems.append("release_versions.py contains an invalid FreeTurn release version")
+        if not HEX64.fullmatch(value):
+            problems.append("release_versions.py has no valid FreeTurn installer digest for %s" % (version or "an approved release"))
+        if version in freeturn_pins:
+            problems.append("release_versions.py contains a duplicate FreeTurn version: %s" % version)
+        freeturn_pins[version] = value
+    fallback = str(fallback_release.get("version", "") or "")
+    freeturn_minimum = str(minimum_release.get("version", "") or "")
+    if not fallback or fallback not in freeturn_pins:
+        problems.append("release_versions.py must pin the FreeTurn fallback installer digest")
+    if not freeturn_minimum or freeturn_minimum not in freeturn_pins:
+        problems.append("release_versions.py must keep the FreeTurn minimum version pinned")
+    if VERSION_TAG.fullmatch(fallback) and VERSION_TAG.fullmatch(freeturn_minimum):
+        fallback_tuple = tuple(int(part) for part in fallback[1:].split("."))
+        freeturn_minimum_tuple = tuple(int(part) for part in freeturn_minimum[1:].split("."))
+        if fallback_tuple < freeturn_minimum_tuple:
+            problems.append("the FreeTurn fallback must not be below its protected minimum")
+
+    xray_minimum_release = xray_releases.get("minimum")
+    xray_recommended_release = xray_releases.get("recommended")
+    if (
+        set(xray_releases) != {"minimum", "recommended"}
+        or not isinstance(xray_minimum_release, dict)
+        or not isinstance(xray_recommended_release, dict)
+    ):
+        problems.append("release_versions.py must define the Xray minimum and recommended releases")
+        xray_minimum_release = xray_minimum_release if isinstance(xray_minimum_release, dict) else {}
+        xray_recommended_release = xray_recommended_release if isinstance(xray_recommended_release, dict) else {}
+    xray_minimum = str(xray_minimum_release.get("version", "") or "")
+    xray_pinned = str(xray_recommended_release.get("version", "") or "")
+    xray_digests = xray_recommended_release.get("sha256", {})
+    if not VERSION_TAG.fullmatch(xray_minimum):
+        problems.append("release_versions.py must keep a valid Xray minimum version")
+    if not VERSION_TAG.fullmatch(xray_pinned):
+        problems.append("release_versions.py must keep a valid recommended Xray version")
+    if VERSION_TAG.fullmatch(xray_minimum) and VERSION_TAG.fullmatch(xray_pinned):
+        minimum_tuple = tuple(int(part) for part in xray_minimum[1:].split("."))
+        pinned_tuple = tuple(int(part) for part in xray_pinned[1:].split("."))
+        if pinned_tuple < minimum_tuple:
+            problems.append("the recommended Xray release must not be below its protected minimum")
+    assets = literal("ASSETS", xray_agent) or {}
+    if not isinstance(assets, dict):
+        problems.append("xray_agent.py must keep its architecture-to-asset map")
+        assets = {}
+    if not isinstance(xray_digests, dict):
+        problems.append("release_versions.py must include recommended Xray release digests")
+        xray_digests = {}
+    for asset in sorted(set(assets.values())):
+        value = str(xray_digests.get(asset, "") or "")
+        if not HEX64.fullmatch(value):
+            problems.append("release_versions.py has no pinned Xray digest for the %s asset" % asset)
+
+    if 'return release_versions.agent_config("freeturn")' not in turn:
+        problems.append("freeturn agent must load its versions from the central release registry")
+    if 'return release_versions.agent_config("xray")' not in xray_agent:
+        problems.append("xray agent must load its versions from the central release registry")
+    if 'MIN_VERSION = release_versions.FREETURN_MIN_VERSION' not in bot:
+        problems.append("freeturn.py must read its minimum version from release_versions.py")
+    if 'FALLBACK_VERSION = release_versions.FREETURN_FALLBACK_VERSION' not in bot:
+        problems.append("freeturn.py must read its fallback version from release_versions.py")
+    if 'PINNED_SCRIPT_SHA256 = dict(release_versions.FREETURN_PINNED_SCRIPT_SHA256)' not in bot:
+        problems.append("freeturn.py must read its installer pins from release_versions.py")
+    if 'MIN_VERSION = _RELEASE_CONFIG["min_version"]' not in turn or 'FALLBACK_VERSION = _RELEASE_CONFIG["fallback_version"]' not in turn:
+        problems.append("freeturn_agent.py must use the embedded central minimum and fallback versions")
+    if 'SCRIPT_SHA256 = dict(_RELEASE_CONFIG["script_sha256"])' not in turn:
+        problems.append("freeturn_agent.py must use the embedded central installer pins")
+    if 'embed_agent_config("freeturn", source)' not in bot:
+        problems.append("freeturn.py must embed the central release registry in its standalone agent")
+    if 'RECOMMENDED_VERSION = release_versions.XRAY_RECOMMENDED_VERSION' not in xrayrpc:
+        problems.append("xrayrpc.py must read its recommended version from release_versions.py")
+    if 'PINNED_SHA256 = dict(release_versions.XRAY_PINNED_SHA256)' not in xrayrpc:
+        problems.append("xrayrpc.py must read its release digests from release_versions.py")
+    if 'MIN_CORE_TAG = release_versions.XRAY_MINIMUM_VERSION' not in dpi or 'MIN_CORE = release_versions.XRAY_MIN_CORE' not in dpi:
+        problems.append("dpi.py must keep Xray's minimum-version protection connected to release_versions.py")
+    if 'MIN_CORE = tuple(_RELEASE_CONFIG["min_core"])' not in xray_agent or 'MIN_CORE_TAG = _RELEASE_CONFIG["min_core_tag"]' not in xray_agent:
+        problems.append("xray_agent.py must use the embedded central minimum-version protection")
+    if 'PINNED = _RELEASE_CONFIG["recommended_version"]' not in xray_agent or 'DIGESTS = dict(_RELEASE_CONFIG["digests"])' not in xray_agent:
+        problems.append("xray_agent.py must use the embedded recommended version and digest pins")
+    if 'embed_agent_config("xray", source)' not in xrayrpc:
+        problems.append("xrayrpc.py must embed the central release registry in its standalone agent")
     if "if not expected:" not in turn:
         problems.append("freeturn_agent.py must refuse an install script without a published digest")
     if "checksums.txt" not in turn or "https://github.com" not in turn:
         problems.append("freeturn_agent.py must read the release checksums from github")
     if "checksums.txt" not in bot:
         problems.append("freeturn.py must read the release checksums of a newer tag")
+
+    release_tags = set(freeturn_pins) | {xray_minimum, xray_pinned}
+    for version in release_tags:
+        for label, source in (
+            ("freeturn.py", bot),
+            ("freeturn_agent.py", turn),
+            ("xrayrpc.py", xrayrpc),
+            ("xray_agent.py", xray_agent),
+            ("dpi.py", dpi),
+        ):
+            if version and version in source:
+                problems.append("%s duplicates release version %s instead of reading release_versions.py" % (label, version))
     bundle_pin = str(literal("BUNDLED_INSTALL_SHA256", turn) or "")
     bundle_path = ROOT / "Storage" / "remote" / "freeturn_install.b64"
     if not HEX64.match(bundle_pin):

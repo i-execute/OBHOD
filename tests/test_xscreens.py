@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from BOT import i18n, screens, subs, ui, xscreens
+from BOT import i18n, release_versions, screens, subs, ui, xscreens
 from BOT.store import State
 from BOT.scan import ScanResult, security_fits
 from BOT.ui import MAX_BUTTONS, count_buttons
@@ -14,14 +14,17 @@ def view(security: str = "reality", network: str = "raw") -> xscreens.XrayView:
 
     state = XrayState()
     state.inbounds.append(new_inbound("vless", 443, network, security))
-    return xscreens.XrayView(state=state, core={"installed": True, "service": "active", "version": "26.10.31"})
+    return xscreens.XrayView(
+        state=state,
+        core={"installed": True, "service": "active", "version": release_versions.XRAY_MINIMUM_VERSION.removeprefix("v")},
+    )
 
 
 def test_home_and_core_line() -> None:
     item = view()
     html = xscreens.home(item).to_html()
     assert "Xray" in html
-    assert "26.10.31" in html
+    assert release_versions.XRAY_MINIMUM_VERSION.removeprefix("v") in html
     assert count_buttons(html) <= MAX_BUTTONS
     assert i18n.t("HOME_CORE_MISSING") in xscreens.core_line(xscreens.XrayView(state=item.state, core={"installed": False}), i18n.translator())
     assert i18n.t("HOME_CORE_MISSING", "zh") in xscreens.core_line(xscreens.XrayView(state=item.state, core={"installed": False}, lang="zh"), i18n.translator("zh"))
@@ -209,7 +212,7 @@ def test_subs_screen_keeps_one_link_in_a_collapsed_block() -> None:
 def test_core_screen_with_and_without_state() -> None:
     item = view()
     html = xscreens.core_screen(item).to_html()
-    assert "26.10.31" in html
+    assert release_versions.XRAY_MINIMUM_VERSION.removeprefix("v") in html
     empty = xscreens.XrayView(state=item.state)
     assert i18n.t("XR_CORE_UNKNOWN") in xscreens.core_screen(empty).to_html()
 
@@ -263,7 +266,7 @@ def test_confirm_logs_busy() -> None:
 
 
 def test_version_row_and_defaults() -> None:
-    assert "xr:core:ver:latest" in xscreens.version_row("v26.10.31")
+    assert "xr:core:ver:latest" in xscreens.version_row(release_versions.XRAY_MINIMUM_VERSION)
     assert len(xscreens.default_targets()) >= 100
     assert xscreens.stat_line(new_inbound("vless", 443, "raw", "reality")) == "vless 443 raw reality"
 

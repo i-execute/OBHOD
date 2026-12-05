@@ -1,0 +1,6 @@
+OBHOD PR #29 validation package
+Branch: xray-qr-ui
+Base/head before local fix: b8daf9b7bfe1ae2b850ac48225543759aed7167c
+Local changes: Storage/remote/freeturn_agent.py, Storage/remote/xray_agent.py, tools/obhod_protection.baseline.json
+Checks: pytest -q; pyflakes; compileall; watchdog policy and verify; git diff --check. All passed.
+No commit or push was made. See the accompanying patch file for just the fix.

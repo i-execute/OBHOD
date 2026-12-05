@@ -5,10 +5,20 @@ from pathlib import Path
 
 import pytest
 
-from BOT import dpi, dscreens, i18n
+from BOT import dpi, dscreens, i18n, release_versions
 
 ROOT = Path(__file__).resolve().parents[1]
 XRAY = ROOT / "Storage" / "remote" / "xray_agent.py"
+XRAY_MIN_VERSION = release_versions.XRAY_MINIMUM_VERSION
+
+
+def _version_before(tag: str) -> str:
+    parts = [int(part) for part in tag.removeprefix("v").split(".")]
+    parts[-1] -= 1
+    return "v" + ".".join(str(part) for part in parts)
+
+
+XRAY_BELOW_MIN_VERSION = _version_before(XRAY_MIN_VERSION)
 
 
 def load(path: Path, name: str):
@@ -48,14 +58,14 @@ def test_the_kernel_floor_matches_the_vendor_builds(release: str, expected: bool
 
 def test_a_kernel_outside_the_known_series_is_never_called_patched() -> None:
     assert dpi.kernel_status("6.16.20-1-amd64") == (dpi.KERNEL_UNKNOWN, "6.16")
-    report = dpi.assess(fingerprints=["firefox"], networks=["raw"], core="v26.10.31", kernel=dpi.kernel_state("6.16.20-1-amd64"))
+    report = dpi.assess(fingerprints=["firefox"], networks=["raw"], core=XRAY_MIN_VERSION, kernel=dpi.kernel_state("6.16.20-1-amd64"))
     assert "kernel_untracked" in report.keys()
     assert "kernel_old" not in report.keys()
     assert report.level() in {"warn", "bad"}
 
 
 def test_a_patched_kernel_with_no_listener_is_clean() -> None:
-    report = dpi.assess(fingerprints=["firefox"], networks=["raw"], core="v26.10.31", kernel=fixed_kernel())
+    report = dpi.assess(fingerprints=["firefox"], networks=["raw"], core=XRAY_MIN_VERSION, kernel=fixed_kernel())
     assert report.level() == "ok"
     assert "kernel_fixed" in report.keys()
     assert "core_fixed" in report.keys()
@@ -63,7 +73,7 @@ def test_a_patched_kernel_with_no_listener_is_clean() -> None:
 
 
 def test_an_open_mptcp_listener_is_a_blocker() -> None:
-    report = dpi.assess(fingerprints=["firefox"], networks=["raw"], core="v26.10.31", kernel=old_kernel())
+    report = dpi.assess(fingerprints=["firefox"], networks=["raw"], core=XRAY_MIN_VERSION, kernel=old_kernel())
     assert report.level() == "bad"
     assert report.by_key("mptcp_listener") is not None
     assert report.by_key("mptcp_listener").value == "443"
@@ -73,10 +83,10 @@ def test_an_open_mptcp_listener_is_a_blocker() -> None:
 
 
 def test_the_fingerprint_advice_separates_mass_from_synthetic() -> None:
-    mass = dpi.assess(fingerprints=["chrome"], networks=["raw"], core="v26.10.31", kernel=fixed_kernel())
+    mass = dpi.assess(fingerprints=["chrome"], networks=["raw"], core=XRAY_MIN_VERSION, kernel=fixed_kernel())
     assert mass.by_key("fp_mass") is not None
     assert mass.by_key("fp_mass").level == "warn"
-    synth = dpi.assess(fingerprints=["randomized"], networks=["raw"], core="v26.10.31", kernel=fixed_kernel())
+    synth = dpi.assess(fingerprints=["randomized"], networks=["raw"], core=XRAY_MIN_VERSION, kernel=fixed_kernel())
     assert synth.by_key("fp_synthetic") is not None
     assert synth.by_key("fp_synthetic").level == "bad"
     assert synth.level() == "bad"
@@ -87,8 +97,8 @@ def test_an_old_core_is_a_blocker() -> None:
     assert report.core_ok is False
     assert report.level() == "bad"
     assert "core_old" in report.keys()
-    assert dpi.core_ok("v26.10.31") is True
-    assert dpi.core_ok("v26.10.30") is False
+    assert dpi.core_ok(XRAY_MIN_VERSION) is True
+    assert dpi.core_ok(XRAY_BELOW_MIN_VERSION) is False
     assert dpi.core_ok("") is False
 
 
@@ -96,7 +106,7 @@ def test_a_mass_hosting_address_is_flagged() -> None:
     report = dpi.assess(
         fingerprints=["firefox"],
         networks=["raw"],
-        core="v26.10.31",
+        core=XRAY_MIN_VERSION,
         asn="AS50340",
         organisation="Selectel Ltd",
         country="RU",
@@ -110,9 +120,9 @@ def test_a_mass_hosting_address_is_flagged() -> None:
 
 
 def test_xhttp_alone_keeps_a_warning() -> None:
-    report = dpi.assess(fingerprints=["firefox"], networks=["xhttp"], core="v26.10.31", kernel=fixed_kernel())
+    report = dpi.assess(fingerprints=["firefox"], networks=["xhttp"], core=XRAY_MIN_VERSION, kernel=fixed_kernel())
     assert "xhttp_only" in report.keys()
-    mixed = dpi.assess(fingerprints=["firefox"], networks=["xhttp", "raw"], core="v26.10.31", kernel=fixed_kernel())
+    mixed = dpi.assess(fingerprints=["firefox"], networks=["xhttp", "raw"], core=XRAY_MIN_VERSION, kernel=fixed_kernel())
     assert "xhttp_only" not in mixed.keys()
 
 
@@ -125,11 +135,11 @@ def test_the_collector_reads_inbounds_and_the_core_book() -> None:
 
     marks, networks, version = dpi.collect(
         [Inbound("firefox", "raw"), Inbound("firefox", "xhttp"), Inbound("chrome", "raw", "tls"), Inbound("", "grpc")],
-        {"version": "v26.10.31"},
+        {"version": XRAY_MIN_VERSION},
     )
     assert marks == ["firefox"]
     assert networks == ["raw", "xhttp", "grpc"]
-    assert version == "v26.10.31"
+    assert version == XRAY_MIN_VERSION
     assert dpi.collect(None, None) == ([], [], "")
     assert dpi.collect([], "junk") == ([], [], "")
 
@@ -154,7 +164,7 @@ def test_the_summary_is_flat_and_serialisable() -> None:
 
 
 def test_the_quote_never_leaks_a_raw_exception() -> None:
-    report = dpi.assess(fingerprints=["chrome"], networks=["raw"], core="v26.10.31", kernel=old_kernel())
+    report = dpi.assess(fingerprints=["chrome"], networks=["raw"], core=XRAY_MIN_VERSION, kernel=old_kernel())
     for lang in ("en", "ru", "zh"):
         t = i18n.translator(lang)
         text = dscreens.dpi_quote(t, report)
@@ -209,7 +219,7 @@ def test_the_agent_reports_the_mptcp_state(tmp_path: Path, monkeypatch: pytest.M
     ]
     assert module.mptcp_warnings({"mptcp": 0, "migrate": 0}) == []
     report = module.state_report()
-    assert report["min_core"] == "v26.10.31"
+    assert report["min_core"] == XRAY_MIN_VERSION
     assert report["advisory"] == "CVE-2026-98432"
     assert "mptcp" in report
 
@@ -217,9 +227,9 @@ def test_the_agent_reports_the_mptcp_state(tmp_path: Path, monkeypatch: pytest.M
 def test_the_agent_refuses_a_core_below_the_advisory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XRAY_ROOT", str(tmp_path))
     module = load(XRAY, "obhod_xray_agent_core")
-    assert module.core_too_old("v26.10.30") is True
-    assert module.core_too_old("v26.10.31") is False
+    assert module.core_too_old(XRAY_BELOW_MIN_VERSION) is True
+    assert module.core_too_old(XRAY_MIN_VERSION) is False
     with pytest.raises(module.ScriptError) as caught:
-        module.install_core("v26.10.30", "", "", False)
+        module.install_core(XRAY_BELOW_MIN_VERSION, "", "", False)
     assert caught.value.code == "core_too_old"
     assert "CVE-2026-98432" in caught.value.message

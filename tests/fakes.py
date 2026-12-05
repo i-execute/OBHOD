@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from BOT import release_versions
 from BOT.app import Bot
 from BOT.guard import BanState, SshState
 from BOT.store import State
@@ -415,7 +416,7 @@ class FakeFtControl:
                 "euid": 0,
                 "arch": "x86_64",
                 "method": "systemd",
-                "version": "v4.1.2",
+                "version": release_versions.FREETURN_MIN_VERSION,
                 "config": {
                     "method": "systemd",
                     "backend": "new",
@@ -441,7 +442,7 @@ class FakeFtControl:
                 "euid": 0,
                 "arch": "x86_64",
                 "method": config.method,
-                "version": "v4.1.2",
+                "version": release_versions.FREETURN_MIN_VERSION,
                 "config": dict(config.to_dict(), obf_key=self.key),
             }
         )

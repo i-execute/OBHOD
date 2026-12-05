@@ -93,7 +93,7 @@ def test_xray_vless_settings_omit_fallbacks_and_parse_real_mlkem768_output(tmp_p
     )
     assert ve.auth_kind() == "mlkem768"
 
-    xr_agent = load_module("xr_agent_r29_vless", "Storage/remote/xray_agent.py")
+    xr_agent = load_module("xray_agent_vless_config", "Storage/remote/xray_agent.py")
     sample_stdout = (
         "Authentication: X25519, not Post-Quantum\n"
         f'"decryption": "mlkem768x25519plus.native.600s.{x25519_priv_43}",\n'
@@ -127,7 +127,7 @@ def test_antiddos_port_scan_excludes_vpn_ports_and_ufw_opens_inbound_ports(monke
     assert antiddos.SYN_RATE >= 150
     assert antiddos.SCAN_RATE >= 50
 
-    xr_agent = load_module("xr_agent_r29_ufw", "Storage/remote/xray_agent.py")
+    xr_agent = load_module("xray_agent_firewall_rules", "Storage/remote/xray_agent.py")
     seen_cmds: list[list[str]] = []
 
     def fake_run(argv: list[str], timeout: int = 30, check: bool = False):
@@ -194,7 +194,7 @@ def test_single_subscription_url_has_no_json_suffix_and_serves_incy_base64(tmp_p
     reg = bot.state.xray.sub_registry("203.0.113.10", [])
     reg_path = tmp_path / "subs.json"
     reg_path.write_text(json.dumps(reg), encoding="utf-8")
-    sub_srv = load_module("sub_srv_r29", "Storage/remote/sub_server.py")
+    sub_srv = load_module("subscription_server_wizard", "Storage/remote/sub_server.py")
     monkeypatch.setattr(sub_srv, "REGISTRY", str(reg_path))
     sub_srv.CACHE["key"] = None
     sub_srv.CACHE["body"] = None

@@ -21,7 +21,7 @@ def button_labels(doc: Any) -> list[str]:
     return re.findall(r"<tg-button[^>]*>(.*?)</tg-button>", doc.to_html())
 
 
-def test_round17_home_clean_no_selected_tag_and_no_emoji_toggle(tmp_path: Path) -> None:
+def test_home_clean_no_selected_tag_and_no_emoji_toggle(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     bot.state.language = "ru"
     bot.state.core = "xray"
@@ -38,7 +38,7 @@ def test_round17_home_clean_no_selected_tag_and_no_emoji_toggle(tmp_path: Path) 
     assert "nav:emoji" in button_datas(set_doc)
 
 
-def test_round17_all_busy_screens_have_no_buttons(tmp_path: Path) -> None:
+def test_all_busy_screens_have_no_buttons(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     bot.state.language = "ru"
     assert count_buttons(screens.busy_screen("work", "ru").to_html()) == 0
@@ -47,7 +47,7 @@ def test_round17_all_busy_screens_have_no_buttons(tmp_path: Path) -> None:
     assert count_buttons(dscreens.busy(bot.debug.view(), "work").to_html()) == 0
 
 
-def test_round17_commands_and_menu() -> None:
+def test_commands_and_menu() -> None:
     items = commands.menu(i18n.translator("ru"))
     assert [(item["command"], item["description"]) for item in items] == [
         ("start", i18n.t("CMD_START_DESC", "ru")),
@@ -62,7 +62,7 @@ def test_round17_commands_and_menu() -> None:
     assert commands.known("/vless_raw_xhttp_reality_raskur").name == "vless_raw_xhttp_reality_raskur"
 
 
-def test_round17_no_triple_dots_in_russian_strings() -> None:
+def test_no_triple_dots_in_russian_strings() -> None:
     from BOT.strings import RU
 
     offenders = []
@@ -73,7 +73,7 @@ def test_round17_no_triple_dots_in_russian_strings() -> None:
 
 
 
-def test_round17_inline_sends_pure_notepad_emoji_and_deletes_message(tmp_path: Path) -> None:
+def test_inline_sends_pure_notepad_emoji_and_deletes_message(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     bot.state.language = "ru"
     token = inline.token_for("xr_sub_port", "-")
@@ -104,7 +104,7 @@ def test_round17_inline_sends_pure_notepad_emoji_and_deletes_message(tmp_path: P
     assert (1, 77) in bot.app.deleted
 
 
-def test_round17_inline_pure_marker_fallback_without_chosen_feedback(tmp_path: Path) -> None:
+def test_inline_pure_marker_fallback_without_chosen_feedback(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     bot.state.language = "ru"
     token = inline.token_for("xr_sub_port", "-")
@@ -117,7 +117,7 @@ def test_round17_inline_pure_marker_fallback_without_chosen_feedback(tmp_path: P
     assert bot.state.xray.sub_port == 9443
 
 
-def test_round17_inline_ip_scanner_keeps_independent_metadata_and_ports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_inline_ip_scanner_keeps_independent_metadata_and_ports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bot = make_bot(tmp_path)
     bot.state.language = "ru"
     monkeypatch.setattr(ipscan, "resolve_ip", lambda host: "77.88.55.242")
@@ -142,7 +142,7 @@ def test_round17_inline_ip_scanner_keeps_independent_metadata_and_ports(tmp_path
     assert len(after_kbd) == 1 and "switch_inline_query_current_chat" in after_kbd[0][0]
 
 
-def test_round17_tui_inline_disabled_warning_text_and_check(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_tui_inline_disabled_warning_text_and_check(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     expected = "THE BOT IS ALIVE AND WILL BE CONFIGURED, BUT ENABLE INLINE MODE"
     assert obhod_setup.INLINE_WARN_TEXT == expected
     assert i18n.t("TUI_INLINE_WARN", "en") == expected
@@ -162,7 +162,7 @@ def test_round17_tui_inline_disabled_warning_text_and_check(tmp_path: Path, caps
     assert "\033[" not in err
 
 
-def test_round17_terminal_alerts_follow_the_cold_palette(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_terminal_alerts_follow_the_cold_palette(monkeypatch: pytest.MonkeyPatch) -> None:
     from BOT.app import terminal_alert
 
     monkeypatch.setenv("OBHOD_FORCE_COLOR", "1")
@@ -172,7 +172,7 @@ def test_round17_terminal_alerts_follow_the_cold_palette(monkeypatch: pytest.Mon
     assert failure == "\033[1;38;2;88;98;196mfailure\033[0m"
 
 
-def test_round17_auto_protect_updates_identity_without_changing_the_freeturn_firewall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_auto_protect_updates_identity_without_changing_the_freeturn_firewall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import BOT.app
 
     bot = make_bot(tmp_path)

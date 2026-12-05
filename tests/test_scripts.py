@@ -2,15 +2,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from BOT import i18n, net, scripts
+from BOT import i18n, net, release_versions, scripts
 
 
 def test_every_target_names_its_url() -> None:
     for item in scripts.targets():
-        url = item.url("v4.1.2")
+        version = release_versions.FREETURN_MIN_VERSION
+        url = item.url(version)
         assert url.startswith("https://github.com/")
         assert url.endswith(item.asset.rsplit("/", 1)[-1])
-        assert "v4.1.2" in url
+        assert version in url
 
 
 def test_the_digest_must_be_hexadecimal() -> None:

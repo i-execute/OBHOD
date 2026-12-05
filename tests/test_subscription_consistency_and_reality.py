@@ -170,7 +170,7 @@ def test_no_clients_anywhere_and_all_inbounds_hosted_on_single_sub(tmp_path: Pat
     reg_file = tmp_path / "subscriptions.json"
     reg_file.write_text(json.dumps(registry), encoding="utf-8")
 
-    sub_srv = load_module("sub_srv_r28", "Storage/remote/sub_server.py")
+    sub_srv = load_module("subscription_server_consistency", "Storage/remote/sub_server.py")
     monkeypatch.setattr(sub_srv, "REGISTRY", str(reg_file))
     sub_srv.CACHE["key"] = None
     sub_srv.CACHE["body"] = None
@@ -237,7 +237,7 @@ def test_subscription_url_never_changes_across_deletes_rotations_and_vps_reboot(
     assert len(ctl_after_reboot.synced_registries) == 1
     assert ctl_after_reboot.synced_registries[0][1] == 29123
 
-    xr_agent = load_module("xr_agent_r28", "Storage/remote/xray_agent.py")
+    xr_agent = load_module("xray_agent_subscriptions", "Storage/remote/xray_agent.py")
     unit_dir = tmp_path / "systemd"
     xr_agent.UNIT_DIR = str(unit_dir)
     xr_agent.STATE = str(tmp_path / "state")

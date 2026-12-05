@@ -18,11 +18,31 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+def _central_release_config():
+    config = globals().get("_OBHOD_RELEASE_CONFIG")
+    if isinstance(config, dict):
+        return config
+    try:
+        from BOT import release_versions
+    except ImportError:
+        import importlib.util
+
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        path = os.path.join(root, "BOT", "release_versions.py")
+        spec = importlib.util.spec_from_file_location("obh_release_versions", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("the central release registry is not available")
+        release_versions = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release_versions)
+    return release_versions.agent_config("xray")
+
+
+_RELEASE_CONFIG = _central_release_config()
 PROTO = 3
-PINNED = "v26.11.9"
+PINNED = _RELEASE_CONFIG["recommended_version"]
 RECOMMENDED_VERSION = PINNED
-MIN_CORE = (26, 10, 31)
-MIN_CORE_TAG = "v26.10.31"
+MIN_CORE = tuple(_RELEASE_CONFIG["min_core"])
+MIN_CORE_TAG = _RELEASE_CONFIG["min_core_tag"]
 MIN_CORE_ADVISORY = "CVE-2026-98432"
 GODEBUG = "multipathtcp=0"
 PROC_MPTCP = "/proc/sys/net/mptcp/enabled"
@@ -40,15 +60,7 @@ ASSETS = {
     "s390x": "s390x",
     "riscv64": "riscv64",
 }
-DIGESTS = {
-    "64": "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
-    "arm64-v8a": "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be",
-    "arm32-v7a": "19c51e08a6562705fb1cb032a84fd87df21d7e27b194f035be7e754dbe3a97b3",
-    "arm32-v6": "955be2b84854ba566b2afc6c20186967e5a0ce7b2078e0f4e9a99e3aac662f38",
-    "32": "225343a01db48e23c1d3091e7fa45971b0d12c20943927846a4a87da374e384d",
-    "s390x": "5657912fbd7429d8a0202dccd8815a297fe49d009216a5359af238ebb6f0db4c",
-    "riscv64": "296884b8601ee95dba31e6664c6121d80e33697382a1f564f05b028e61601a84",
-}
+DIGESTS = dict(_RELEASE_CONFIG["digests"])
 API_URL = "https://api.github.com/repos/XTLS/Xray-core/releases/latest"
 API_TTL = 600
 API_FAIL_TTL = 300
@@ -336,18 +348,29 @@ SAFE_VERSION = re.compile(r"^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$")
 
 def safe_url(url, redirect=False):
     if url.startswith("file://"):
+        if redirect:
+            raise ScriptError("bad_arg", "a release redirect cannot use a local file", "download")
         path = os.path.realpath(url[len("file://") :])
         roots = tuple(os.path.realpath(item).rstrip("/") + "/" for item in ALLOWED_FILES)
         if not any(path.startswith(item) for item in roots):
             raise ScriptError("bad_arg", "a local release must live under /opt, /tmp or /usr/local/bin", "download")
         return url
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except (TypeError, ValueError):
+        raise ScriptError("bad_arg", "the release url is invalid", "download") from None
     if parsed.scheme != "https":
         raise ScriptError("bad_arg", "the release must be fetched over https", "download")
-    if parsed.hostname not in ALLOWED_HOSTS:
-        raise ScriptError("bad_arg", "the release host %s is not allowed" % parsed.hostname, "download")
-    if parsed.username or parsed.password:
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_HOSTS:
+        raise ScriptError("bad_arg", "the release host %s is not allowed" % host, "download")
+    if parsed.username is not None or parsed.password is not None:
         raise ScriptError("bad_arg", "the release url must not carry credentials", "download")
+    if port not in (None, 443):
+        raise ScriptError("bad_arg", "the release url must use the default https port", "download")
+    if parsed.fragment:
+        raise ScriptError("bad_arg", "the release url must not contain a fragment", "download")
     if not redirect and not parsed.path.endswith(".zip") and not parsed.path.endswith(".dgst"):
         raise ScriptError("bad_arg", "only a release archive or its digest can be fetched", "download")
     return url
@@ -357,11 +380,33 @@ DOWNLOAD_LIMIT = 256 * 1024 * 1024
 MAX_REDIRECTS = 3
 
 
+def allowed_api_url(url):
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except (TypeError, ValueError):
+        return False
+    return (
+        parsed.scheme == "https"
+        and (parsed.hostname or "").lower() == "api.github.com"
+        and parsed.username is None
+        and parsed.password is None
+        and port in (None, 443)
+        and re.fullmatch(r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/latest", parsed.path) is not None
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+
 class GuardedRedirect(urllib.request.HTTPRedirectHandler):
     max_redirections = MAX_REDIRECTS
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        safe_url(newurl, redirect=True)
+        if allowed_api_url(req.full_url):
+            if not allowed_api_url(newurl):
+                raise ValueError("the metadata redirect is not allowed")
+        else:
+            safe_url(newurl, redirect=True)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -399,6 +444,8 @@ def download(url, target):
     request = urllib.request.Request(url, headers={"User-Agent": "curl/8.5.0"})
     try:
         with open_url(request, 120) as response:
+            final_url = getattr(response, "geturl", lambda: url)()
+            safe_url(final_url, redirect=True)
             copy_limited(response, target)
     except ScriptError:
         raise
@@ -434,8 +481,11 @@ def latest_tag(timeout=15, use_cache=True):
             headers={"User-Agent": "curl/8.5.0", "Accept": "application/vnd.github+json"},
         )
         with open_url(request, timeout) as response:
+            final_url = getattr(response, "geturl", lambda: API_URL)()
+            if not allowed_api_url(final_url):
+                raise ValueError("the metadata URL is not allowed")
             body = json.loads(response.read(1024 * 1024).decode("utf-8"))
-        candidate = str(body.get("tag_name", "") or "").strip()
+        candidate = str(body.get("tag_name", "") or "").strip() if isinstance(body, dict) else ""
         if SAFE_VERSION.fullmatch(candidate):
             tag = candidate
             reason = ""
@@ -509,7 +559,7 @@ def mptcp_warnings(state):
 
 def install_core(version, url, sha256, force):
     if not SAFE_VERSION.match(str(version or "")):
-        raise ScriptError("bad_arg", "the version must look like v26.10.31", "download")
+        raise ScriptError("bad_arg", "the version tag is malformed", "download")
     if core_too_old(version):
         raise ScriptError(
             "core_too_old",

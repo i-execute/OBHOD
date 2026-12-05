@@ -47,7 +47,7 @@ def test_subscription_endpoint_and_bundle_never_expose_freeturn(tmp_path: Path) 
     assert "freeturn://" not in dumped
     assert "vless://" in dumped
 
-    sub_mod = load_module("round18_sub_server", SUB_SERVER_PATH)
+    sub_mod = load_module("subscription_server_agent", SUB_SERVER_PATH)
     mixed_entry = {
         "links": [
             "vless://uuid@203.0.113.10:34567?security=reality#sub",
@@ -144,7 +144,7 @@ def test_pasting_tailnet_key_raises_random_port_inbound_and_permanent_domain_wit
 
 
 def test_xray_agent_never_touches_port_443_for_tunnel(monkeypatch) -> None:
-    agent = load_module("round18_xray_agent", XRAY_AGENT_PATH)
+    agent = load_module("xray_agent_tunnel", XRAY_AGENT_PATH)
     seen = []
 
     def fake_run(argv, timeout=180, check=False):

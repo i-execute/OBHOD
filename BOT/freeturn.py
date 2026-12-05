@@ -13,25 +13,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import releases
+from . import release_versions, releases
 from .shell import LocalShell, ShellError, ShellOutput, agent_argv
 
 PROTO = 3
 SCRIPT_REPO = "hackdiaz-dev/free-turn-proxy"
 PORT_FLOOR = 1024
 PORT_CEIL = 65535
-MIN_VERSION = "v4.1.2"
-FALLBACK_VERSION = "v4.2.1"
+MIN_VERSION = release_versions.FREETURN_MIN_VERSION
+FALLBACK_VERSION = release_versions.FREETURN_FALLBACK_VERSION
 RECOMMENDED_VERSION = FALLBACK_VERSION
 DEFAULT_VERSION = FALLBACK_VERSION
 RELEASE_URL = "https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/{version}/{asset}"
 SCRIPT_URL = RELEASE_URL
-PINNED_SCRIPT_SHA256 = {
-    "v4.1.2": "91fcea2aa5558d019431da31aa1f32baa0ffb943600529810e073ffa22f83100",
-    "v4.2.1": "e17725c29237d344c1607d1391c91d977521834508640dc158f9b21c06414916",
-    "v5.0.0": "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b",
-    "v5.1.0": "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b",
-}
+PINNED_SCRIPT_SHA256 = dict(release_versions.FREETURN_PINNED_SCRIPT_SHA256)
 VERSION_CHOICES = ("latest", MIN_VERSION)
 CHECKSUMS_ASSET = "checksums.txt"
 CHECKSUMS_HOSTS = ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
@@ -135,6 +130,7 @@ def agent_code() -> str:
         source = AGENT_PATH.read_text(encoding="utf-8")
     except OSError as exc:
         raise FtError(f"the freeturn script is missing next to the bot: {exc}", "internal") from None
+    source = release_versions.embed_agent_config("freeturn", source)
     try:
         packed = "".join(SCRIPT_B64_PATH.read_text(encoding="ascii").split())
     except OSError:
@@ -161,11 +157,30 @@ def checksums_url(version: str = FALLBACK_VERSION) -> str:
 def allowed_checksums_url(url: str) -> bool:
     try:
         parts = urllib.parse.urlsplit(url)
+        port = parts.port
     except ValueError:
         return False
-    if parts.scheme != "https":
-        return False
-    return (parts.hostname or "").lower() in CHECKSUMS_HOSTS
+    return (
+        parts.scheme == "https"
+        and (parts.hostname or "").lower() in CHECKSUMS_HOSTS
+        and not parts.username
+        and not parts.password
+        and port in (None, 443)
+    )
+
+
+class ChecksumsRedirect(urllib.request.HTTPRedirectHandler):
+    max_redirections = 3
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not allowed_checksums_url(newurl):
+            raise ValueError("the FreeTurn checksum redirect is not allowed")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def open_checksums_url(request: urllib.request.Request, timeout: float):
+    opener = urllib.request.build_opener(ChecksumsRedirect)
+    return opener.open(request, timeout=timeout)
 
 
 def digest_of_checksums(body: bytes) -> str:
@@ -189,7 +204,7 @@ def fetch_release_digest(version: str, timeout: float = CHECKSUMS_TIMEOUT) -> st
         return ""
     request = urllib.request.Request(url, headers={"User-Agent": "obhod-releases/1"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_checksums_url(request, timeout=timeout) as response:
             if not allowed_checksums_url(response.geturl()):
                 return ""
             body = response.read(CHECKSUMS_MAX + 1)

@@ -7,7 +7,8 @@
     "BOT/guard.py": "bea381db2ce10d69806a88495e48e6d272f57f7db94fe3e82a54cebef7003f8d",
     "BOT/inline.py": "e6d81b107d9ce11bba8f1cd6f7ad24e3413d7bd992b2c625aff326a5a394d950",
     "BOT/ratelimit.py": "42caff3e46368ba39fff9f7fce015bdb094904e6b8ef4ad9bf95a3eb2b1d9328",
-    "BOT/releases.py": "636b3d49dd397b58fcdd9fa9c4fd10fdf740c44572b9a079929fe3d6fda678bc",
+    "BOT/release_versions.py": "ff9760f1400981a7da16f4b94bbdb6533e048d9f7a02d62184a7ca7da05be339",
+    "BOT/releases.py": "cdbf678672946363b7e0a921535e2d0b56e960ca8cdfdad6b98c23292d14bba8",
     "BOT/rkn_live.py": "b83ff77d7a1073f44b9c91ac9ebd7308120953a1cfa0f99108dfb13c06afcf08",
     "BOT/rkn_update.py": "d3b92f60bd2ee42626e4dac7de9d770f85990365e02f027ccb8e762b12a89ca7",
     "BOT/seclog.py": "63690ada1741536a6d103ae0423c17925e37b0b567e9d85fa2e1bc2cd569be21",
@@ -18,13 +19,13 @@
     "Storage/remote/cloudflared_agent.py": "59ddb207b91dc1a44cfcb65cde8f939a06d1a8dfd57327606d597494bf3dcda8",
     "Storage/remote/ddos_agent.py": "2c8691a17ca6e3168901335382358d5fbb140d1d76076dcb64c8d27bfe8436cb",
     "Storage/remote/fail2ban_agent.py": "e7a4929a5e170928b2594317a3f650dd61760732b5ef2a9065b0b7088676b184",
-    "Storage/remote/freeturn_agent.py": "2398f2b90aa0627d35ef7be1d878e9a37566507cc05bbf72a1f14be47bfbc079",
+    "Storage/remote/freeturn_agent.py": "cce7325d2c1f1b1cc7466b213264f798968eae5479ed43fe359f89e8b4f77d94",
     "Storage/remote/freeturn_install.b64": "46ea4924fb5167967ba7f035e67f22705dae132bcf61a637a0a476434ed67798",
     "Storage/remote/rkn_upstream_agent.py": "47eb3352cb758281b8ba22fb0f5f64087d4d3a815294d11fb09f7bd62c484cee",
     "Storage/remote/ssh_agent.py": "474d2d480a96bdaf2d79c94c74908128aff70dfd141207e6e69f7005fc545e6b",
     "Storage/remote/sub_server.py": "f769499d19bf398f0933a7bc507cc97c19e6190eb9c0cce2b689839c7bdca49d",
-    "Storage/remote/xray_agent.py": "3b274a9e2443dfa0cdfd777b1c52ba96bff39ed77dba6ec5c56268b888bfe0ef",
-    "tools/obhod_watchdog.py": "1ee62e3c725752d8e914eaf9cbbe79af44dfd9a51738a9dedefe6a4d77f8a123"
+    "Storage/remote/xray_agent.py": "f6e3c24a816b0addaf09afeaec4b1f8e773cc8a9724b9a156998caba024ef200",
+    "tools/obhod_watchdog.py": "02a770bc3cd4dd1ea4a60cb387f61d09e1d5b16b029ba4ceff5a2c414b5777af"
   },
   "policy": [
     "dangerous_calls",

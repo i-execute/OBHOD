@@ -93,7 +93,7 @@ def test_xray_creates_inbounds_without_auto_owner_or_auto_raw(tmp_path: Path) ->
 
 
 def test_freeturn_never_auto_creates_owner_but_keeps_existing_owner(tmp_path: Path, monkeypatch, capsys) -> None:
-    ft = load_agent("ft_agent_r27", "Storage/remote/freeturn_agent.py")
+    ft = load_agent("ft_agent_owner_migration", "Storage/remote/freeturn_agent.py")
     root = tmp_path / "ft_root"
     wg_conf = tmp_path / "ft-wg0.conf"
     root.mkdir(parents=True, exist_ok=True)
@@ -194,7 +194,7 @@ def test_subs_screen_blocks_dummy_links_and_uses_json_endpoint(tmp_path: Path, m
     reg_file = tmp_path / "registry.json"
     reg_file.write_text(json.dumps(registry), encoding="utf-8")
 
-    sub_mod = load_agent("sub_srv_r27", "Storage/remote/sub_server.py")
+    sub_mod = load_agent("subscription_server_routes", "Storage/remote/sub_server.py")
     monkeypatch.setattr(sub_mod, "REGISTRY", str(reg_file))
     sub_mod.CACHE["key"] = None
     sub_mod.CACHE["body"] = None
@@ -227,7 +227,7 @@ def test_update_messages_have_no_empty_paragraphs_and_clean_newlines(tmp_path: P
         view,
         info,
         ["fetch", "compare", "apply", "verify", "restarting"],
-        {"target": "abcdef123456", "subject": "round 27"},
+        {"target": "abcdef123456", "subject": "owner access migration"},
     )
     rich = screens.update_cumulative_screen(view, blocks)
     html = rich.to_html()
@@ -276,7 +276,7 @@ def test_funnel_port_preserved_on_key_rotation_and_switchable_manually(tmp_path:
 
 
 def test_xray_agent_force_reauth_and_turns_off_old_funnel_port(monkeypatch) -> None:
-    agent = load_agent("xr_agent_r27", "Storage/remote/xray_agent.py")
+    agent = load_agent("xray_agent_tailscale_reauth", "Storage/remote/xray_agent.py")
     cmds: list[list[str]] = []
     switched = {"done": False}
 

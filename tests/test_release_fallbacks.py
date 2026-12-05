@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import importlib.util
+import json
 import re
 import urllib.error
 from email.message import Message
@@ -10,11 +11,25 @@ from typing import Any
 
 import pytest
 
-from BOT import freeturn, i18n, xrayrpc
+from BOT import freeturn, i18n, release_versions, xrayrpc
 
 ROOT = Path(__file__).resolve().parent.parent
 XRAY_AGENT = ROOT / "Storage" / "remote" / "xray_agent.py"
 TURN_AGENT = ROOT / "Storage" / "remote" / "freeturn_agent.py"
+FT_MIN_VERSION = release_versions.FREETURN_MIN_VERSION
+FT_FALLBACK_VERSION = release_versions.FREETURN_FALLBACK_VERSION
+FT_COMPATIBILITY_VERSIONS = release_versions.FREETURN_COMPATIBILITY_VERSIONS
+XRAY_MIN_VERSION = release_versions.XRAY_MINIMUM_VERSION
+XRAY_RECOMMENDED_VERSION = release_versions.XRAY_RECOMMENDED_VERSION
+
+
+def _version_before(tag: str) -> str:
+    parts = [int(part) for part in tag.removeprefix("v").split(".")]
+    parts[-1] -= 1
+    return "v" + ".".join(str(part) for part in parts)
+
+
+FT_BELOW_MIN_VERSION = _version_before(FT_MIN_VERSION)
 
 
 def load(path: Path, name: str) -> Any:
@@ -134,6 +149,25 @@ def test_the_rate_limit_headers_are_understood() -> None:
     assert module.api_rate_limited(other) is False
 
 
+def test_xray_api_and_asset_redirects_stay_on_approved_hosts() -> None:
+    module = load(XRAY_AGENT, "xray_guarded_redirects")
+    api_request = module.urllib.request.Request(module.API_URL)
+    asset_url = (
+        "https://github.com/XTLS/Xray-core/releases/download/%s/Xray-linux-64.zip" % XRAY_RECOMMENDED_VERSION
+    )
+    asset_request = module.urllib.request.Request(asset_url)
+
+    with pytest.raises(ValueError, match="metadata redirect"):
+        module.GuardedRedirect().redirect_request(
+            api_request, None, 302, "Found", {}, "https://evil.example/latest"
+        )
+    with pytest.raises(module.ScriptError, match="not allowed"):
+        module.GuardedRedirect().redirect_request(
+            asset_request, None, 302, "Found", {}, "https://evil.example/Xray-linux-64.zip"
+        )
+    assert not module.allowed_api_url("https://api.github.com:444/releases/latest")
+
+
 def test_a_good_tag_is_cached_and_an_empty_one_is_not_trusted(monkeypatch: pytest.MonkeyPatch) -> None:
     module = load(XRAY_AGENT, "xray_agent_cache")
     module.API_CACHE.clear()
@@ -147,29 +181,28 @@ def test_a_good_tag_is_cached_and_an_empty_one_is_not_trusted(monkeypatch: pytes
             return None
 
         def read(self, _limit: int = 0) -> bytes:
-            return b'{"tag_name": "v26.10.31"}'
+            return json.dumps({"tag_name": XRAY_MIN_VERSION}).encode("utf-8")
 
     def answer(request: object, timeout: float = 0) -> Answer:
         calls.append(1)
         return Answer()
 
     monkeypatch.setattr(module, "open_url", answer)
-    assert module.latest_tag() == "v26.10.31"
-    assert module.latest_tag() == "v26.10.31"
+    assert module.latest_tag() == XRAY_MIN_VERSION
+    assert module.latest_tag() == XRAY_MIN_VERSION
     assert len(calls) == 1
     assert module.API_REASON == ""
 
 
-def test_the_v4_2_1_fallback_and_v5_pins_are_explicit() -> None:
-    assert freeturn.MIN_VERSION == "v4.1.2"
-    assert freeturn.FALLBACK_VERSION == "v4.2.1"
-    assert freeturn.DEFAULT_VERSION == freeturn.FALLBACK_VERSION
-    assert freeturn.PINNED_SCRIPT_SHA256[freeturn.FALLBACK_VERSION] == "e17725c29237d344c1607d1391c91d977521834508640dc158f9b21c06414916"
-    assert freeturn.PINNED_SCRIPT_SHA256["v5.0.0"] == "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b"
-    assert freeturn.PINNED_SCRIPT_SHA256["v5.1.0"] == "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b"
-    assert freeturn.script_url(freeturn.FALLBACK_VERSION).endswith("/v4.2.1/install.sh")
-    assert freeturn.script_url("v5.0.0").endswith("/v5.0.0/install.sh")
-    assert freeturn.script_url("v5.1.0").endswith("/v5.1.0/install.sh")
+def test_the_central_freeturn_fallback_and_compatibility_pins_are_used() -> None:
+    assert freeturn.MIN_VERSION == FT_MIN_VERSION
+    assert freeturn.FALLBACK_VERSION == FT_FALLBACK_VERSION
+    assert freeturn.DEFAULT_VERSION == FT_FALLBACK_VERSION
+    assert freeturn.PINNED_SCRIPT_SHA256 == release_versions.FREETURN_PINNED_SCRIPT_SHA256
+    assert set(FT_COMPATIBILITY_VERSIONS) <= set(freeturn.PINNED_SCRIPT_SHA256)
+    assert freeturn.script_url(FT_FALLBACK_VERSION).endswith(f"/{FT_FALLBACK_VERSION}/install.sh")
+    for version in FT_COMPATIBILITY_VERSIONS:
+        assert freeturn.script_url(version).endswith(f"/{version}/install.sh")
 
 
 def test_the_not_pinned_error_is_translated_everywhere() -> None:
@@ -197,66 +230,56 @@ def test_every_architecture_maps_to_an_asset_the_release_ships() -> None:
     assert "server-linux-amd64" in freeturn.ASSET_BY_ARCH.values()
     for arch in ("x86_64", "aarch64", "armv7l"):
         assert freeturn.core_url(freeturn.FALLBACK_VERSION, arch).startswith(
-            "https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/v4.2.1/"
+            "https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/%s/" % FT_FALLBACK_VERSION
         )
 
 
 def test_the_pin_points_at_the_published_release() -> None:
     module = load(TURN_AGENT, "freeturn_agent_published")
     assert module.SCRIPT_REPO == "hackdiaz-dev/free-turn-proxy"
-    assert module.MIN_VERSION == freeturn.MIN_VERSION == "v4.1.2"
-    assert module.FALLBACK_VERSION == freeturn.FALLBACK_VERSION == "v4.2.1"
-    assert module.script_url(module.FALLBACK_VERSION).endswith("/v4.2.1/install.sh")
-    assert module.SCRIPT_SHA256 == freeturn.PINNED_SCRIPT_SHA256
-    assert module.resolve_version("latest", lookup=lambda repo: ("v4.2.1", "")) == ("v4.2.1", "api")
+    assert module.MIN_VERSION == freeturn.MIN_VERSION == FT_MIN_VERSION
+    assert module.FALLBACK_VERSION == freeturn.FALLBACK_VERSION == FT_FALLBACK_VERSION
+    assert module.script_url(module.FALLBACK_VERSION).endswith(f"/{FT_FALLBACK_VERSION}/install.sh")
+    assert module.SCRIPT_SHA256 == freeturn.PINNED_SCRIPT_SHA256 == release_versions.FREETURN_PINNED_SCRIPT_SHA256
+    assert module.resolve_version("latest", lookup=lambda repo: (FT_FALLBACK_VERSION, "")) == (FT_FALLBACK_VERSION, "api")
 
 
-def test_exactly_one_xray_version_is_kept_as_the_fallback() -> None:
-    from BOT import xray
+def test_xray_minimum_and_recommendation_remain_separate_central_pins() -> None:
+    from BOT import dpi, xray
 
     module = load(XRAY_AGENT, "xray_agent_single_pin")
-    assert xray.XRAY_VERSION == module.MIN_CORE_TAG == "v26.10.31"
-    assert xray.RECOMMENDED_VERSION == xrayrpc.DEFAULT_VERSION == module.PINNED == "v26.11.9"
-    assert xray.VERSION_CHOICES == (xray.XRAY_VERSION, "latest")
+    assert xray.XRAY_VERSION == module.MIN_CORE_TAG == XRAY_MIN_VERSION
+    assert xray.RECOMMENDED_VERSION == xrayrpc.DEFAULT_VERSION == module.PINNED == XRAY_RECOMMENDED_VERSION
+    assert xray.VERSION_CHOICES == (XRAY_MIN_VERSION, "latest")
     assert xray.XrayState().install_version() == "latest"
-    assert xray.XrayState().pinned() == "v26.10.31"
+    assert xray.XrayState().pinned() == XRAY_MIN_VERSION
     state = xray.XrayState()
-    state.version = "v26.10.31"
-    assert state.install_version() == "v26.10.31"
+    state.version = XRAY_MIN_VERSION
+    assert state.install_version() == XRAY_MIN_VERSION
     state.version = "v0.0.1"
     assert state.install_version() == "latest"
+    assert dpi.MIN_CORE_TAG == XRAY_MIN_VERSION
 
 
-def test_the_xray_pins_are_the_published_release_digests() -> None:
+def test_the_xray_agent_and_bot_use_the_central_release_digests() -> None:
     module = load(XRAY_AGENT, "xray_agent_release_digests")
-    published = {
-        "64": "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
-        "arm64-v8a": "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be",
-        "arm32-v7a": "19c51e08a6562705fb1cb032a84fd87df21d7e27b194f035be7e754dbe3a97b3",
-        "arm32-v6": "955be2b84854ba566b2afc6c20186967e5a0ce7b2078e0f4e9a99e3aac662f38",
-        "32": "225343a01db48e23c1d3091e7fa45971b0d12c20943927846a4a87da374e384d",
-        "s390x": "5657912fbd7429d8a0202dccd8815a297fe49d009216a5359af238ebb6f0db4c",
-        "riscv64": "296884b8601ee95dba31e6664c6121d80e33697382a1f564f05b028e61601a84",
-    }
+    published = release_versions.XRAY_PINNED_SHA256
     assert module.DIGESTS == published
     assert xrayrpc.PINNED_SHA256 == published
-    assert len(published) == 7
+    assert len(published) == len(set(module.ASSETS.values()))
 
 
-def test_the_approved_freeturn_pins_match_between_bot_and_agent() -> None:
+def test_the_approved_freeturn_pins_match_the_central_registry() -> None:
     module = load(TURN_AGENT, "freeturn_agent_approved_pins")
-    expected_versions = {freeturn.MIN_VERSION, freeturn.FALLBACK_VERSION, "v5.0.0", "v5.1.0"}
+    expected_versions = release_versions.FREETURN_APPROVED_VERSIONS
     assert set(freeturn.PINNED_SCRIPT_SHA256) == expected_versions
-    assert module.SCRIPT_SHA256 == freeturn.PINNED_SCRIPT_SHA256
-    assert freeturn.MIN_VERSION == module.MIN_VERSION == "v4.1.2"
-    assert freeturn.FALLBACK_VERSION == module.FALLBACK_VERSION == "v4.2.1"
-    assert freeturn.PINNED_SCRIPT_SHA256["v5.0.0"] == "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b"
-    assert freeturn.PINNED_SCRIPT_SHA256["v5.1.0"] == "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b"
-    assert freeturn.VERSION_CHOICES == ("latest", freeturn.MIN_VERSION)
-    assert freeturn.resolve_version("latest", lambda repo: ("v5.0.0", "")) == ("v5.0.0", "api")
-    assert module.resolve_version("latest", lookup=lambda repo: ("v5.0.0", "")) == ("v5.0.0", "api")
-    assert freeturn.resolve_version("latest", lambda repo: ("v5.1.0", "")) == ("v5.1.0", "api")
-    assert module.resolve_version("latest", lookup=lambda repo: ("v5.1.0", "")) == ("v5.1.0", "api")
+    assert module.SCRIPT_SHA256 == freeturn.PINNED_SCRIPT_SHA256 == release_versions.FREETURN_PINNED_SCRIPT_SHA256
+    assert freeturn.MIN_VERSION == module.MIN_VERSION == FT_MIN_VERSION
+    assert freeturn.FALLBACK_VERSION == module.FALLBACK_VERSION == FT_FALLBACK_VERSION
+    assert freeturn.VERSION_CHOICES == ("latest", FT_MIN_VERSION)
+    for version in expected_versions:
+        assert freeturn.resolve_version("latest", lambda repo, tag=version: (tag, "")) == (version, "api")
+        assert module.resolve_version("latest", lookup=lambda repo, tag=version: (tag, "")) == (version, "api")
 
 
 def test_a_newer_freeturn_release_installs_with_its_published_digest() -> None:
@@ -273,11 +296,12 @@ def test_a_newer_freeturn_release_installs_with_its_published_digest() -> None:
 
 
 def test_the_checksums_file_is_parsed_strictly() -> None:
+    expected = release_versions.FREETURN_PINNED_SCRIPT_SHA256[FT_MIN_VERSION]
     body = (
         b"51592ed16012f48d7765ae61b4e8a19179c8903e2cbaa141dd5c11318985ac1a  client-darwin-amd64\n"
-        b"91fcea2aa5558d019431da31aa1f32baa0ffb943600529810e073ffa22f83100  install.sh\n"
+        + (expected + "  install.sh\n").encode("ascii")
     )
-    assert freeturn.digest_of_checksums(body) == "91fcea2aa5558d019431da31aa1f32baa0ffb943600529810e073ffa22f83100"
+    assert freeturn.digest_of_checksums(body) == expected
     assert freeturn.digest_of_checksums(b"") == ""
     assert freeturn.digest_of_checksums(b"not a checksum  install.sh\n") == ""
     assert freeturn.digest_of_checksums(b"zz  install.sh\n") == ""
@@ -286,14 +310,28 @@ def test_the_checksums_file_is_parsed_strictly() -> None:
 
 
 def test_the_checksums_are_read_from_github_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert freeturn.checksums_url("v4.1.2") == (
-        "https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/v4.1.2/checksums.txt"
+    assert freeturn.checksums_url(FT_MIN_VERSION) == (
+        "https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/%s/checksums.txt" % FT_MIN_VERSION
     )
-    assert freeturn.allowed_checksums_url(freeturn.checksums_url("v4.1.2")) is True
+    assert freeturn.allowed_checksums_url(freeturn.checksums_url(FT_MIN_VERSION)) is True
     assert freeturn.allowed_checksums_url("https://example.com/checksums.txt") is False
     assert freeturn.allowed_checksums_url("http://github.com/checksums.txt") is False
+    assert freeturn.allowed_checksums_url("https://user@github.com/checksums.txt") is False
+    assert freeturn.allowed_checksums_url("https://github.com:444/checksums.txt") is False
+    request = freeturn.urllib.request.Request(freeturn.checksums_url(FT_MIN_VERSION))
+    with pytest.raises(ValueError, match="checksum redirect"):
+        freeturn.ChecksumsRedirect().redirect_request(
+            request, None, 302, "Found", {}, "https://evil.example/checksums.txt"
+        )
     module = load(TURN_AGENT, "freeturn_agent_checksum_hosts")
-    assert module.allowed_url(freeturn.checksums_url("v4.1.2")) is True
+    assert module.allowed_url(freeturn.checksums_url(FT_MIN_VERSION)) is True
+    assert not module.allowed_url("https://user@github.com/checksums.txt")
+    assert not module.allowed_url("https://github.com:444/checksums.txt")
+    agent_request = module.urllib.request.Request(freeturn.checksums_url(FT_MIN_VERSION))
+    with pytest.raises(ValueError, match="asset redirect"):
+        module.GuardedRedirect().redirect_request(
+            agent_request, None, 302, "Found", {}, "https://evil.example/checksums.txt"
+        )
     freeturn.CHECKSUMS_CACHE.clear()
     monkeypatch.setattr(freeturn, "fetch_release_digest", lambda tag, timeout=None: "")
     assert freeturn.release_digest("v4.2.0") == ""
@@ -313,10 +351,11 @@ def test_real_api_rate_limit_uses_recommended_versions_without_tokens(status: in
         raise urllib.error.HTTPError("https://api.github.com/releases/latest", status, "limited", headers, io.BytesIO(b""))
 
     releases.clear()
-    monkeypatch.setattr(releases.urllib.request, "urlopen", limited)
+    monkeypatch.setattr(releases, "open_url", limited)
     assert freeturn.resolve_version("latest") == (freeturn.FALLBACK_VERSION, "fallback")
     ft_agent = load(TURN_AGENT, "freeturn_rate_limit_full")
     ft_agent.API_CACHE.clear()
+    monkeypatch.setattr(ft_agent, "open_url", limited)
     assert ft_agent.resolve_version("latest") == (ft_agent.FALLBACK_VERSION, "fallback")
     xr_agent = load(XRAY_AGENT, "xray_rate_limit_full")
     monkeypatch.setattr(xr_agent, "open_url", limited)
@@ -334,13 +373,13 @@ def test_latest_releases_must_respect_minimum_even_with_valid_digest() -> None:
     from BOT import dpi
 
     agent = load(TURN_AGENT, "freeturn_below_min")
-    for lookup in (lambda repo: ("v4.1.1", ""),):
+    for lookup in (lambda repo: (FT_BELOW_MIN_VERSION, ""),):
         with pytest.raises(freeturn.FtError):
             freeturn.resolve_version("latest", lookup, lambda tag: "a" * 64)
         with pytest.raises(agent.AgentError):
             agent.resolve_version("latest", lookup, lambda tag: "a" * 64)
-    assert freeturn.MIN_VERSION == agent.MIN_VERSION == "v4.1.2"
-    assert dpi.MIN_CORE_TAG == "v26.10.31"
+    assert freeturn.MIN_VERSION == agent.MIN_VERSION == FT_MIN_VERSION
+    assert dpi.MIN_CORE_TAG == XRAY_MIN_VERSION
 
 
 def test_large_github_release_payload_is_read_completely(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -362,7 +401,7 @@ def test_large_github_release_payload_is_read_completely(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(xr, "open_url", lambda request, timeout: Answer())
     assert xr.latest_tag(use_cache=False) == "v26.12.1"
-    monkeypatch.setattr(releases.urllib.request, "urlopen", lambda request, timeout: Answer())
+    monkeypatch.setattr(releases, "open_url", lambda request, timeout: Answer())
     releases.clear()
     assert releases.latest_tag("XTLS/Xray-core", use_cache=False) == ("v26.12.1", "")
     releases.clear()
