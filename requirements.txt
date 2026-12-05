@@ -1,1 +1,2 @@
 goygram>=0.8.28
+qrcode[pil]>=7.4

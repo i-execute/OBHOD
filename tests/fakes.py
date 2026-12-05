@@ -44,6 +44,7 @@ class FakeApp:
     def __init__(self) -> None:
         self.deleted: list[tuple[int, int]] = []
         self.messages: list[dict[str, Any]] = []
+        self.photos: list[dict[str, Any]] = []
         self.sent_rich: list[dict[str, Any]] = []
         self.edited_rich: list[dict[str, Any]] = []
         self.inline_edits: list[dict[str, Any]] = []
@@ -57,6 +58,10 @@ class FakeApp:
 
     async def send_msg(self, chat_id: int, text: str, **kw: Any) -> None:
         self.messages.append({"chat_id": int(chat_id), "text": text, **kw})
+
+    async def send_photo(self, chat_id: int, photo: Any, caption: str = "", **kw: Any) -> None:
+        content = photo.getvalue() if hasattr(photo, "getvalue") else bytes(photo)
+        self.photos.append({"chat_id": int(chat_id), "photo": content, "caption": caption, **kw})
 
     async def send_rich(self, chat_id: int, rich: Any, **kw: Any) -> None:
         self.sent_rich.append({"chat_id": int(chat_id), "rich": rich, **kw})

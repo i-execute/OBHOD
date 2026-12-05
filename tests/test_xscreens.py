@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from BOT import i18n, screens, subs, xscreens
+from BOT import i18n, screens, subs, ui, xscreens
 from BOT.store import State
 from BOT.scan import ScanResult, security_fits
 from BOT.ui import MAX_BUTTONS, count_buttons
@@ -73,6 +73,32 @@ def test_links_screen_renders_links() -> None:
     html = xscreens.links_screen(view(), inbound, "host", links).to_html()
     assert "vless://uuid" in html
     assert "copy_text" in html
+    assert f'data="xr:qr:{inbound.id}:0"' in html
+    assert i18n.t("XR_LINKS_QR", name="owner") in html
+
+
+def test_links_qr_label_is_localized_and_icon_is_optional() -> None:
+    inbound = new_inbound("vless", 443, "raw", "reality")
+    links = [("owner", "vless://uuid@host:443?security=reality")]
+    original = ui.icons_on()
+    try:
+        for language in i18n.LANGUAGES:
+            item = view()
+            item.lang = language
+            html = xscreens.links_screen(item, inbound, "host", links).to_html()
+            assert i18n.t("XR_LINKS_QR", language, name="owner") in html
+
+        ui.use_icons(True)
+        with_icons = xscreens.links_screen(view(), inbound, "host", links).to_html()
+        assert "<tg-emoji" in with_icons
+        assert i18n.t("XR_LINKS_QR", name="owner") in with_icons
+
+        ui.use_icons(False)
+        without_icons = xscreens.links_screen(view(), inbound, "host", links).to_html()
+        assert "<tg-emoji" not in without_icons
+        assert i18n.t("XR_LINKS_QR", name="owner") in without_icons
+    finally:
+        ui.use_icons(original)
 
 
 def test_links_screen_moves_a_long_link_into_the_summary() -> None:
@@ -83,6 +109,7 @@ def test_links_screen_moves_a_long_link_into_the_summary() -> None:
     assert "<details>" in html
     assert long_link in html
     assert "copy_text" not in html
+    assert f'data="xr:qr:{inbound.id}:0"' in html
 
 
 def test_inbound_screen_offers_a_list_for_fixed_choices() -> None:

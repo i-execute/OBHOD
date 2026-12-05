@@ -546,13 +546,17 @@ def links_screen(view: XrayView, inbound: XrayInbound, address: str, links: list
     if not links:
         blocks.append(quote(bold(t("XR_LINKS_EMPTY"))))
     copyable = []
-    for name, link in links[:MAX_LINKS]:
+    qr_actions = []
+    for index, (name, link) in enumerate(links[:MAX_LINKS]):
         button_html = copy_row(t("XR_LINKS_COPY", name=name), link)
         if button_html:
             copyable.append(button_html)
+        if link:
+            qr_actions.append(row(button(t("XR_LINKS_QR", name=name), f"xr:qr:{inbound.id}:{index}", icon="scan")))
         blocks.append(long_block(name, link))
     buttons = [
         *copyable,
+        *qr_actions,
         row(button(t("UI_REFRESH"), f"xr:link:{inbound.id}", icon="refresh")),
         back_row(f"xr:in:{inbound.id}", view.lang),
     ]

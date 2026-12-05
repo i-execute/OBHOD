@@ -2112,7 +2112,7 @@ class Bot:
             log.exception("callback failed: %s", data)
             await self.render(chat_id, msg_id, screens.error_screen(self.view(), self.tr()("ERR_CRASH_TITLE"), f"{type(exc).__name__}: {exc}"))
             return
-        if data.startswith("xr:") and not data.startswith(("xr:home", "xr:in:nav")):
+        if data.startswith("xr:") and not data.startswith(("xr:home", "xr:in:nav", "xr:qr:")):
             try:
                 await self.subs_sync()
             except Exception as exc:
@@ -2128,7 +2128,7 @@ class Bot:
 
     def slow_action(self, data: str) -> bool:
         text = str(data or "")
-        if not text.startswith(LOADING_MARKS):
+        if not text.startswith(LOADING_MARKS) or text.startswith("xr:qr:"):
             return False
         return text not in LOADING_SKIP
 
