@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from BOT import release_versions
+
 ROOT = Path(__file__).resolve().parent.parent
 TOOL = ROOT / "tools" / "obhod_watchdog.py"
 BASELINE = ROOT / "tools" / "obhod_protection.baseline.json"
@@ -161,18 +163,41 @@ def test_the_cli_commands_work(tmp_path: Path, name: str) -> None:
     assert result.returncode == 0
 
 
-def test_an_unapproved_freeturn_pin_is_reported(tmp_path: Path) -> None:
+def test_a_freeturn_release_without_a_valid_digest_is_reported(tmp_path: Path) -> None:
     target = clone(tmp_path)
-    agent = target / "Storage" / "remote" / "freeturn_agent.py"
-    body = agent.read_text(encoding="utf-8").replace(
-        'FALLBACK_VERSION = "v4.2.1"\nSCRIPT_SHA256 = {\n',
-        'FALLBACK_VERSION = "v4.2.1"\nSCRIPT_SHA256 = {\n    "v4.2.2": "' + 'b' * 64 + '",\n',
-        1,
+    registry = target / "BOT" / "release_versions.py"
+    body = registry.read_text(encoding="utf-8")
+    fallback = release_versions.FREETURN_FALLBACK_VERSION
+    digest = release_versions.FREETURN_PINNED_SCRIPT_SHA256[fallback]
+    fallback_entry = (
+        '"fallback": {\n'
+        f'        "version": "{fallback}",\n'
+        f'        "sha256": "{digest}",'
     )
-    agent.write_text(body, encoding="utf-8")
+    tampered_entry = fallback_entry.replace(f'"sha256": "{digest}"', '"sha256": "invalid"')
+    assert fallback_entry in body
+    registry.write_text(body.replace(fallback_entry, tampered_entry, 1), encoding="utf-8")
     result = run_tool(target, "policy")
     assert result.returncode == 1
-    assert "approved release versions" in result.stdout
+    assert "no valid FreeTurn installer digest" in result.stdout
+
+
+def test_a_freeturn_fallback_below_its_minimum_is_reported(tmp_path: Path) -> None:
+    target = clone(tmp_path)
+    registry = target / "BOT" / "release_versions.py"
+    body = registry.read_text(encoding="utf-8")
+    minimum = release_versions.FREETURN_MIN_VERSION
+    parts = [int(part) for part in minimum.removeprefix("v").split(".")]
+    parts[-1] -= 1
+    below_minimum = "v" + ".".join(str(part) for part in parts)
+    fallback = release_versions.FREETURN_FALLBACK_VERSION
+    old = f'"fallback": {{\n        "version": "{fallback}",'
+    new = f'"fallback": {{\n        "version": "{below_minimum}",'
+    assert old in body
+    registry.write_text(body.replace(old, new, 1), encoding="utf-8")
+    result = run_tool(target, "policy")
+    assert result.returncode == 1
+    assert "FreeTurn fallback must not be below" in result.stdout
 
 
 def test_a_digestless_install_is_reported(tmp_path: Path) -> None:

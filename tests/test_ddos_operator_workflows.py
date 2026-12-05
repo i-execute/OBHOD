@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_ddos_agent() -> Any:
-    spec = importlib.util.spec_from_file_location("ddos_agent_r32", ROOT / "Storage" / "remote" / "ddos_agent.py")
+    spec = importlib.util.spec_from_file_location("ddos_agent_operator_workflows", ROOT / "Storage" / "remote" / "ddos_agent.py")
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

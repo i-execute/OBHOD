@@ -26,7 +26,7 @@ def _load_module(name: str, path: Path):
     return mod
 
 
-def test_task1_installer_renamed_to_underscore_everywhere() -> None:
+def test_installer_filename_uses_underscores_everywhere() -> None:
     assert (ROOT / "Storage" / "obhod_install.sh").is_file()
     assert not (ROOT / "Storage" / "obhod-install.sh").exists()
     bad_name = "obhod-" + "install.sh"
@@ -38,7 +38,7 @@ def test_task1_installer_renamed_to_underscore_everywhere() -> None:
     assert bad_name not in (ROOT / "get.sh").read_text(encoding="utf-8")
 
 
-def test_task2_emoji_pack_json_merged_into_icons_all_emoji() -> None:
+def test_emoji_pack_is_merged_into_icon_catalog() -> None:
     assert not (ROOT / "Storage" / "emoji-pack.json").exists()
     assert isinstance(icons.ALL_EMOJI, dict)
     assert len(icons.ALL_EMOJI) >= 400
@@ -49,7 +49,7 @@ def test_task2_emoji_pack_json_merged_into_icons_all_emoji() -> None:
         assert icons.ALL_EMOJI[ident] == glyph
 
 
-def test_task3_inline_query_budget_is_256_including_hash() -> None:
+def test_inline_query_length_budget_includes_hash() -> None:
     inline.configure("cd" * 32)
     assert inline.TOKEN_LEN == 10
     assert inline.MAX_QUERY == 256
@@ -76,7 +76,7 @@ def test_task3_inline_query_budget_is_256_including_hash() -> None:
         inline.value_for(inline.KIND_INPUT, prefix.strip(), -1, over_total_query, "en")
 
 
-def test_task4_title_cycle_uses_abxy_and_unicode_arrows() -> None:
+def test_title_cycle_uses_abxy_and_unicode_arrows() -> None:
     arrows = chr(0x2191) + chr(0x2193) + chr(0x2190) + chr(0x2192)
     assert inline.TITLE_CYCLE == ("ABXY", arrows)
     inline.configure("ef" * 32)
@@ -92,7 +92,7 @@ def test_task4_title_cycle_uses_abxy_and_unicode_arrows() -> None:
     assert [inline.title_symbol(i, 1) for i in range(4)] == list(arrows)
 
 
-def test_task5_readme_is_compact_and_keeps_install_and_clients() -> None:
+def test_readme_remains_compact_and_documents_install_and_clients() -> None:
     text = (ROOT / "README.md").read_text(encoding="utf-8")
     lines = text.splitlines()
     assert len(lines) <= 45
@@ -104,7 +104,7 @@ def test_task5_readme_is_compact_and_keeps_install_and_clients() -> None:
     assert "anton48/vk-turn-proxy-ios" in text
 
 
-def test_task6_cumulative_update_edits_and_minimal_boot_rich_with_summary(
+def test_update_edits_progressively_and_reports_restart_summary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(releases, "latest_tag_any", lambda repo: release())
@@ -179,10 +179,10 @@ def test_task6_cumulative_update_edits_and_minimal_boot_rich_with_summary(
     assert "FreeTurn" in boot_html
 
 
-def test_task7_tui_uninstall_and_nuke_skip_preflight_and_protect_caller(
+def test_tui_uninstall_and_nuke_skip_preflight_and_protect_caller(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    setup = _load_module("obhod_setup_r23", ROOT / "Storage" / "obhod_setup.py")
+    setup = _load_module("obhod_setup_checks", ROOT / "Storage" / "obhod_setup.py")
     monkeypatch.setattr(setup.os, "geteuid", lambda: 0)
     wiz = setup.Setup()
     wiz.action = "nuke"
@@ -209,8 +209,8 @@ def test_task7_tui_uninstall_and_nuke_skip_preflight_and_protect_caller(
     assert "PROTECTED" in res.stdout
 
 
-def test_task8_revoke_owner_and_reinstall_freeturn_and_xray_cores(tmp_path: Path) -> None:
-    agent = _load_module("ft_agent_r23", ROOT / "Storage" / "remote" / "freeturn_agent.py")
+def test_owner_revoke_and_core_reinstall_recover_cleanly(tmp_path: Path) -> None:
+    agent = _load_module("ft_agent_owner_revoke", ROOT / "Storage" / "remote" / "freeturn_agent.py")
     ft_root = tmp_path / "ft"
     owner_dir = ft_root / "clients" / "owner"
     auth_dir = ft_root / "auth"

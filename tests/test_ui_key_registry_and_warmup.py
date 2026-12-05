@@ -363,7 +363,7 @@ def test_freeturn_agent_locale_env_nft_accept_policy_drop_and_iptables_order(
     import subprocess as sp
 
     spec = importlib.util.spec_from_file_location(
-        "freeturn_agent_r15",
+        "freeturn_agent_locale",
         Path(__file__).resolve().parent.parent / "Storage" / "remote" / "freeturn_agent.py",
     )
     assert spec and spec.loader

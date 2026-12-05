@@ -171,7 +171,7 @@ def test_custom_sources_require_valid_cidr_entries() -> None:
 def test_source_ui_actions_are_bound_to_url_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
     import hashlib
-    from tests.test_round31 import _make_bot
+    from tests.test_rkn_network_protection import _make_bot
 
     bot = _make_bot(tmp_path)
     sent = []
@@ -1718,7 +1718,7 @@ def test_startup_never_overwrites_a_suspicious_firewall(kind: str, tmp_path: Pat
     import copy
     from types import SimpleNamespace
     import BOT.app as app_mod
-    from tests.test_round31 import _make_bot
+    from tests.test_rkn_network_protection import _make_bot
     bot = _make_bot(tmp_path)
     original = copy.deepcopy(bot.state.ddos)
     policy = antiddos.Policy.from_dict(original)
@@ -1817,7 +1817,7 @@ def test_adopt_policy_confirmation_has_warning_and_button(lang: str) -> None:
 @pytest.mark.parametrize("stale", ["none", "bot", "agent", "pending", "other_action"])
 def test_adopt_policy_checks_both_states_and_preserves_sources(stale: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
-    from tests.test_round31 import _make_bot
+    from tests.test_rkn_network_protection import _make_bot
     from BOT import dbg
     async def exercise() -> None:
         bot = _make_bot(tmp_path)

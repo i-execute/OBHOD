@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from BOT import release_versions
+
 ROOT = Path(__file__).resolve().parents[1]
 FREETURN = ROOT / "Storage" / "remote" / "freeturn_agent.py"
 XRAY = ROOT / "Storage" / "remote" / "xray_agent.py"
@@ -64,7 +66,8 @@ def test_the_freeturn_version_never_leaves_the_pins(freeturn) -> None:
 
 
 def test_the_freeturn_download_only_leaves_over_https(freeturn) -> None:
-    assert freeturn.allowed_url("https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/v4.1.2/install.sh")
+    url = "https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/%s/install.sh" % release_versions.FREETURN_MIN_VERSION
+    assert freeturn.allowed_url(url)
     for bad in ("http://github.com/x", "https://evil.example/x", "file:///etc/passwd", "https://github.com.evil.example/x", ""):
         assert freeturn.allowed_url(bad) is False
 
@@ -92,7 +95,8 @@ def test_the_freeturn_cache_is_rejected_when_tampered(freeturn, tmp_path: Path) 
 
 
 def test_the_xray_release_url_is_guarded(xray) -> None:
-    assert xray.safe_url("https://github.com/XTLS/Xray-core/releases/download/v26.10.31/Xray-linux-64.zip")
+    url = "https://github.com/XTLS/Xray-core/releases/download/%s/Xray-linux-64.zip" % release_versions.XRAY_MINIMUM_VERSION
+    assert xray.safe_url(url)
     for bad in ("http://github.com/XTLS/Xray-core/releases/download/v1/Xray-linux-64.zip", "https://evil.example/x.zip",
                 "https://github.com@evil.example/x.zip", "https://user:pass@github.com/x.zip", "file:///etc/passwd"):
         with pytest.raises(xray.ScriptError):
@@ -103,6 +107,8 @@ def test_the_xray_release_url_is_guarded(xray) -> None:
         xray.safe_url("file:///etc/shadow")
     with pytest.raises(xray.ScriptError):
         xray.safe_url("https://github.com/XTLS/Xray-core/releases/download/v1/page.html")
+    with pytest.raises(xray.ScriptError):
+        xray.safe_url("https://github.com:444/XTLS/Xray-core/releases/download/v1/Xray-linux-64.zip")
 
 
 def test_the_xray_flags_are_parsed_strictly(xray) -> None:

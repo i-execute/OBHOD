@@ -243,7 +243,7 @@ def test_xhttp_and_grpc_disable_tcp_mux_and_daemon_configs_have_unique_api_ports
 
 def test_agent_per_inbound_daemons_isolated_directories_and_independent_lifecycle(tmp_path: Path) -> None:
     root = tmp_path / "xroot"
-    agent = load_agent_with_root("xr_agent_r30_iso", root)
+    agent = load_agent_with_root("xray_agent_inbound_isolation", root)
     fake_core = Path(agent.CORE)
     fake_core.parent.mkdir(parents=True, exist_ok=True)
     fake_core.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
