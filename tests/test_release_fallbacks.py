@@ -160,14 +160,16 @@ def test_a_good_tag_is_cached_and_an_empty_one_is_not_trusted(monkeypatch: pytes
     assert module.API_REASON == ""
 
 
-def test_the_v4_2_1_fallback_and_v5_0_0_pin_are_explicit() -> None:
+def test_the_v4_2_1_fallback_and_v5_pins_are_explicit() -> None:
     assert freeturn.MIN_VERSION == "v4.1.2"
     assert freeturn.FALLBACK_VERSION == "v4.2.1"
     assert freeturn.DEFAULT_VERSION == freeturn.FALLBACK_VERSION
     assert freeturn.PINNED_SCRIPT_SHA256[freeturn.FALLBACK_VERSION] == "e17725c29237d344c1607d1391c91d977521834508640dc158f9b21c06414916"
     assert freeturn.PINNED_SCRIPT_SHA256["v5.0.0"] == "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b"
+    assert freeturn.PINNED_SCRIPT_SHA256["v5.1.0"] == "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b"
     assert freeturn.script_url(freeturn.FALLBACK_VERSION).endswith("/v4.2.1/install.sh")
     assert freeturn.script_url("v5.0.0").endswith("/v5.0.0/install.sh")
+    assert freeturn.script_url("v5.1.0").endswith("/v5.1.0/install.sh")
 
 
 def test_the_not_pinned_error_is_translated_everywhere() -> None:
@@ -243,15 +245,18 @@ def test_the_xray_pins_are_the_published_release_digests() -> None:
 
 def test_the_approved_freeturn_pins_match_between_bot_and_agent() -> None:
     module = load(TURN_AGENT, "freeturn_agent_approved_pins")
-    expected_versions = {freeturn.MIN_VERSION, freeturn.FALLBACK_VERSION, "v5.0.0"}
+    expected_versions = {freeturn.MIN_VERSION, freeturn.FALLBACK_VERSION, "v5.0.0", "v5.1.0"}
     assert set(freeturn.PINNED_SCRIPT_SHA256) == expected_versions
     assert module.SCRIPT_SHA256 == freeturn.PINNED_SCRIPT_SHA256
     assert freeturn.MIN_VERSION == module.MIN_VERSION == "v4.1.2"
     assert freeturn.FALLBACK_VERSION == module.FALLBACK_VERSION == "v4.2.1"
     assert freeturn.PINNED_SCRIPT_SHA256["v5.0.0"] == "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b"
+    assert freeturn.PINNED_SCRIPT_SHA256["v5.1.0"] == "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b"
     assert freeturn.VERSION_CHOICES == ("latest", freeturn.MIN_VERSION)
     assert freeturn.resolve_version("latest", lambda repo: ("v5.0.0", "")) == ("v5.0.0", "api")
     assert module.resolve_version("latest", lookup=lambda repo: ("v5.0.0", "")) == ("v5.0.0", "api")
+    assert freeturn.resolve_version("latest", lambda repo: ("v5.1.0", "")) == ("v5.1.0", "api")
+    assert module.resolve_version("latest", lookup=lambda repo: ("v5.1.0", "")) == ("v5.1.0", "api")
 
 
 def test_a_newer_freeturn_release_installs_with_its_published_digest() -> None:

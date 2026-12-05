@@ -777,18 +777,18 @@ def test_the_plan_rewrites_latest_to_the_resolved_tag(monkeypatch: pytest.Monkey
     assert "--script-sha256=" + freeturn.PINNED_SCRIPT_SHA256[freeturn.FALLBACK_VERSION] in joined
 
 
-def test_the_plan_uses_the_v5_pin_when_the_api_reports_it(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_plan_uses_the_v5_1_pin_when_the_api_reports_it(monkeypatch: pytest.MonkeyPatch) -> None:
     control = FtControl(shell=FakeShell())
-    monkeypatch.setattr(freeturn.releases, "latest_tag", lambda repo: ("v5.0.0", ""))
+    monkeypatch.setattr(freeturn.releases, "latest_tag", lambda repo: ("v5.1.0", ""))
     monkeypatch.setattr(
         freeturn,
         "release_digest",
-        lambda tag: pytest.fail("the approved v5.0.0 digest must not require a live checksum lookup"),
+        lambda tag: pytest.fail("the approved v5.1.0 digest must not require a live checksum lookup"),
     )
     items = control.plan_argv(["apply", "--version=latest"])
-    assert "--version=v5.0.0" in items
-    assert " ".join(items).count("releases/download/v5.0.0/install.sh") == 1
-    assert "--script-sha256=" + freeturn.PINNED_SCRIPT_SHA256["v5.0.0"] in items
+    assert "--version=v5.1.0" in items
+    assert " ".join(items).count("releases/download/v5.1.0/install.sh") == 1
+    assert "--script-sha256=" + freeturn.PINNED_SCRIPT_SHA256["v5.1.0"] in items
 
 
 def test_the_local_version_keeps_its_flag_and_a_pinned_script(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -802,8 +802,14 @@ def test_the_local_version_keeps_its_flag_and_a_pinned_script(monkeypatch: pytes
 def test_the_version_choices_are_backed_by_approved_pins() -> None:
     assert freeturn.VERSION_CHOICES == ("latest", "v4.1.2")
     assert freeturn.MIN_VERSION in freeturn.VERSION_CHOICES
-    assert set(freeturn.PINNED_SCRIPT_SHA256) == {freeturn.MIN_VERSION, freeturn.FALLBACK_VERSION, "v5.0.0"}
+    assert set(freeturn.PINNED_SCRIPT_SHA256) == {
+        freeturn.MIN_VERSION,
+        freeturn.FALLBACK_VERSION,
+        "v5.0.0",
+        "v5.1.0",
+    }
     assert freeturn.PINNED_SCRIPT_SHA256["v5.0.0"] == "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b"
+    assert freeturn.PINNED_SCRIPT_SHA256["v5.1.0"] == "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b"
     for item in freeturn.VERSION_CHOICES:
         if item == "latest":
             continue
@@ -819,9 +825,11 @@ def test_the_agent_resolves_the_version_the_same_way() -> None:
     assert module.resolve_version("", lookup=lambda repo: ("", "rate_limited"))[0] == module.FALLBACK_VERSION
     assert module.resolve_version("v4.1.2") == ("v4.1.2", "pinned")
     assert module.resolve_version("v5.0.0") == ("v5.0.0", "pinned")
+    assert module.resolve_version("v5.1.0") == ("v5.1.0", "pinned")
     assert module.resolve_version("local") == (module.FALLBACK_VERSION, "local")
     assert module.resolve_version("latest", lookup=lambda repo: ("v4.1.2", "")) == ("v4.1.2", "api")
     assert module.resolve_version("latest", lookup=lambda repo: ("v5.0.0", "")) == ("v5.0.0", "api")
+    assert module.resolve_version("latest", lookup=lambda repo: ("v5.1.0", "")) == ("v5.1.0", "api")
     module.release_digest = lambda tag: ""
     with pytest.raises(module.AgentError, match="no published"):
         module.resolve_version("latest", lookup=lambda repo: ("v4.2.0", ""))
@@ -832,10 +840,10 @@ def test_the_agent_resolves_the_version_the_same_way() -> None:
         assert caught.value.code == ("bad_arg" if gone == "v4.1.0" else "not_pinned"), gone
 
 
-def test_the_agent_passes_the_pinned_v5_tag_to_the_script() -> None:
+def test_the_agent_passes_the_pinned_v5_1_tag_to_the_script() -> None:
     module = load_agent()
-    plan = module.command_argv("apply", {"version": "latest"}, lookup=lambda repo: ("v5.0.0", ""))
-    assert "--version=v5.0.0" in plan
+    plan = module.command_argv("apply", {"version": "latest"}, lookup=lambda repo: ("v5.1.0", ""))
+    assert "--version=v5.1.0" in plan
     assert "--version=latest" not in plan
     assert "--version=local" in module.command_argv("apply", {"version": "local"})
     assert "--version=" + module.FALLBACK_VERSION in module.command_argv("apply", {"version": "latest"}, lookup=lambda repo: ("", "rate_limited"))
@@ -861,6 +869,9 @@ def test_the_agent_downloads_the_script_of_the_resolved_version(monkeypatch: pyt
     module.script_source({"version": "latest"}, lookup=lambda repo: ("v5.0.0", ""))
     assert seen["url"].endswith("/v5.0.0/install.sh")
     assert seen["digest"] == module.SCRIPT_SHA256["v5.0.0"]
+    module.script_source({"version": "latest"}, lookup=lambda repo: ("v5.1.0", ""))
+    assert seen["url"].endswith("/v5.1.0/install.sh")
+    assert seen["digest"] == module.SCRIPT_SHA256["v5.1.0"]
 
 
 def test_the_agent_recognises_a_rate_limited_api() -> None:
@@ -948,6 +959,7 @@ def test_bot_and_agent_share_the_approved_freeturn_pins() -> None:
         "v4.1.2": "91fcea2aa5558d019431da31aa1f32baa0ffb943600529810e073ffa22f83100",
         "v4.2.1": "e17725c29237d344c1607d1391c91d977521834508640dc158f9b21c06414916",
         "v5.0.0": "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b",
+        "v5.1.0": "970c2a6dda802bc2ba58be8ad94e66e2d602fb0248c4c00003eba7b77eefe14b",
     }
     assert freeturn.PINNED_SCRIPT_SHA256 == expected
     assert freeturn.MIN_VERSION == "v4.1.2"
