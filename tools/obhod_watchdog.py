@@ -190,7 +190,7 @@ def literal(name: str, body: str):
 
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
-FREETURN_EXTRA_PINNED_VERSIONS = frozenset({"v5.0.0"})
+FREETURN_EXTRA_PINNED_VERSIONS = frozenset({"v5.0.0", "v5.1.0"})
 
 
 def check_release_pins() -> list[str]:
