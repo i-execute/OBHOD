@@ -232,6 +232,7 @@ class CoreState:
     asset: str = ""
     fallback: bool = False
     fallback_version: str = ""
+    daemons: dict[str, str] = field(default_factory=dict)
 
     @property
     def running(self) -> bool:
@@ -259,6 +260,10 @@ class CoreState:
             asset=str(raw.get("asset", "") or ""),
             fallback=bool(raw.get("fallback", False)),
             fallback_version=str(raw.get("fallback_version", "") or ""),
+            daemons={
+                str(key)[:16]: str(value)[:16]
+                for key, value in (raw.get("daemons") or {}).items()
+            } if isinstance(raw.get("daemons"), dict) else {},
         )
 
 

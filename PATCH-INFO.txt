@@ -1,0 +1,5 @@
+Repository: https://github.com/i-execute/OBHOD
+Base branch: main
+Base commit: 7ac953c7008321a3585999a62cba58b50936aa30
+Patch: Xray/REALITY fail-closed and per-inbound log hardening
+This archive is a local patched source tree. No commit, push, or live deploy was performed.

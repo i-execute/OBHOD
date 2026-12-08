@@ -36,10 +36,19 @@ def load_agent_with_root(name: str, root: Path):
             os.environ["XRAY_ROOT"] = prev
 
 
+def applyable(inbound):
+    inbound.enable = True
+    if inbound.security == "reality":
+        inbound.dest = "93.184.216.34:443"
+        inbound.sni = "example.com"
+    return inbound
+
+
 def sample_target(host: str = "dl.google.com", chain_bytes: int = 4200) -> ScanResult:
     return ScanResult(
         target=f"{host}:443",
         host=host,
+        ip="93.184.216.34",
         port=443,
         feasible=True,
         tls13=True,
@@ -69,9 +78,8 @@ def test_subscription_menu_singular_no_apply_no_direct_vless_links_and_always_sh
     state.tunnel_enabled = True
     state.sub_enabled = True
     for idx, port in enumerate((443, 8443, 2053, 2083), start=1):
-        inb = new_inbound("vless", port, "xhttp" if idx % 2 == 0 else "raw", "reality")
+        inb = applyable(new_inbound("vless", port, "xhttp" if idx % 2 == 0 else "raw", "reality"))
         inb.remark = f"node-{idx}"
-        inb.enable = True
         state.add(inb)
     bot.state.xray = state
 
@@ -87,8 +95,7 @@ def test_subscription_menu_singular_no_apply_no_direct_vless_links_and_always_sh
     state_no_ip.tunnel_host = "hotaru-club.tail2ecfd5.ts.net:8443"
     state_no_ip.tunnel_enabled = True
     state_no_ip.sub_enabled = True
-    inb_single = new_inbound("vless", 443, "raw", "reality")
-    inb_single.enable = True
+    inb_single = applyable(new_inbound("vless", 443, "raw", "reality"))
     state_no_ip.add(inb_single)
     view_no_ip = xscreens.XrayView(state=state_no_ip, lang="ru", bundle=None, address="")
     html_no_ip = xscreens.subs_screen(view_no_ip, []).build()
@@ -109,6 +116,15 @@ def test_xray_home_inbounds_list_and_wizard_single_start_button(tmp_path: Path, 
         return [sample_target("dl.google.com", 4500)]
 
     monkeypatch.setattr("BOT.panel.scan_targets", fake_scan)
+    async def fake_probe(host, port, sni, **kwargs):
+        result = sample_target(host, 4500)
+        result.target = f"{host}:{port}"
+        result.port = int(port)
+        result.host = sni or host
+        result.server_names = [sni or host]
+        return result
+    monkeypatch.setattr("BOT.panel.probe", fake_probe)
+    bot.state.xray.scan_targets = ["dl.google.com:443"]
 
     asyncio.run(bot.xray.route(7, 10, "xr:home"))
     home_empty = bot.rendered[-1].build()
@@ -159,7 +175,7 @@ def test_xray_home_inbounds_list_and_wizard_single_start_button(tmp_path: Path, 
     assert count_buttons(list_html) <= MAX_BUTTONS
 
 
-def test_running_inbound_edit_shows_apply_changes_edits_busy_restarts_and_updates_sub(tmp_path: Path) -> None:
+def test_running_inbound_edit_shows_apply_changes_edits_busy_restarts_and_updates_sub(tmp_path: Path, monkeypatch) -> None:
     bot = make_bot(tmp_path)
     bot.state.language = "ru"
     bot.state.ssh.host = "203.0.113.50"
@@ -168,12 +184,19 @@ def test_running_inbound_edit_shows_apply_changes_edits_busy_restarts_and_update
     bot.state.xray.tunnel_enabled = True
     bot.state.xray.sub_enabled = True
 
-    inb = new_inbound("vless", 443, "raw", "reality")
+    inb = applyable(new_inbound("vless", 443, "raw", "reality"))
     inb.remark = "main-raw"
-    inb.enable = True
     inb.dirty = False
     bot.state.xray.add(inb)
     bot.state.xray.ensure_sub_all()
+    async def fake_probe(host, port, sni, **kwargs):
+        result = sample_target(host, 4200)
+        result.target = f"{host}:{port}"
+        result.port = int(port)
+        result.host = sni or host
+        result.server_names = [sni or host]
+        return result
+    monkeypatch.setattr("BOT.panel.probe", fake_probe)
 
     asyncio.run(bot.xray.route(7, 20, f"xr:in:{inb.id}"))
     clean_card = bot.rendered[-1].build()
@@ -216,9 +239,9 @@ def test_running_inbound_edit_shows_apply_changes_edits_busy_restarts_and_update
 
 
 def test_xhttp_and_grpc_disable_tcp_mux_and_daemon_configs_have_unique_api_ports() -> None:
-    inb_xhttp = new_inbound("vless", 443, "xhttp", "reality")
-    inb_grpc = new_inbound("vless", 8443, "grpc", "reality")
-    inb_raw = new_inbound("vless", 2053, "raw", "reality")
+    inb_xhttp = applyable(new_inbound("vless", 443, "xhttp", "reality"))
+    inb_grpc = applyable(new_inbound("vless", 8443, "grpc", "reality"))
+    inb_raw = applyable(new_inbound("vless", 2053, "raw", "reality"))
     inb_xhttp.id = 1
     inb_grpc.id = 2
     inb_raw.id = 3
@@ -255,9 +278,9 @@ def test_agent_per_inbound_daemons_isolated_directories_and_independent_lifecycl
     agent.port_open = lambda port: True
     agent.core_version = lambda: "26.11.9"
 
-    inb1 = new_inbound("vless", 31443, "raw", "reality")
+    inb1 = applyable(new_inbound("vless", 31443, "raw", "reality"))
     inb1.id = 1
-    inb2 = new_inbound("vless", 32443, "xhttp", "reality")
+    inb2 = applyable(new_inbound("vless", 32443, "xhttp", "reality"))
     inb2.id = 2
 
     cfg1_b64 = agent.base64.b64encode(inbound_daemon_config(inb1).encode("utf-8")).decode("ascii")

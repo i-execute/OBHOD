@@ -553,5 +553,9 @@ def make_state() -> State:
 def make_inbound(security: str = "reality", network: str = "raw", port: int = 443) -> Any:
     inbound = new_inbound("vless", port, network, security)
     inbound.remark = f"{security}-{port}"
+    if security == "reality":
+        inbound.dest = "93.184.216.34:443"
+        inbound.sni = "example.com"
+    inbound.enable = True
     inbound.make_client("owner")
     return inbound

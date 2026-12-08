@@ -898,10 +898,13 @@ class Bot:
         except Exception as exc:
             log.debug("auto ddos skipped: %s", exc)
             outcomes["ddos"] = "skip"
+        previous_fail2ban = bool(self.state.xray.fail2ban_enabled)
         try:
             sub_port = int(getattr(self.state.xray, "sub_port", 0) or 0)
             ban = await self.guard.status(self.state.ssh, port=sub_port)
-            if not ban.active:
+            await self.xray.configure_fail2ban_logs(True)
+            has_active_inbounds = any(inbound.enable for inbound in self.state.xray.inbounds)
+            if not ban.active or has_active_inbounds:
                 ban = await self.guard.install(
                     self.state.ssh,
                     port=sub_port,
@@ -909,12 +912,20 @@ class Bot:
                     ssh_bantime=self.state.xray.fail2ban_ssh_bantime,
                     ssh_maxretry=int(self.state.xray.fail2ban_ssh_maxretry),
                     ignoreip=self.state.xray.fail2ban_ignoreip,
+                    logpath=self.xray.fail2ban_logpath(),
                 )
             self.ban = ban
+            if not ban.active:
+                await self.xray.configure_fail2ban_logs(False)
             self.state.xray.fail2ban_enabled = bool(ban.active)
             self.save()
             outcomes["fail2ban"] = "on" if ban.active else "off"
         except Exception as exc:
+            self.state.xray.fail2ban_enabled = previous_fail2ban
+            try:
+                await self.xray.configure_fail2ban_logs(previous_fail2ban, force=True)
+            except Exception as rollback_error:
+                log.warning("automatic Fail2Ban log-policy rollback failed: %s", type(rollback_error).__name__)
             log.debug("auto fail2ban skipped: %s", exc)
             outcomes["fail2ban"] = "skip"
         return outcomes
@@ -1433,6 +1444,7 @@ class Bot:
             "xr_dns_servers": xr.dns_csv(),
             "xr_api_port": str(xr.api_port),
             "xr_access_log": xr.access_log,
+            "xr_mask_address": xr.mask_address or "off",
             "xr_tunnel_host": xr.tunnel_host,
             "xr_tunnel_key": "",
             "xr_tgcloud_key": "",
@@ -2549,7 +2561,9 @@ class Bot:
                 msg_id,
                 screens.busy_screen(t("BUSY_FB_ENABLE"), self.language, [t("BUSY_STEP_JAIL"), t("BUSY_STEP_CHECK"), t("BUSY_STEP_RESTART")]),
             )
+            previous_fail2ban = bool(self.state.xray.fail2ban_enabled)
             try:
+                await self.xray.configure_fail2ban_logs(True)
                 self.ban = await self.guard.install(
                     self.state.ssh,
                     port=port,
@@ -2557,11 +2571,21 @@ class Bot:
                     ssh_bantime=self.state.xray.fail2ban_ssh_bantime,
                     ssh_maxretry=int(self.state.xray.fail2ban_ssh_maxretry),
                     ignoreip=self.state.xray.fail2ban_ignoreip,
+                    logpath=self.xray.fail2ban_logpath(),
                 )
-            except RpcError as exc:
-                await self.render(chat_id, msg_id, screens.ban_screen(self.view(error=exc.message)))
+            except (RpcError, PanelError) as exc:
+                try:
+                    await self.xray.configure_fail2ban_logs(previous_fail2ban)
+                except Exception as rollback_error:
+                    log.warning("Fail2Ban install log-policy rollback failed: %s", type(rollback_error).__name__)
+                self.state.xray.fail2ban_enabled = previous_fail2ban
+                self.save()
+                await self.render(chat_id, msg_id, screens.ban_screen(self.view(error=exc.message if hasattr(exc, "message") else str(exc))))
                 return
-            self.state.xray.fail2ban_enabled = True
+            active = bool(getattr(self.ban, "active", False))
+            if not active:
+                await self.xray.configure_fail2ban_logs(False)
+            self.state.xray.fail2ban_enabled = active
             self.save()
             await self.render(chat_id, msg_id, screens.ban_screen(self.view(notice=t("FB_NOTICE_ON"))))
             return
@@ -2571,12 +2595,17 @@ class Bot:
             except RpcError as exc:
                 await self.render(chat_id, msg_id, screens.ban_screen(self.view(error=exc.message)))
                 return
+            try:
+                await self.xray.configure_fail2ban_logs(False)
+            except Exception as exc:
+                log.warning("could not restore private Xray log masking after Fail2Ban removal: %s", type(exc).__name__)
             self.state.xray.fail2ban_enabled = False
             self.save()
             await self.render(chat_id, msg_id, screens.ban_screen(self.view(notice=t("FB_NOTICE_OFF"))))
             return
         if action == "reset":
             try:
+                await self.xray.configure_fail2ban_logs(True)
                 self.ban = await self.guard.remove(self.state.ssh, port=port)
                 self.ban = await self.guard.install(
                     self.state.ssh,
@@ -2585,10 +2614,13 @@ class Bot:
                     ssh_bantime=self.state.xray.fail2ban_ssh_bantime,
                     ssh_maxretry=int(self.state.xray.fail2ban_ssh_maxretry),
                     ignoreip=self.state.xray.fail2ban_ignoreip,
+                    logpath=self.xray.fail2ban_logpath(),
                 )
-            except RpcError as exc:
-                await self.render(chat_id, msg_id, screens.ban_screen(self.view(error=exc.message)))
+            except (RpcError, PanelError) as exc:
+                await self.render(chat_id, msg_id, screens.ban_screen(self.view(error=exc.message if hasattr(exc, "message") else str(exc))))
                 return
+            self.state.xray.fail2ban_enabled = bool(getattr(self.ban, "active", False))
+            self.save()
             await self.render(chat_id, msg_id, screens.ban_screen(self.view(notice=t("FB_NOTICE_RESET"))))
             return
         if action == "status":
@@ -2597,7 +2629,21 @@ class Bot:
             except RpcError as exc:
                 await self.render(chat_id, msg_id, screens.ban_screen(self.view(error=exc.message)))
                 return
-            self.state.xray.fail2ban_enabled = self.ban.active
+            try:
+                await self.xray.configure_fail2ban_logs(self.ban.active)
+                if self.ban.active and any(inbound.enable for inbound in self.state.xray.inbounds):
+                    await self.guard.install(
+                        self.state.ssh,
+                        port=port,
+                        bantime=int(self.state.xray.fail2ban_bantime or DEFAULT_BANTIME),
+                        ssh_bantime=self.state.xray.fail2ban_ssh_bantime,
+                        ssh_maxretry=int(self.state.xray.fail2ban_ssh_maxretry),
+                        ignoreip=self.state.xray.fail2ban_ignoreip,
+                        logpath=self.xray.fail2ban_logpath(),
+                    )
+            except Exception as exc:
+                log.warning("could not align Fail2Ban with the current Xray logging policy: %s", type(exc).__name__)
+            self.state.xray.fail2ban_enabled = bool(self.ban.active)
             self.save()
             await self.render(chat_id, msg_id, screens.ban_screen(self.view(notice=t("FB_NOTICE_STATUS"))))
             return
