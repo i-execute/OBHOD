@@ -1,9 +1,11 @@
 import errno
+import glob
 import json
 import ipaddress
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,6 +26,7 @@ ACTION_FILE = os.path.join(ACTION_DIR, JAIL + ".conf")
 SSHD_CONFIG = "/etc/ssh/sshd_config"
 SSHD_DROPIN = "/etc/ssh/sshd_config.d"
 XRAY_LOG = "/var/log/xray/access.log"
+INBOUND_ACCESS_LOG_GLOB = "/var/log/obhod/xray/inbound-*/access.log"
 SUB_LOG = "/var/log/xray/sub.log"
 JAIL_SUB = "obhod-subs"
 JAIL_SEC = "obhod-security"
@@ -328,6 +331,34 @@ def safe_path(value, label="the log path"):
     return text
 
 
+def validate_xray_logpath(value):
+    text = str(value or "").strip()
+    if text != INBOUND_ACCESS_LOG_GLOB:
+        return safe_path(text, "the access log path")
+    matches = []
+    for item in glob.glob(text):
+        try:
+            if stat.S_ISREG(os.lstat(item).st_mode):
+                matches.append(item)
+        except OSError:
+            continue
+    if not matches:
+        raise ScriptError("log_missing", "the per-inbound Xray access-log pattern has no matching files", "logs")
+    return text
+
+
+def prepare_log_targets(targets):
+    for target in targets:
+        if glob.has_magic(target):
+            continue
+        folder = os.path.dirname(target)
+        if folder and not os.path.isdir(folder):
+            os.makedirs(folder, exist_ok=True)
+        if folder and not os.path.isfile(target):
+            with open(target, "a", encoding="utf-8"):
+                pass
+
+
 def safe_port_list(values):
     out = []
     for item in values:
@@ -565,7 +596,7 @@ def install(flags):
     ssh_findtime = seconds_of(flags.get("ssh_findtime", DEFAULT_SSH_FINDTIME), DEFAULT_SSH_FINDTIME)
     ssh_maxretry = minutes_of(flags.get("ssh_maxretry", DEFAULT_SSH_MAXRETRY), DEFAULT_SSH_MAXRETRY)
     ignore = safe_ignore(flags.get("ignoreip", DEFAULT_IGNORE))
-    logpath = safe_path(flags.get("logpath", XRAY_LOG), "the access log path")
+    logpath = validate_xray_logpath(flags.get("logpath", XRAY_LOG))
     sub_log = safe_path(flags.get("sublog", SUB_LOG), "the subscription log path")
     sec_log = safe_path(flags.get("seclog", SECLOG), "the security log path")
     security = flag_on(flags.get("security"), True)
@@ -637,13 +668,7 @@ def install(flags):
         )
 
     write_jails(backend)
-    for target in (logpath, sub_log, sec_log, honey_log):
-        folder = os.path.dirname(target)
-        if folder and not os.path.isdir(folder):
-            os.makedirs(folder, exist_ok=True)
-        if folder and not os.path.isfile(target):
-            with open(target, "a", encoding="utf-8"):
-                pass
+    prepare_log_targets((logpath, sub_log, sec_log, honey_log))
     note("jail files are written")
     code, text = run(["fail2ban-client", "-t"], timeout=120)
     if code != 0 and "log file" in text.lower() and backend != "systemd" and systemd_backend_ready():

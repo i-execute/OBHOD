@@ -8,7 +8,10 @@ from pathlib import Path
 import threading
 import urllib.request
 
+import pytest
+
 from BOT import ftscreens, screens, subs, xscreens
+from BOT.panel import PanelError
 from BOT.scan import ScanResult
 from BOT.xray import XrayState, new_inbound, tailnet_expiry_stage
 from tests.fakes import make_bot
@@ -59,19 +62,47 @@ def test_legacy_auto_raw_owner_inbound_migrated_once() -> None:
     assert len(reloaded.inbounds) == 2
 
 
-def test_xray_creates_inbounds_without_auto_owner_or_auto_raw(tmp_path: Path) -> None:
+def test_xray_creates_inbounds_without_auto_owner_or_auto_raw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bot = make_bot(tmp_path)
+    with pytest.raises(PanelError, match="select and successfully probe"):
+        asyncio.run(bot.xray.create_quick(1, 0, "reality", "xhttp"))
+    assert bot.state.xray.inbounds == []
+
+    async def fresh_probe(host: str, port: int = 443, sni: str = "", **kwargs: object) -> ScanResult:
+        return ScanResult(
+            target=f"{host}:{port}",
+            host=sni or host,
+            ip="93.184.216.34",
+            port=int(port),
+            feasible=True,
+            tls13=True,
+            h2=True,
+            x25519=True,
+            cert_valid=True,
+            cert_chain_valid=True,
+            days_left=90,
+            server_names=[sni or host],
+            cert_chain_bytes=4200,
+            pq_hybrid=True,
+            pq_group="X25519MLKEM768",
+        )
+
+    monkeypatch.setattr("BOT.panel.probe", fresh_probe)
+    bot.xray.picked_dest = "93.184.216.34:443"
+    bot.xray.picked_sni = "example.com"
     asyncio.run(bot.xray.create_quick(1, 0, "reality", "xhttp"))
     assert len(bot.state.xray.inbounds) == 1
     assert [c.email for c in bot.state.xray.inbounds[0].clients] == [""]
+    assert bot.state.xray.inbounds[0].enable is False
 
     bot.xray.draft = {"network": "grpc", "security": "reality", "port": "24443"}
     asyncio.run(bot.xray.create_custom(1, 0))
     assert len(bot.state.xray.inbounds) == 2
     assert [c.email for c in bot.state.xray.inbounds[1].clients] == [""]
+    assert bot.state.xray.inbounds[1].enable is False
 
     pick = ScanResult(
-        target="dl.google.com",
+        target="dl.google.com:443",
         host="dl.google.com",
         ip="142.250.74.142",
         port=443,
@@ -87,9 +118,13 @@ def test_xray_creates_inbounds_without_auto_owner_or_auto_raw(tmp_path: Path) ->
         server_names=["dl.google.com"],
         latency_ms=12,
     )
+    bot.xray.wiz_network = "xhttp"
     bot.xray.results = [pick]
-    asyncio.run(bot.xray.scan_action(1, 0, "create", "0"))
-    assert all(c.email == "" for c in bot.state.xray.inbounds[-1].clients)
+    asyncio.run(bot.xray.wizard_action(1, 0, "pick", "0"))
+    asyncio.run(bot.xray.wizard_action(1, 0, "make", "reality"))
+    assert len(bot.state.xray.inbounds) == 3
+    assert all([client.email for client in inbound.clients] == [""] for inbound in bot.state.xray.inbounds)
+    assert all(inbound.enable is False for inbound in bot.state.xray.inbounds)
 
 
 def test_freeturn_never_auto_creates_owner_but_keeps_existing_owner(tmp_path: Path, monkeypatch, capsys) -> None:

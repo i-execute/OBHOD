@@ -11,7 +11,7 @@ from BOT import i18n, xscreens
 from BOT.panel import PanelError, XrayPanel, host_port, parse_port, state_report
 from BOT.ui import code
 from BOT.scan import ScanResult
-from BOT.xray import SUB_SEGMENT_LEN, XrayState, config_json, new_inbound
+from BOT.xray import FINGERPRINTS, SUB_SEGMENT_LEN, XrayState, config_json, new_inbound
 from BOT.xrayrpc import XrayError as RpcError
 from tests.fakes import FakeControl, FakeGuard, make_bot, make_inbound
 
@@ -23,6 +23,39 @@ def panel(tmp_path: Path) -> tuple[XrayPanel, object]:
 
 def run(coro: object) -> None:
     asyncio.run(coro)
+
+
+@pytest.fixture(autouse=True)
+def mock_fresh_public_reality_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_probe(host: str, port: int = 443, sni: str = "", **kwargs: object) -> ScanResult:
+        import ipaddress
+
+        try:
+            peer = ipaddress.ip_address(host)
+            peer_ip = str(peer) if peer.is_global else "93.184.216.34"
+        except ValueError:
+            peer_ip = "93.184.216.34"
+        name = sni or host
+        legacy_small_chain = host == "legacy.example.com"
+        groups = {} if legacy_small_chain else {
+            "x25519mlkem768": "yes", "X25519MLKEM768": "yes",
+            "p256mlkem768": "yes", "P256MLKEM768": "yes",
+        }
+        return ScanResult(
+            target=f"{host}:{port}", host=name, ip=peer_ip, port=int(port), feasible=True,
+            tls13=True, h2=True, x25519=True, pq_hybrid=not legacy_small_chain,
+            pq_group="" if legacy_small_chain else "X25519MLKEM768",
+            alpn="h2", cert_valid=True, cert_chain_valid=True, days_left=90,
+            server_names=[name], cert_chain_bytes=1200 if legacy_small_chain else 4200,
+            ml_dsa_ready=not legacy_small_chain, groups=groups,
+        )
+
+    monkeypatch.setattr("BOT.panel.probe", fake_probe)
+
+
+def select_test_target(item: XrayPanel) -> None:
+    item.picked_dest = "93.184.216.34:443"
+    item.picked_sni = "example.com"
 
 
 def test_next_port_skips_used(tmp_path: Path) -> None:
@@ -37,6 +70,9 @@ def test_create_custom_inbound(tmp_path: Path) -> None:
     with pytest.raises(PanelError):
         run(item.create_custom(1, 0))
     item.draft = {"network": "xhttp", "security": "reality", "port": "8443"}
+    with pytest.raises(PanelError, match="select and successfully probe"):
+        run(item.create_custom(1, 0))
+    select_test_target(item)
     run(item.create_custom(1, 0))
     inbound = bot.state.xray.inbounds[0]
     assert inbound.port == 8443
@@ -57,6 +93,26 @@ def test_create_quick_rejects_unknown_network(tmp_path: Path) -> None:
         run(item.create_quick(1, 0, "tls", "raw"))
     with pytest.raises(PanelError):
         run(item.create_quick(1, 0, "none", "raw"))
+
+
+@pytest.mark.parametrize("peer_ip", ["127.0.0.1", "10.0.0.5", "169.254.1.1", "192.0.2.1", "2001:db8::1", "not-an-ip"])
+def test_create_quick_rejects_nonpublic_or_invalid_fresh_probe_ip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, peer_ip: str
+) -> None:
+    item, bot = panel(tmp_path)
+    select_test_target(item)
+
+    async def fake_probe(host: str, port: int = 443, sni: str = "", **kwargs: object) -> ScanResult:
+        return ScanResult(
+            target=f"{host}:{port}", host=sni or host, ip=peer_ip, port=int(port), feasible=True,
+            tls13=True, h2=True, x25519=True, pq_hybrid=True, cert_valid=True,
+            days_left=30, server_names=[sni or host],
+        )
+
+    monkeypatch.setattr("BOT.panel.probe", fake_probe)
+    with pytest.raises(PanelError, match="public IP"):
+        run(item.create_quick(1, 0, "reality", "raw", "443"))
+    assert bot.state.xray.inbounds == []
 
 
 def test_cycle_rotates_values(tmp_path: Path) -> None:
@@ -205,19 +261,22 @@ def test_delete_inbound_and_client(tmp_path: Path) -> None:
     assert bot.state.xray.inbounds == []
 
 
-def test_toggle_inbound(tmp_path: Path) -> None:
+def test_toggle_inbound_starts_disabled_and_flips_state(tmp_path: Path) -> None:
     item, bot = panel(tmp_path)
     inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound.dest = "93.184.216.34:443"
+    inbound.sni = "example.com"
     bot.state.xray.add(inbound)
-    run(item.toggle(1, 0, str(inbound.id)))
     assert inbound.enable is False
     run(item.toggle(1, 0, str(inbound.id)))
     assert inbound.enable is True
+    run(item.toggle(1, 0, str(inbound.id)))
+    assert inbound.enable is False
 
 
 def test_show_links_and_subscription(tmp_path: Path) -> None:
     item, bot = panel(tmp_path)
-    inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound = make_inbound("reality", "raw", 443)
     bot.state.xray.add(inbound)
     bot.state.xray.sub_address = "203.0.113.10"
     item.save()
@@ -341,6 +400,7 @@ def test_scan_run_and_use(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     result = ScanResult(
         target="www.google.com:443",
         host="www.google.com",
+        ip="93.184.216.34",
         port=443,
         feasible=True,
         tls13=True,
@@ -368,7 +428,7 @@ def test_scan_run_and_use(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     assert item.results[0].target == "www.google.com:443"
     assert seen["targets"] == ["www.google.com:443"]
     assert seen["xver"] == 0
-    assert len(seen["candidates"] or []) >= 100
+    assert seen["candidates"] == []
     run(item.scan_action(1, 0, "use", "0"))
     assert inbound.dest == "www.google.com:443"
     assert inbound.sni == "www.google.com"
@@ -388,13 +448,14 @@ def test_scan_without_reality_inbound(tmp_path: Path) -> None:
 def test_scan_targets_reset_and_empty(tmp_path: Path) -> None:
     item, bot = panel(tmp_path)
     run(item.scan_action(1, 0, "reset", ""))
-    assert len(bot.state.xray.scan_targets) >= 100
-    bot.state.xray.scan_targets = []
+    assert bot.state.xray.scan_targets == []
     run(item.scan_action(1, 0, "run", ""))
+    assert "scan list is empty" in bot.rendered[-1].to_html()
 
 
 def test_routes_render(tmp_path: Path) -> None:
     item, bot = panel(tmp_path)
+    select_test_target(item)
     inbound = new_inbound("vless", 443, "raw", "reality")
     inbound.make_client("owner")
     bot.state.xray.add(inbound)
@@ -426,8 +487,7 @@ def test_routes_render(tmp_path: Path) -> None:
 
 def test_xray_subscription_tag_persists_and_only_changes_header(tmp_path: Path) -> None:
     item, bot = panel(tmp_path)
-    inbound = new_inbound("vless", 443, "raw", "reality")
-    inbound.make_client("owner")
+    inbound = make_inbound("reality", "raw", 443)
     bot.state.xray.add(inbound)
     original_link = bot.state.xray.all_links("203.0.113.10")[0]
     assert item.set_subscription_tag("Frankfurt-1") == "Frankfurt-1"
@@ -500,7 +560,7 @@ def test_scan_reset_uses_the_candidate_list(tmp_path: Path) -> None:
     assert bot.state.xray.scan_targets == ["a:443", "b:443"]
     bot.state.xray.scan_candidates = []
     run(item.scan_action(1, 0, "reset", ""))
-    assert len(bot.state.xray.scan_targets) >= 100
+    assert bot.state.xray.scan_targets == []
 
 
 def test_support_link_and_announce_are_validated(tmp_path: Path) -> None:
@@ -528,8 +588,7 @@ def test_traffic_from_the_core_reaches_the_registry(tmp_path: Path) -> None:
     import asyncio
 
     item, bot = panel(tmp_path)
-    inbound = new_inbound("vless", 443, "raw", "reality")
-    inbound.make_client("owner")
+    inbound = make_inbound("reality", "raw", 443)
     inbound.clients[0].total_gb = 100
     bot.state.xray.add(inbound)
     bot.control.traffic = {
@@ -548,8 +607,7 @@ def test_a_silent_core_api_keeps_the_old_traffic(tmp_path: Path) -> None:
     import asyncio
 
     item, bot = panel(tmp_path)
-    inbound = new_inbound("vless", 443, "raw", "reality")
-    inbound.make_client("owner")
+    inbound = make_inbound("reality", "raw", 443)
     bot.state.xray.add(inbound)
     bot.state.xray.traffic = {"owner": {"up": 11, "down": 22}}
 
@@ -563,8 +621,7 @@ def test_a_silent_core_api_keeps_the_old_traffic(tmp_path: Path) -> None:
 
 def test_the_subs_screen_pulls_the_traffic_first(tmp_path: Path) -> None:
     item, bot = panel(tmp_path)
-    inbound = new_inbound("vless", 443, "raw", "reality")
-    inbound.make_client("owner")
+    inbound = make_inbound("reality", "raw", 443)
     bot.state.xray.add(inbound)
     bot.control.traffic = {"user>>>owner>>>traffic>>>uplink": 5, "user>>>owner>>>traffic>>>downlink": 6}
     before = len(bot.control.calls)
@@ -573,11 +630,12 @@ def test_the_subs_screen_pulls_the_traffic_first(tmp_path: Path) -> None:
     assert bot.state.xray.traffic["owner"] == {"up": 5, "down": 6}
 
 
-def short_chain_target() -> ScanResult:
+def short_chain_target(*, feasible: bool = False) -> ScanResult:
     return ScanResult(
         target="legacy.example.com:443",
         host="legacy.example.com",
         port=443,
+        feasible=feasible,
         tls13=True,
         h2=True,
         x25519=True,
@@ -614,7 +672,7 @@ def test_scan_switch_encryption_applies_the_target(tmp_path: Path) -> None:
     inbound.cert_file = "/etc/ssl/fullchain.pem"
     inbound.key_file = "/etc/ssl/key.pem"
     bot.state.xray.add(inbound)
-    item.results = [short_chain_target()]
+    item.results = [short_chain_target(feasible=True)]
     run(item.scan_action(1, 0, "sec", "tls", "0"))
     assert inbound.security == "tls"
     assert inbound.dest == "legacy.example.com:443"
@@ -625,7 +683,7 @@ def test_scan_switch_to_post_quantum_records_the_group(tmp_path: Path) -> None:
     inbound = new_inbound("vless", 443, "raw", "reality")
     inbound.reality_private = "k" * 43
     bot.state.xray.add(inbound)
-    item.results = [ScanResult(target="www.apple.com:443", host="www.apple.com", port=443, tls13=True, h2=True, x25519=True, pq_hybrid=True, cert_valid=True, days_left=90, cert_chain_bytes=2000)]
+    item.results = [ScanResult(target="www.apple.com:443", host="www.apple.com", port=443, feasible=True, tls13=True, h2=True, x25519=True, pq_hybrid=True, cert_valid=True, days_left=90, cert_chain_bytes=2000)]
     run(item.scan_action(1, 0, "sec", "reality-pq", "0"))
     assert inbound.security == "reality"
     assert inbound.pq_mode == "x25519mlkem768"
@@ -637,7 +695,7 @@ def test_scan_switch_to_ml_dsa_generates_the_keys(tmp_path: Path) -> None:
     inbound = new_inbound("vless", 443, "raw", "reality")
     inbound.reality_private = "k" * 43
     bot.state.xray.add(inbound)
-    item.results = [ScanResult(target="www.apple.com:443", host="www.apple.com", port=443, tls13=True, h2=True, x25519=True, pq_hybrid=True, cert_valid=True, days_left=90, cert_chain_bytes=4096, ml_dsa_ready=True)]
+    item.results = [ScanResult(target="www.apple.com:443", host="www.apple.com", port=443, feasible=True, tls13=True, h2=True, x25519=True, pq_hybrid=True, cert_valid=True, days_left=90, cert_chain_bytes=4096, ml_dsa_ready=True)]
     run(item.scan_action(1, 0, "sec", "reality-mldsa", "0"))
     assert inbound.mldsa65_seed == "SEEDVALUE"
     assert inbound.security_kind() == "reality-mldsa65"
@@ -660,7 +718,7 @@ def test_scan_switch_to_tls_needs_a_certificate(tmp_path: Path) -> None:
     inbound = new_inbound("vless", 443, "raw", "reality")
     inbound.reality_private = "k" * 43
     bot.state.xray.add(inbound)
-    item.results = [short_chain_target()]
+    item.results = [short_chain_target(feasible=True)]
     run(item.scan_action(1, 0, "sec", "tls", "0"))
     assert inbound.security == "reality"
     assert "certificate" in bot.rendered[-1].to_html()
@@ -671,10 +729,12 @@ def test_scan_switch_rejects_an_encryption_the_target_does_not_fit(tmp_path: Pat
     inbound = new_inbound("vless", 443, "raw", "reality")
     inbound.reality_private = "k" * 43
     bot.state.xray.add(inbound)
-    item.results = [short_chain_target()]
+    item.results = [short_chain_target(feasible=True)]
     run(item.scan_action(1, 0, "sec", "reality-pq", "0"))
     assert inbound.pq_mode == ""
-    assert i18n.t("XR_SCAN_SEC_BAD", "en", security=xscreens.security_label("reality-pq", "en")) in bot.rendered[-1].to_html()
+    mismatch_html = bot.rendered[-1].to_html()
+    assert "the target does not fit the encryption" in mismatch_html
+    assert "xr:scan:sec:reality-x25519mlkem768:0" not in mismatch_html
 
 
 def test_scan_input_adds_the_default_port(tmp_path: Path) -> None:
@@ -712,7 +772,7 @@ def test_scan_switch_to_every_post_quantum_kind(tmp_path: Path) -> None:
         inbound = new_inbound("vless", 443, "raw", "reality")
         inbound.reality_private = "k" * 43
         bot.state.xray.add(inbound)
-        item.results = [ScanResult(target="www.apple.com:443", host="www.apple.com", port=443, tls13=True, h2=True, x25519=True, pq_hybrid=True, groups=groups, cert_valid=True, days_left=90, cert_chain_bytes=4096, ml_dsa_ready=True)]
+        item.results = [ScanResult(target="www.apple.com:443", host="www.apple.com", port=443, feasible=True, tls13=True, h2=True, x25519=True, pq_hybrid=True, groups=groups, cert_valid=True, days_left=90, cert_chain_bytes=4096, ml_dsa_ready=True)]
         run(item.scan_action(1, 0, "sec", kind, "0"))
         assert inbound.pq_mode == mode
         assert inbound.security_kind() == kind
@@ -747,7 +807,7 @@ def test_check_target_without_an_inbound(tmp_path: Path) -> None:
 
 def test_a_subnet_scan_fills_the_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     item, bot = panel(tmp_path)
-    inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound = make_inbound("reality", "raw", 443)
     inbound.reality_private = "k" * 43
     bot.state.xray.add(inbound)
     seen: list[str] = []
@@ -758,7 +818,7 @@ def test_a_subnet_scan_fills_the_config(tmp_path: Path, monkeypatch: pytest.Monk
         hosts = [item for token in targets if "/" in token for item in enumerate_cidr(token, 8)]
         seen.extend(hosts)
         return [
-            ScanResult(target="%s:443" % host, host=host, port=443, feasible=True, tls13=True, h2=True, x25519=True, pq_hybrid=True, pq_group="X25519MLKEM768", groups={"X25519MLKEM768": "yes"}, cert_valid=True, days_left=30, cert_chain_bytes=4096, ml_dsa_ready=True)
+            ScanResult(target="%s:443" % host, host=host, ip="104.16.132.5", port=443, feasible=True, tls13=True, h2=True, x25519=True, pq_hybrid=True, pq_group="X25519MLKEM768", groups={"X25519MLKEM768": "yes"}, cert_valid=True, days_left=30, server_names=["edge-cdn.example.org"], cert_chain_bytes=4096, ml_dsa_ready=True)
             for host in hosts
         ]
 
@@ -788,6 +848,7 @@ def with_ports(bot: object, ports: list[int]) -> None:
 
 def test_a_busy_port_moves_the_new_inbound(tmp_path: Path) -> None:
     item, bot = panel(tmp_path)
+    select_test_target(item)
     with_ports(bot, [443])
     run(item.create_quick(1, 0, "reality", "raw", "443"))
     inbound = bot.state.xray.inbounds[0]
@@ -797,6 +858,7 @@ def test_a_busy_port_moves_the_new_inbound(tmp_path: Path) -> None:
 
 def test_a_busy_port_says_who_holds_it(tmp_path: Path) -> None:
     item, bot = panel(tmp_path)
+    select_test_target(item)
     with_ports(bot, [8443])
     run(item.create_custom(1, 0))
     item.draft = {"network": "raw", "security": "reality", "port": "8443"}
@@ -808,6 +870,7 @@ def test_a_busy_port_says_who_holds_it(tmp_path: Path) -> None:
 
 def test_an_own_port_is_never_moved(tmp_path: Path) -> None:
     item, bot = panel(tmp_path)
+    select_test_target(item)
     bot.state.xray.add(new_inbound("vless", 443, "raw", "reality"))
     with_ports(bot, [443])
     run(item.create_quick(1, 0, "reality", "raw", "8443"))
@@ -1050,18 +1113,17 @@ def test_the_key_arrives_through_the_inline_button_and_never_through_a_message(t
     assert value == key
 
 
-def test_the_fingerprint_notice_warns_about_the_mass_one(tmp_path: Path) -> None:
+def test_only_stable_fingerprints_can_be_selected_for_new_profiles(tmp_path: Path) -> None:
     item, bot = panel(tmp_path)
     inbound = new_inbound("vless", 443, "raw", "reality")
     bot.state.xray.add(inbound)
-    mass = item.set_field("xr_fingerprint", str(inbound.id), "chrome")
-    assert mass == i18n.t("NOTICE_FINGERPRINT_MASS", value="chrome")
-    assert item.set_field("xr_fingerprint", str(inbound.id), "firefox") == i18n.t("NOTICE_FINGERPRINT", value="firefox")
-    synth = item.set_field("xr_fingerprint", str(inbound.id), "randomized")
-    assert synth == i18n.t("NOTICE_FINGERPRINT_SYNTHETIC", value="randomized")
-    for name in ("360", "qq", "edge", "ios"):
-        assert name in item.set_field("xr_fingerprint", str(inbound.id), name)
-    assert inbound.fingerprint == "ios"
+    assert FINGERPRINTS == ("chrome", "firefox", "safari")
+    for name in FINGERPRINTS:
+        assert item.set_field("xr_fingerprint", str(inbound.id), name) == i18n.t("NOTICE_FINGERPRINT", value=name)
+        assert inbound.fingerprint == name
+    for name in ("random", "randomized", "edge", "360", "qq", "ios", "android"):
+        with pytest.raises(PanelError):
+            item.set_field("xr_fingerprint", str(inbound.id), name)
 
 
 def test_serverless_link_is_hidden_and_error_is_visible_when_external_check_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

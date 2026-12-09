@@ -22,9 +22,18 @@ from BOT import i18n
 from BOT.xray import XrayState, new_inbound
 
 
+def active_inbound(port: int, network: str, security: str):
+    inbound = new_inbound("vless", port, network, security)
+    inbound.enable = True
+    if security == "reality":
+        inbound.dest = "93.184.216.34:443"
+        inbound.sni = "example.com"
+    return inbound
+
+
 def filled() -> XrayState:
     state = XrayState()
-    inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound = active_inbound(443, "raw", "reality")
     inbound.remark = "reality-443"
     inbound.make_client("owner")
     inbound.make_client("phone1")
@@ -400,7 +409,7 @@ def test_the_subscription_sync_checks_the_port_after_the_stop() -> None:
 def test_every_client_key_reaches_the_aggregate_bundle_once() -> None:
     state = XrayState()
     for port, net, sec in ((443, "raw", "reality"), (8443, "grpc", "tls")):
-        inbound = new_inbound("vless", port, net, sec)
+        inbound = active_inbound(port, net, sec)
         for name in ("owner", "phone1", "laptop"):
             inbound.make_client(name)
         state.add(inbound)
@@ -430,7 +439,7 @@ def test_every_client_key_reaches_the_aggregate_bundle_once() -> None:
 
 def test_a_client_with_no_links_is_never_silently_dropped() -> None:
     state = XrayState()
-    inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound = active_inbound(443, "raw", "reality")
     inbound.make_client("owner")
     state.add(inbound)
     disabled = new_inbound("vless", 8443, "raw", "tls")
@@ -444,7 +453,7 @@ def test_a_client_with_no_links_is_never_silently_dropped() -> None:
 
 def test_a_large_bundle_is_never_cut_in_the_middle_of_a_link() -> None:
     state = XrayState()
-    inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound = active_inbound(443, "raw", "reality")
     for index in range(2040):
         inbound.make_client("peer%04d" % index)
     state.add(inbound)
@@ -470,7 +479,7 @@ def test_a_bundle_over_the_cap_drops_whole_links_only() -> None:
 
 def test_a_client_named_all_never_collides_with_the_aggregate() -> None:
     state = XrayState()
-    inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound = active_inbound(443, "raw", "reality")
     inbound.make_client("all")
     inbound.make_client("owner")
     state.add(inbound)
@@ -484,7 +493,7 @@ def test_a_client_named_all_never_collides_with_the_aggregate() -> None:
 
 def test_a_hostile_address_never_reaches_a_link() -> None:
     state = XrayState()
-    inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound = active_inbound(443, "raw", "reality")
     inbound.make_client("owner")
     state.add(inbound)
     hostile = "\u043d\u0435-\u0430\u0434\u0440\u0435\u0441"
@@ -580,7 +589,7 @@ def test_the_server_ignores_a_hostile_support_link(server) -> None:
 def test_the_registry_always_holds_exactly_one_entry() -> None:
     state = XrayState()
     for index in range(4):
-        inbound = new_inbound("vless", 443 + index, "raw", "reality")
+        inbound = active_inbound(443 + index, "raw", "reality")
         for name in ("owner", "phone", "peer%04d" % index):
             inbound.make_client(name)
         state.add(inbound)
@@ -609,11 +618,11 @@ def test_the_single_link_survives_a_disabled_inbound() -> None:
 
 def test_the_core_traffic_reaches_the_quota() -> None:
     state = XrayState()
-    first = new_inbound("vless", 443, "raw", "reality")
+    first = active_inbound(443, "raw", "reality")
     first.make_client("owner")
     first.clients[0].total_gb = 50
     state.add(first)
-    second = new_inbound("vless", 8443, "grpc", "tls")
+    second = active_inbound(8443, "grpc", "tls")
     second.make_client("owner")
     second.clients[0].total_gb = 50
     state.add(second)

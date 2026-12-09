@@ -36,10 +36,8 @@ def test_limits_match_3xui_defaults() -> None:
     assert DISCOVER_TIMEOUT == 4.0
     assert DISCOVER_MAX_IPS == 256
     assert SCAN_MAX_TOTAL == 512
-    assert len(scanner.DEFAULT_CANDIDATES) >= 200
-    assert len(set(scanner.DEFAULT_CANDIDATES)) == len(scanner.DEFAULT_CANDIDATES)
-    assert "www.cloudflare.com:443" in scanner.DEFAULT_CANDIDATES
-    assert "www.google.com:443" in scanner.DEFAULT_CANDIDATES
+    assert scanner.DEFAULT_CANDIDATES == ()
+    assert scanner.FAST_SCAN_TARGETS == ()
 
 
 def test_split_target_variants() -> None:
@@ -304,19 +302,21 @@ def test_scan_result_feasibility_rule() -> None:
 def test_parse_candidates_csv() -> None:
     assert parse_candidates("a:443, b:443; a:443") == ["a:443", "b:443"]
     assert parse_candidates("a:443\nb:443") == ["a:443", "b:443"]
-    assert parse_candidates("") == list(DEFAULT_CANDIDATES)
-    assert parse_candidates(None) == list(DEFAULT_CANDIDATES)
+    assert parse_candidates("") == []
+    assert parse_candidates(None) == []
 
 
-def test_default_candidate_list_is_large_and_unique() -> None:
-    assert len(DEFAULT_CANDIDATES) >= 200
-    assert len(set(DEFAULT_CANDIDATES)) == len(DEFAULT_CANDIDATES)
-    assert all(item.endswith(":443") for item in DEFAULT_CANDIDATES)
+def test_no_synthetic_default_scan_targets_or_results() -> None:
+    assert DEFAULT_CANDIDATES == ()
+    assert scanner.FAST_SCAN_TARGETS == ()
+    assert scanner.default_fast_targets() == []
+    assert scanner.top_fastest_targets([], fallback_defaults=True) == []
 
 
-async def test_scan_targets_uses_candidates_when_empty() -> None:
+async def test_scan_targets_uses_only_explicit_candidates_when_targets_are_empty() -> None:
     results = await scan_targets([], candidates=["127.0.0.1:443"], concurrency=1)
     assert results and results[0].target == "127.0.0.1:443"
+    assert results[0].private_target is True
 
 
 def test_curve_id_is_reported() -> None:

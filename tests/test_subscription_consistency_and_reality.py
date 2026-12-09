@@ -35,6 +35,20 @@ class FakeXrayControl:
         self.tunnel_calls: list[dict[str, Any]] = []
         self.sub_installs: list[tuple[int, str]] = []
 
+    async def vlessenc(self, _ssh: Any, auto_install: bool = False) -> dict[str, Any]:
+        return {
+            "items": [
+                {
+                    "auth": "mlkem768",
+                    "decryption": "mlkem768x25519plus.native.600s." + "A" * 86,
+                    "encryption": "mlkem768x25519plus.native.0rtt." + "B" * 1024,
+                }
+            ]
+        }
+
+    async def mldsa65(self, _ssh: Any, auto_install: bool = False) -> tuple[str, str]:
+        return "SEEDVALUE", "VERIFYVALUE"
+
     async def probe(self, _ssh: Any) -> CoreState:
         return CoreState(installed=True, running=True, service="active", version="26.3.27", inbounds=len(self.applied_configs[-1]["inbounds"]) if self.applied_configs else 1)
 
@@ -127,12 +141,25 @@ def test_no_clients_anywhere_and_all_inbounds_hosted_on_single_sub(tmp_path: Pat
     bot.state.xray.tunnel_enabled = True
     bot.state.xray.sub_enabled = True
     bot.state.xray.sub_port = 29123
+    bot.xray.picked_dest = "93.184.216.34:443"
+    bot.xray.picked_sni = "example.com"
 
+    async def fake_probe(host: str, port: int, sni: str, **kwargs: Any) -> ScanResult:
+        return ScanResult(
+            target=f"{host}:{port}", host=sni, ip="93.184.216.34", port=port, feasible=True,
+            tls13=True, h2=True, x25519=True, pq_hybrid=True, cert_valid=True, days_left=90,
+            server_names=[sni], latency_ms=1, cert_chain_valid=True,
+        )
+
+    monkeypatch.setattr("BOT.panel.probe", fake_probe)
     asyncio.run(bot.xray.create_quick(1, 0, "reality", "raw", "443"))
     asyncio.run(bot.xray.create_quick(1, 0, "reality", "xhttp", "8443"))
     asyncio.run(bot.xray.create_quick(1, 0, "reality", "grpc", "2053"))
 
     assert len(bot.state.xray.inbounds) == 3
+    assert all(not inbound.enable for inbound in bot.state.xray.inbounds)
+    for inbound in bot.state.xray.inbounds:
+        inbound.enable = True
     for inb in bot.state.xray.inbounds:
         assert len(inb.clients) == 1
         assert inb.clients[0].email == ""
@@ -198,14 +225,24 @@ def test_no_clients_anywhere_and_all_inbounds_hosted_on_single_sub(tmp_path: Pat
     assert len(ctl.synced_registries) >= 3
 
 
-def test_subscription_url_never_changes_across_deletes_rotations_and_vps_reboot(tmp_path: Path) -> None:
+def test_subscription_url_never_changes_across_deletes_rotations_and_vps_reboot(tmp_path: Path, monkeypatch: Any) -> None:
     ctl = FakeXrayControl()
     bot, _ = make_bot(tmp_path, ctl)
     bot.state.xray.tunnel_host = "obhod-node.tail9999.ts.net:8443"
     bot.state.xray.tunnel_enabled = True
     bot.state.xray.sub_enabled = True
     bot.state.xray.sub_port = 29123
+    bot.xray.picked_dest = "93.184.216.34:443"
+    bot.xray.picked_sni = "example.com"
 
+    async def fake_probe(host: str, port: int, sni: str, **kwargs: Any) -> ScanResult:
+        return ScanResult(
+            target=f"{host}:{port}", host=sni, ip="93.184.216.34", port=port, feasible=True,
+            tls13=True, h2=True, x25519=True, pq_hybrid=True, cert_valid=True, days_left=90,
+            server_names=[sni], latency_ms=1, cert_chain_valid=True,
+        )
+
+    monkeypatch.setattr("BOT.panel.probe", fake_probe)
     asyncio.run(bot.xray.create_quick(1, 0, "reality", "raw", "443"))
     first_rows = bot.xray.sub_rows()
     assert len(first_rows) == 1
@@ -311,6 +348,16 @@ def test_reality_subnet_scanner_in_creation_and_inbound_menus(tmp_path: Path, mo
         return list(fake_hits)
 
     monkeypatch.setattr("BOT.panel.scan_targets", fake_scan_targets)
+    async def fake_probe(host: str, port: int, sni: str, **kwargs: Any) -> ScanResult:
+        match = next((item for item in fake_hits if item.host == host or item.ip == host), fake_hits[0])
+        result = ScanResult.from_dict(match.to_dict())
+        result.target = f"{host}:{port}"
+        result.host = sni or host
+        result.port = int(port)
+        result.server_names = [sni or host]
+        result.feasible = True
+        return result
+    monkeypatch.setattr("BOT.panel.probe", fake_probe)
 
     asyncio.run(bot.xray.route(1, 0, "xr:subscan:new"))
     open_html = bot.rendered[-1].to_html()

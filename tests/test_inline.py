@@ -146,9 +146,10 @@ def test_payload_round_trip_with_unicode() -> None:
 
 def test_payload_of_an_option() -> None:
     token = token_for("xr_fingerprint", "", MODE_LIST)
-    text = payload_text(token, KIND_OPTION, 3, "")
-    assert parse_payload(text) == (token, KIND_OPTION, 3, "")
-    assert value_from_payload(*parse_payload(text)) == options("xr_fingerprint")[3]
+    index = len(options("xr_fingerprint")) - 1
+    text = payload_text(token, KIND_OPTION, index, "")
+    assert parse_payload(text) == (token, KIND_OPTION, index, "")
+    assert value_from_payload(*parse_payload(text)) == options("xr_fingerprint")[index]
 
 
 def test_payload_rejects_foreign_text() -> None:

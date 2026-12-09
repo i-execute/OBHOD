@@ -236,6 +236,8 @@ def settings(view: View) -> Any:
         ("logs", t("SET_LOG_LEVEL"), code(xray.log_level)),
         ("world", t("SET_API_PORT"), code(xray.api_port)),
         ("world", t("SET_DNS"), code(xray.dns_csv() or t("UI_NONE"))),
+        ("logs", t("FLD_XR_ACCESS_LOG"), code(xray.access_log)),
+        ("shield", t("FLD_XR_MASK_ADDRESS"), code(xray.mask_address or "off")),
         ("target", t("SET_CHECK_TARGET"), code(target.dest if target else t("UI_NOT_SET"))),
         ("shield", t("XR_SEC_CURRENT"), code(xscreens.security_label(target.security_kind(), view.lang) if target else t("UI_NONE"))),
     ]
@@ -248,6 +250,8 @@ def settings(view: View) -> Any:
             row(button(t("NAV_LANGUAGE"), "nav:lang", icon="language"), emoji_button(t, view)),
             input_row(t("SET_API_PORT"), "xr_api_port", "-", view.lang),
             input_row(t("SET_DNS"), "xr_dns_servers", "-", view.lang),
+            input_row(t("FLD_XR_ACCESS_LOG"), "xr_access_log", "-", view.lang),
+            input_row(t("FLD_XR_MASK_ADDRESS"), "xr_mask_address", "-", view.lang),
             back_row(t, "nav:home"),
         ]
     )

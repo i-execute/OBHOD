@@ -69,65 +69,7 @@ MLKEM768_EK_B64 = (
     "M7Kg+AN74mpUn2GFPDftonm+TRGcMdAwgp9Wej/1R5AR+4wao6y1M/pCcqA="
 )
 
-DEFAULT_CANDIDATES = (
-    "www.google.com:443", "dl.google.com:443", "www.microsoft.com:443", "www.nvidia.com:443",
-    "www.amazon.com:443", "www.samsung.com:443", "www.nordstrom.com:443", "www.ibm.com:443",
-    "www.macys.com:443", "aws.amazon.com:443", "www.snapchat.com:443", "www.cisco.com:443",
-    "www.mozilla.org:443", "go.dev:443", "www.xbox.com:443", "www.adidas.com:443",
-    "brave.com:443", "www.ubisoft.com:443", "www.oracle.com:443", "www.ea.com:443",
-    "www.asus.com:443", "www.pinterest.com:443", "www.wise.com:443", "www.twitch.tv:443",
-    "www.bing.com:443", "www.rakuten.co.jp:443", "www.mastercard.com:443", "www.twilio.com:443",
-    "www.hulu.com:443", "www.paypal.com:443", "www.quora.com:443", "www.revolut.com:443",
-    "www.klarna.com:443", "www.docker.com:443", "www.max.com:443", "gitlab.com:443",
-    "www.rust-lang.org:443", "www.primevideo.com:443", "www.emag.ro:443", "www.linkedin.com:443",
-    "www.zalando.com:443", "www.grammarly.com:443", "www.canva.com:443", "www.box.com:443",
-    "www.coursera.org:443", "www.figma.com:443", "www.motorola.com:443", "www.duolingo.com:443",
-    "soundcloud.com:443", "www.atlassian.com:443", "www.intercom.com:443", "www.boots.com:443",
-    "www.zoom.us:443", "www.douglas.de:443", "www.sony.com:443", "www.target.com:443",
-    "www.lowes.com:443", "www.etsy.com:443", "www.ebay.com:443", "www.khanacademy.org:443",
-    "telegram.org:443", "www.alibaba.com:443", "www.saturn.de:443", "www.mediamarkt.de:443",
-    "www.apple.com:443", "www.cloudflare.com:443", "www.intel.com:443", "www.sephora.com:443",
-    "www.icloud.com:443", "discord.com:443", "www.amd.com:443", "www.nike.com:443",
-    "www.zendesk.com:443", "www.farfetch.com:443", "www.asos.com:443", "www.lenovo.com:443",
-    "www.whatsapp.com:443", "www.dell.com:443", "www.lg.com:443", "www.uniqlo.com:443",
-    "www.hubspot.com:443", "open.spotify.com:443", "www.walgreens.com:443", "www.hp.com:443",
-    "vimeo.com:443", "www.underarmour.com:443", "medium.com:443", "www.upwork.com:443",
-    "stackoverflow.com:443", "www.reddit.com:443", "www.ikea.com:443", "www.zara.com:443",
-    "www.hm.com:443", "pypi.org:443", "www.panasonic.com:443", "www.nintendo.com:443",
-    "www.decathlon.com:443", "www.newbalance.com:443", "www.python.org:443", "nodejs.org:443",
-    "www.flipkart.com:443", "www.fujitsu.com:443", "signal.org:443", "www.indeed.com:443",
-    "www.epicgames.com:443", "www.glassdoor.com:443", "www.adobe.com:443", "www.tumblr.com:443",
-    "www.udemy.com:443", "www.salesforce.com:443", "www.npmjs.com:443", "www.shopify.com:443",
-    "www.notion.so:443", "www.siemens.com:443", "www.alza.cz:443", "www.nokia.com:443",
-    "www.ericsson.com:443", "www.philips.com:443", "www.wayfair.com:443", "www.deezer.com:443",
-    "www.bestbuy.com:443", "www.aliexpress.com:443", "www.costco.com:443", "www.homedepot.com:443",
-    "www.walmart.com:443", "allegro.pl:443", "google.com:443", "google.co.uk:443",
-    "google.ca:443", "google.de:443", "google.fr:443", "google.it:443",
-    "google.es:443", "google.nl:443", "google.ru:443", "google.com.br:443",
-    "google.com.mx:443", "google.com.tr:443", "google.co.in:443", "google.com.hk:443",
-    "google.com.ar:443", "google.com.eg:443", "youtube.com:443", "youtu.be:443",
-    "gmail.com:443", "googlemail.com:443", "googleusercontent.com:443", "googleapis.com:443",
-    "googledrive.com:443", "blogger.com:443", "blogspot.com:443", "appspot.com:443",
-    "recaptcha.net:443", "android.com:443", "googlecode.com:443", "googlecommerce.com:443",
-    "feedburner.com:443", "admob.com:443", "googletagmanager.com:443", "yimg.com:443",
-    "yahoo.net:443", "yahooapis.com:443", "twitter.com:443", "ebay.com:443",
-    "ebayinc.com:443", "evernote.com:443", "mozilla.org:443", "mozilla.com:443",
-    "theguardian.com:443", "bbc.co.uk:443", "bbc.com:443", "telegraph.co.uk:443",
-    "usatoday.com:443", "huffingtonpost.com:443", "huffpost.com:443", "engadget.com:443",
-    "flipboard.com:443", "buzzfeed.com:443", "marketwatch.com:443", "wsj.com:443",
-    "fortune.com:443", "cbsnews.com:443", "npr.org:443", "nfl.com:443",
-    "cbssports.com:443", "thehill.com:443", "salon.com:443", "aarp.org:443",
-    "fcc.gov:443", "bankofamerica.com:443", "paypal.com:443", "paypalobjects.com:443",
-    "linkedin.com:443", "pinterest.com:443", "flickr.com:443", "slideshare.com:443",
-    "issuu.com:443", "mediafire.com:443", "archive.org:443", "speedtest.net:443",
-    "tripadvisor.com:443", "groupon.com:443", "stubhub.com:443", "foursquare.com:443",
-    "olx.com:443", "accuweather.com:443", "weatherbug.com:443", "mapquest.com:443",
-    "digicert.com:443", "globalsign.com:443", "geotrust.com:443", "typography.com:443",
-    "hp.com:443", "ea.com:443", "zynga.com:443", "king.com:443",
-    "clashofclans.com:443", "surveymonkey.com:443", "qualtrics.com:443", "logmein.com:443",
-    "olark.com:443", "optimizely.com:443", "alexa.com:443", "digg.com:443",
-    "kinja.com:443",
-)
+DEFAULT_CANDIDATES: tuple[str, ...] = ()
 
 OID_CN = bytes.fromhex("550403")
 OID_SAN = bytes.fromhex("551d11")
@@ -769,7 +711,7 @@ def parse_candidates(csv: str | None) -> list[str]:
         value = token.strip()
         if value and value not in out:
             out.append(value)
-    return out or list(DEFAULT_CANDIDATES)
+    return out
 
 
 def feasible_of(result: ScanResult) -> bool:
@@ -1430,9 +1372,8 @@ async def scan_targets(
     candidates: list[str] | None = None,
 ) -> list[ScanResult]:
     tokens = [item.strip() for item in targets if str(item).strip()]
-    if not tokens:
-        fallback = DEFAULT_CANDIDATES if candidates is None else candidates
-        tokens = [item.strip() for item in fallback if str(item).strip()]
+    if not tokens and candidates:
+        tokens = [item.strip() for item in candidates if str(item).strip()]
     if not tokens:
         raise ScanError("at least one target is required")
     tasks: list[tuple[str, int, str, float, bool]] = []
@@ -1493,53 +1434,10 @@ def _is_ip(text: str) -> bool:
         return False
 
 
-FAST_SCAN_TARGETS = (
-    "dl.google.com:443",
-    "www.google.com:443",
-    "www.nvidia.com:443",
-    "www.amazon.com:443",
-    "aws.amazon.com:443",
-    "www.samsung.com:443",
-    "www.amd.com:443",
-    "www.intel.com:443",
-    "www.sony.com:443",
-    "www.ibm.com:443",
-    "www.cisco.com:443",
-    "www.oracle.com:443",
-    "www.mozilla.org:443",
-    "go.dev:443",
-    "brave.com:443",
-    "www.asus.com:443",
-    "www.docker.com:443",
-    "www.rust-lang.org:443",
-    "www.lenovo.com:443",
-    "www.dell.com:443",
-)
-
+FAST_SCAN_TARGETS: tuple[str, ...] = ()
 
 def default_fast_targets(limit: int = 10) -> list[ScanResult]:
-    out: list[ScanResult] = []
-    for raw in FAST_SCAN_TARGETS[: max(1, int(limit))]:
-        host, port = split_target(raw)
-        out.append(
-            ScanResult(
-                target=raw,
-                host=host,
-                port=port,
-                feasible=True,
-                tls13=True,
-                tls_version="TLSv1.3",
-                h2=True,
-                x25519=True,
-                cert_valid=True,
-                days_left=90,
-                server_names=[host],
-                latency_ms=0,
-                cert_chain_bytes=0,
-                ml_dsa_ready=False,
-            )
-        )
-    return out
+    return []
 
 
 def top_fastest_targets(results: list[ScanResult] | None, limit: int = 10, fallback_defaults: bool = False) -> list[ScanResult]:
@@ -1549,8 +1447,6 @@ def top_fastest_targets(results: list[ScanResult] | None, limit: int = 10, fallb
     good.sort(key=lambda r: (r.latency_ms if r.latency_ms > 0 else 10 ** 9, r.target))
     if good:
         return good[:cap]
-    if fallback_defaults:
-        return default_fast_targets(cap)
     return []
 
 

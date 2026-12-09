@@ -8,6 +8,8 @@ from BOT import xray
 from BOT.xray import (
     DEFAULT_FINGERPRINT,
     FINGERPRINTS,
+    LEGACY_DEFAULT_FINGERPRINT,
+    LEGACY_FINGERPRINTS,
     MASS_FINGERPRINTS,
     MUX_CONCURRENCY,
     SYNTHETIC_FINGERPRINTS,
@@ -27,6 +29,7 @@ def inbound(**kwargs) -> XrayInbound:
     body = dict(
         id=1,
         port=443,
+        enable=True,
         network="raw",
         security="reality",
         sni="www.example.com",
@@ -42,26 +45,28 @@ def inbound(**kwargs) -> XrayInbound:
     return item
 
 
-def test_the_default_fingerprint_is_not_the_mass_one() -> None:
-    assert DEFAULT_FINGERPRINT == "firefox"
-    assert DEFAULT_FINGERPRINT not in MASS_FINGERPRINTS
-    assert MASS_FINGERPRINTS == ("chrome",)
-    assert SYNTHETIC_FINGERPRINTS == ("randomized",)
+def test_new_fingerprint_default_is_stable_and_legacy_saved_data_is_preserved() -> None:
+    assert DEFAULT_FINGERPRINT == "chrome"
+    assert LEGACY_DEFAULT_FINGERPRINT == "firefox"
+    assert MASS_FINGERPRINTS == ()
+    assert SYNTHETIC_FINGERPRINTS == ()
     assert XrayInbound().fingerprint == DEFAULT_FINGERPRINT
-    assert XrayInbound.from_dict({}).fingerprint == DEFAULT_FINGERPRINT
+    assert XrayInbound.from_dict({}).fingerprint == LEGACY_DEFAULT_FINGERPRINT
+    assert XrayInbound.from_dict({"fingerprint": "edge"}).fingerprint == "edge"
 
 
-def test_the_catalog_carries_every_documented_fingerprint() -> None:
-    for name in ("chrome", "firefox", "edge", "safari", "ios", "android", "360", "qq", "random", "randomized"):
-        assert name in FINGERPRINTS
+def test_only_stable_fingerprints_are_offered_for_new_profiles() -> None:
+    assert FINGERPRINTS == ("chrome", "firefox", "safari")
+    assert set(LEGACY_FINGERPRINTS) == {"edge", "ios", "android", "360", "qq"}
     assert len(set(FINGERPRINTS)) == len(FINGERPRINTS)
-    assert FINGERPRINTS[0] == "firefox"
+    assert not set(FINGERPRINTS) & set(LEGACY_FINGERPRINTS)
+    assert not set(FINGERPRINTS) & {"random", "randomized"}
 
 
 def test_a_link_without_a_fingerprint_falls_back_to_the_safe_one() -> None:
     item = inbound(fingerprint="")
     link = xray.vless_link(item, item.clients[0], "203.0.113.9")
-    assert "fp=firefox" in link
+    assert "fp=chrome" in link
     item.fingerprint = "qq"
     assert "fp=qq" in xray.vless_link(item, item.clients[0], "203.0.113.9")
 
@@ -96,7 +101,7 @@ def test_the_client_config_carries_mux_only_where_it_works() -> None:
     body = client_config(plain, client, "203.0.113.9")
     assert body["outbounds"][0]["mux"] == {"enabled": True, "concurrency": 8}
     assert body["outbounds"][0]["streamSettings"]["sockopt"]["tcpMptcp"] is False
-    assert body["outbounds"][0]["streamSettings"]["realitySettings"]["fingerprint"] == "firefox"
+    assert body["outbounds"][0]["streamSettings"]["realitySettings"]["fingerprint"] == DEFAULT_FINGERPRINT
 
     vision = inbound()
     vision.clients = [xray.XrayClient(ident="22222222-2222-2222-2222-222222222222", email="tv", flow=VISION_FLOW, enable=True)]

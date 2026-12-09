@@ -134,6 +134,9 @@ def test_registry_matches_state_builder(tmp_path: Path) -> None:
 
     state = XrayState()
     inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound.dest = "93.184.216.34:443"
+    inbound.sni = "example.com"
+    inbound.enable = True
     client = inbound.make_client("owner")
     state.add(inbound)
     registry = state.sub_registry("203.0.113.10")

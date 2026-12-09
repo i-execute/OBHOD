@@ -15,7 +15,7 @@ from .cloudflared import CloudflaredControl, CloudflaredError
 from .inline import InlineError
 from .models import ModelError
 from .runtime import literal_hostname, subscription_tag_for
-from .scan import CONCURRENCY, FAST_SCAN_TARGETS, ScanError, ScanResult, canonical_kind, kind_has_mldsa, normalize_target, normalize_targets, parse_candidates, probe, scan_targets, security_fit, top_fastest_targets, vps_subnet_cidr
+from .scan import CONCURRENCY, ScanError, ScanResult, canonical_kind, kind_has_mldsa, normalize_target, normalize_targets, parse_candidates, probe, scan_targets, security_fit, split_target, top_fastest_targets, vps_subnet_cidr
 from .xray import (
     DEFAULT_IGNOREIP,
     FINGERPRINTS,
@@ -43,6 +43,7 @@ from .xray import (
     random_funnel_port,
     random_port,
     sanitize_remark,
+    valid_access_log,
     valid_alpn,
     valid_cert_path,
     valid_dest,
@@ -88,6 +89,7 @@ GLOBAL_FIELDS = frozenset(
         "xr_dns_servers",
         "xr_api_port",
         "xr_access_log",
+        "xr_mask_address",
         "ssh_new_port",
         "ssh_pubkey",
     }
@@ -118,7 +120,6 @@ class XrayPanel:
         self.picked_sni: str = ""
         self.wiz_network: str = "raw"
         self.wiz_target: ScanResult | None = None
-        self.auto_scan_on_open: bool = os.geteuid() == 0
         self.last_subnet: str = ""
         self.pending_subnet_targets: list[str] = []
         self.tunnel_key = self.load_tunnel_key()
@@ -482,7 +483,7 @@ class XrayPanel:
         self.draft["network"] = NETWORKS[(index + 1) % len(NETWORKS)]
 
     async def ensure_core_probed(self) -> None:
-        if self.core:
+        if self.core and "daemons" in self.core:
             return
         if not isinstance(self.control, XrayControl) or os.geteuid() != 0:
             return
@@ -504,11 +505,21 @@ class XrayPanel:
         if not isinstance(self.control, XrayControl) or os.geteuid() != 0:
             return
         try:
-            config = self.state.to_config()
-            applied = await self.control.apply(self.bot.state.ssh, config, version=self.state.install_version())
-            self.core = state_report(applied)
-            self.bot.state.last_probe = dict(self.core)
-            self.save()
+            await self.ensure_core_probed()
+            if "daemons" not in self.core:
+                log.warning("automatic Xray apply skipped: deployment mode could not be determined")
+            elif self.core.get("daemons"):
+                await self.reconcile_inbound_daemons(stop_disabled=True)
+            else:
+                target_error = await self.validate_enabled_reality_targets()
+                if target_error:
+                    log.warning("automatic Xray apply skipped: REALITY preflight failed: %s", target_error)
+                else:
+                    config = self.state.to_config()
+                    applied = await self.control.apply(self.bot.state.ssh, config, version=self.state.install_version())
+                    self.core = state_report(applied)
+                    self.bot.state.last_probe = dict(self.core)
+                    self.save()
         except Exception as exc:
             log.debug("auto apply skipped: %s", exc)
         ddos_state = getattr(self.bot, "ddos_state", None)
@@ -554,11 +565,225 @@ class XrayPanel:
                 except Exception as exc:
                     log.debug("remote sub_sync skipped: %s", exc)
 
+    async def probe_reality_values(
+        self, host: str, port: int, sni: str, kind: str = "reality"
+    ) -> tuple[ScanResult | None, str]:
+        host = str(host or "").strip()
+        sni = str(sni or "").strip()
+        if not host or not sni:
+            return None, "a real target and its SNI must be supplied"
+        try:
+            result = await probe(host, int(port), sni, xver=int(self.state.scan_xver or 0))
+        except (ScanError, OSError, ValueError) as exc:
+            return None, str(exc)
+        if not result.feasible:
+            return result, result.reason or "the target probe did not pass"
+        try:
+            peer = ipaddress.ip_address(str(result.ip or ""))
+        except ValueError:
+            return result, "the target probe did not resolve a public IP address"
+        if not peer.is_global:
+            return result, "the target probe resolved to a non-public IP address"
+        try:
+            fits, reason = security_fit(result, kind)
+        except ValueError as exc:
+            return result, str(exc)
+        if not fits:
+            return result, reason or "the target is incompatible with this REALITY profile"
+        return result, ""
+
+    async def probe_reality_inbound(self, inbound: XrayInbound) -> tuple[ScanResult | None, str]:
+        if inbound.security != "reality":
+            return None, ""
+        try:
+            host, port = host_port(inbound.dest)
+        except PanelError as exc:
+            return None, exc.message
+        return await self.probe_reality_values(host, port, inbound.sni, inbound.security_kind())
+
+    async def validate_enabled_reality_targets(self) -> str:
+        for inbound in self.state.inbounds:
+            if not inbound.enable or inbound.security != "reality":
+                continue
+            _result, error = await self.probe_reality_inbound(inbound)
+            if error:
+                return "%s: %s" % (inbound.remark or ("inbound %d" % inbound.id), error)
+        return ""
+
+    def scan_result_sni(self, result: ScanResult, fallback_host: str = "") -> str:
+        explicit = str(self.state.scan_sni or "").strip()
+        if explicit:
+            return explicit
+        candidate = str(result.host or "").strip()
+        try:
+            ipaddress.ip_address(candidate)
+        except ValueError:
+            if candidate:
+                return candidate
+        for name in result.server_names or []:
+            value = str(name or "").strip()
+            if not value:
+                continue
+            try:
+                ipaddress.ip_address(value)
+            except ValueError:
+                return value
+        return candidate or str(fallback_host or "").strip()
+
+    async def reprobe_scan_result(
+        self, result: ScanResult, kind: str
+    ) -> tuple[ScanResult | None, str]:
+        if not result.feasible:
+            return None, result.reason or "the saved scan result did not pass a live probe"
+        try:
+            host, port = split_target(result.target)
+        except ScanError as exc:
+            return None, str(exc)
+        sni = self.scan_result_sni(result, host)
+        return await self.probe_reality_values(host, port, sni, kind)
+
+    async def generate_default_vless_encryption(self, inbound: XrayInbound) -> None:
+        generator = getattr(self.control, "vlessenc", None)
+        if not callable(generator):
+            raise PanelError("the remote Xray core cannot generate VLESS encryption keys")
+        try:
+            data = await generator(self.bot.state.ssh, auto_install=True)
+        except RpcError as exc:
+            raise PanelError("the remote Xray core could not generate VLESS keys: " + exc.message) from None
+        raw_items = [item for item in (data.get("items") or []) if isinstance(item, dict)] if isinstance(data, dict) else []
+        if not raw_items and isinstance(data, dict):
+            raw_items = [data]
+        candidates: list[VlessEncryption] = []
+        preference = {"native": 0, "xorpub": 1, "random": 2}
+        for raw in raw_items:
+            try:
+                candidate = VlessEncryption(client_mode="1rtt").set_pair(raw, str(raw.get("auth", "")))
+            except (XrayError, ValueError):
+                continue
+            if candidate.auth_kind() == "mlkem768" and candidate.private_key and candidate.public_key:
+                candidates.append(candidate)
+        if not candidates:
+            raise PanelError("the core did not provide ML-KEM-auth keys; creation was stopped without an X25519 downgrade")
+        candidates.sort(key=lambda item: preference.get(item.mode, 9))
+        inbound.encryption = candidates[0]
+        inbound.encryption.client_mode = "1rtt"
+
+    async def reconcile_inbound_daemons(self, *, stop_disabled: bool = True) -> None:
+        daemons = self.core.get("daemons") if isinstance(self.core, dict) else None
+        if not isinstance(daemons, dict) or not daemons:
+            raise PanelError("per-inbound Xray daemon state is unavailable")
+        for inbound in self.state.inbounds:
+            daemon_id = str(inbound.id)
+            if inbound.enable:
+                await self.deploy_inbound_daemon(inbound)
+                inbound.dirty = False
+            elif stop_disabled and daemons.get(daemon_id) == "active" and hasattr(self.control, "inbound_stop"):
+                stopped = await self.control.inbound_stop(self.bot.state.ssh, inbound.id)
+                self.core = state_report(stopped)
+                self.bot.state.last_probe = dict(self.core)
+        if hasattr(self.control, "probe"):
+            probed = await self.control.probe(self.bot.state.ssh)
+            self.core = state_report(probed)
+            self.bot.state.last_probe = dict(self.core)
+        self.save()
+
+    def fail2ban_logpath(self) -> str:
+        daemons = self.core.get("daemons") if isinstance(self.core, dict) else None
+        per_inbound = isinstance(daemons, dict) and bool(daemons)
+        return self.state.fail2ban_logpath(per_inbound=per_inbound)
+
+    async def apply_logging_policy(self, previous_access: str, previous_mask: str) -> None:
+        try:
+            await self.configure_fail2ban_logs(self.state.fail2ban_enabled, force=True)
+            sync_error = await self.sync_fail2ban_logpath()
+            if sync_error:
+                raise PanelError(sync_error)
+        except Exception:
+            self.state.access_log = previous_access
+            self.state.mask_address = previous_mask
+            try:
+                await self.configure_fail2ban_logs(self.state.fail2ban_enabled, force=True)
+                await self.sync_fail2ban_logpath()
+            except Exception as rollback_error:
+                log.warning("Xray logging-policy rollback failed: %s", type(rollback_error).__name__)
+            raise
+
+    async def configure_fail2ban_logs(self, enabled: bool, *, force: bool = False) -> None:
+        await self.ensure_core_probed()
+        previous = bool(self.state.fail2ban_enabled)
+        desired = bool(enabled)
+        self.state.fail2ban_enabled = desired
+        if isinstance(self.control, XrayControl) and "daemons" not in self.core:
+            self.state.fail2ban_enabled = previous
+            raise PanelError("could not determine the Xray deployment mode; refusing to change access logging")
+        if previous == desired and not force:
+            return
+        active = [inbound for inbound in self.state.inbounds if inbound.enable]
+        if not active:
+            return
+        daemons = self.core.get("daemons") if isinstance(self.core, dict) else None
+        changed: list[XrayInbound] = []
+        try:
+            if isinstance(daemons, dict) and daemons and hasattr(self.control, "inbound_apply"):
+                for inbound in active:
+                    await self.deploy_inbound_daemon(inbound)
+                    changed.append(inbound)
+                return
+            target_error = await self.validate_enabled_reality_targets()
+            if target_error:
+                raise PanelError("REALITY preflight failed: " + target_error)
+            apply = getattr(self.control, "apply", None)
+            if not callable(apply):
+                return
+            applied = await apply(self.bot.state.ssh, self.state.to_config(), version=self.state.install_version())
+            self.core = state_report(applied)
+            self.bot.state.last_probe = dict(self.core)
+        except Exception:
+            self.state.fail2ban_enabled = previous
+            if changed and isinstance(daemons, dict) and daemons and hasattr(self.control, "inbound_apply"):
+                for inbound in changed:
+                    try:
+                        await self.deploy_inbound_daemon(inbound)
+                    except Exception as rollback_error:
+                        log.warning("could not restore Xray log policy for inbound %s: %s", inbound.id, type(rollback_error).__name__)
+            raise
+
+    async def sync_fail2ban_logpath(self) -> str:
+        if not self.state.fail2ban_enabled:
+            return ""
+        guard = getattr(self.bot, "guard", None)
+        install = getattr(guard, "install", None)
+        if not callable(install):
+            return ""
+        try:
+            status = await guard.status(self.bot.state.ssh, port=int(self.state.sub_port))
+            if not bool(getattr(status, "active", False)):
+                return ""
+            await install(
+                self.bot.state.ssh,
+                port=int(self.state.sub_port),
+                bantime=int(self.state.fail2ban_bantime or 10080),
+                ssh_bantime=self.state.fail2ban_ssh_bantime,
+                ssh_maxretry=int(self.state.fail2ban_ssh_maxretry),
+                ignoreip=self.state.fail2ban_ignoreip,
+                logpath=self.fail2ban_logpath(),
+            )
+        except Exception as exc:
+            log.warning("could not synchronize the Xray Fail2Ban access log: %s", type(exc).__name__)
+            return str(getattr(exc, "message", "") or type(exc).__name__)
+        return ""
+
     async def deploy_inbound_daemon(self, inbound: XrayInbound) -> None:
+        if inbound.security == "reality":
+            _result, target_error = await self.probe_reality_inbound(inbound)
+            if target_error:
+                raise PanelError("REALITY preflight failed: " + target_error)
         cfg_text = inbound_daemon_config(
             inbound,
             log_level=self.state.log_level,
             dns_servers=list(self.state.dns_servers or []),
+            mask_address=self.state.effective_mask_address(),
+            access_log=self.state.effective_access_log(),
         )
         self.register_ddos_port(inbound.port)
         if hasattr(self.control, "inbound_apply"):
@@ -599,8 +824,18 @@ class XrayPanel:
         return ""
 
     async def sync_live_and_subs(self) -> str:
-        if not (self.core or {}).get("daemons"):
+        await self.ensure_core_probed()
+        if self.core.get("daemons"):
+            try:
+                await self.reconcile_inbound_daemons(stop_disabled=True)
+            except (RpcError, XrayError, PanelError) as exc:
+                message = exc.message if isinstance(exc, (RpcError, PanelError)) else str(exc)
+                log.warning("per-inbound Xray synchronization failed: %s", message)
+                return message
+        elif "daemons" in self.core or not isinstance(self.control, XrayControl):
             await self.auto_apply_live()
+        else:
+            log.warning("Xray synchronization skipped because deployment mode is unknown")
         return await self.verify_subscriptions_after_inbound_change()
 
     async def wizard_action(self, chat_id: int, msg_id: int, action: str, arg1: str = "", arg2: str = "") -> None:
@@ -609,9 +844,6 @@ class XrayPanel:
                 raise PanelError(f"the network {arg1} is not supported")
             self.wiz_network = arg1
             self.wiz_target = None
-            if self.auto_scan_on_open and not any(item.feasible for item in self.results):
-                await self.run_wizard_scan(chat_id, msg_id, list(FAST_SCAN_TARGETS))
-                return
             await self.render(chat_id, msg_id, xscreens.wiz_scan_screen(self.view(), self.wiz_network, self.results))
             return
         if action == "back":
@@ -635,28 +867,32 @@ class XrayPanel:
                 await self.run_wizard_scan(chat_id, msg_id, [cidr])
                 return
             self.last_subnet = ""
-            await self.run_wizard_scan(chat_id, msg_id, list(FAST_SCAN_TARGETS))
+            targets = list(self.state.scan_targets or self.state.candidates())
+            if not targets:
+                await self.render(chat_id, msg_id, xscreens.wiz_scan_screen(self.view(error="add an owner-controlled target or enter a target/SNI to probe"), self.wiz_network or "raw", self.results))
+                return
+            await self.run_wizard_scan(chat_id, msg_id, targets)
             return
         if action == "pick":
             if not arg1.isdigit():
                 raise PanelError("the target number must be a number")
             idx = int(arg1)
-            top_items = top_fastest_targets(self.results, limit=10, fallback_defaults=True)
+            top_items = top_fastest_targets(self.results, limit=10, fallback_defaults=False)
             if idx < 0 or idx >= len(top_items):
-                raise PanelError("the target was not found")
-            chosen = top_items[idx]
-            if chosen.latency_ms == 0 and chosen.cert_chain_bytes == 0 and self.auto_scan_on_open:
-                try:
-                    probed = await probe(chosen.host or chosen.target.rsplit(":", 1)[0], int(chosen.port or 443), chosen.host)
-                    if probed.feasible:
-                        chosen = probed
-                except (ScanError, OSError):
-                    pass
+                raise PanelError("the target was not found or has no successful live probe")
+            selected = top_items[idx]
+            if not selected.feasible:
+                raise PanelError("the selected target has not passed a live probe")
+            host, port = split_target(selected.target)
+            sni = self.scan_result_sni(selected, host)
+            chosen, probe_error = await self.probe_reality_values(host, port, sni, "reality")
+            if probe_error or chosen is None:
+                self.wiz_target = None
+                await self.render(chat_id, msg_id, xscreens.wiz_scan_screen(self.view(error=probe_error or "the target probe failed"), self.wiz_network or "raw", self.results))
+                return
             self.wiz_target = chosen
-            host = chosen.host or chosen.target.rsplit(":", 1)[0]
-            port = int(chosen.port or 443)
-            sni = (chosen.server_names[0] if chosen.server_names else "") or host
-            self.picked_dest = f"{host}:{port}" if ":" not in host else f"[{host}]:{port}"
+            dest_host, dest_port = split_target(chosen.target)
+            self.picked_dest = f"[{dest_host}]:{dest_port}" if ":" in dest_host else f"{dest_host}:{dest_port}"
             self.picked_sni = sni
             await self.render(chat_id, msg_id, xscreens.wiz_sec_screen(self.view(), self.wiz_network or "raw", chosen, ctx="wiz"))
             return
@@ -709,13 +945,16 @@ class XrayPanel:
         if not kind.startswith("reality"):
             raise PanelError("only reality inbounds are supported")
         target = self.wiz_target
-        if target is not None:
-            ok, reason = security_fit(target, kind)
-            if not ok:
-                bad = t("XR_SCAN_SEC_BAD", security=xscreens.security_label(kind, self.bot.state.language))
-                msg = f"{bad}: {reason}" if reason else bad
-                await self.render(chat_id, msg_id, xscreens.wiz_sec_screen(self.view(error=msg), network, target, ctx="wiz"))
-                return
+        if target is None:
+            await self.render(chat_id, msg_id, xscreens.wiz_scan_screen(self.view(error="select and successfully probe a real target/SNI first"), network, self.results))
+            return
+        target_host, target_port = split_target(target.target)
+        target_sni = self.scan_result_sni(target, target_host)
+        target, probe_error = await self.probe_reality_values(target_host, target_port, target_sni, kind)
+        if probe_error or target is None:
+            self.wiz_target = None
+            await self.render(chat_id, msg_id, xscreens.wiz_scan_screen(self.view(error=probe_error or "the target probe failed"), network, self.results))
+            return
         foreign, _owners = await self.free_of_strangers()
         port = self.next_port(foreign)
         port, moved = await self.guard_port(port)
@@ -724,17 +963,11 @@ class XrayPanel:
         except (XrayError, ValueError) as exc:
             raise PanelError(str(exc)) from None
         inbound.remark = f"{network}-reality-{port}"
-        if target is not None:
-            host = target.host or target.target.rsplit(":", 1)[0]
-            tport = int(target.port or 443)
-            sni = (target.server_names[0] if target.server_names else "") or host
-            inbound.dest = f"{host}:{tport}" if ":" not in host else f"[{host}]:{tport}"
-            inbound.sni = sni
-        elif self.picked_dest:
-            inbound.dest = self.picked_dest
-            if self.picked_sni:
-                inbound.sni = self.picked_sni
+        host, tport = split_target(target.target)
+        inbound.dest = f"[{host}]:{tport}" if ":" in host else f"{host}:{tport}"
+        inbound.sni = target_sni
         inbound.ensure_credential()
+        await self.generate_default_vless_encryption(inbound)
         inbound.enable = False
         inbound.dirty = False
         self.state.add(inbound)
@@ -762,6 +995,17 @@ class XrayPanel:
             raise PanelError(f"the network {network} is not supported")
         if security != "reality":
             raise PanelError("only reality inbounds are supported")
+        if not self.picked_dest or not self.picked_sni:
+            raise PanelError("select and successfully probe a real target/SNI before creating a REALITY inbound")
+        try:
+            dest_host, dest_port = host_port(self.picked_dest)
+            checked_dest = valid_dest(self.picked_dest)
+            checked_sni = valid_host_name(self.picked_sni, "the REALITY SNI")
+        except (PanelError, XrayError) as exc:
+            raise PanelError("the selected REALITY target is invalid: " + str(exc)) from None
+        _fresh, probe_error = await self.probe_reality_values(dest_host, dest_port, checked_sni, "reality")
+        if probe_error:
+            raise PanelError("REALITY preflight failed: " + probe_error)
         foreign, _owners = await self.free_of_strangers()
         number = int(port) if port.isdigit() else self.next_port(foreign)
         number, moved = await self.guard_port(number)
@@ -770,11 +1014,11 @@ class XrayPanel:
         except (XrayError, ValueError) as exc:
             raise PanelError(str(exc)) from None
         inbound.remark = f"{network}-reality-{number}"
-        if self.picked_dest:
-            inbound.dest = self.picked_dest
-        if self.picked_sni:
-            inbound.sni = self.picked_sni
+        inbound.dest = checked_dest
+        inbound.sni = checked_sni
         inbound.ensure_credential()
+        await self.generate_default_vless_encryption(inbound)
+        inbound.enable = False
         self.state.add(inbound)
         self.state.ensure_sub_all()
         self.register_ddos_port(number)
@@ -791,6 +1035,17 @@ class XrayPanel:
             raise PanelError(f"the network {network} is not supported")
         if security != "reality":
             raise PanelError("only reality inbounds are supported")
+        if not self.picked_dest or not self.picked_sni:
+            raise PanelError("select and successfully probe a real target/SNI before creating a REALITY inbound")
+        try:
+            dest_host, dest_port = host_port(self.picked_dest)
+            checked_dest = valid_dest(self.picked_dest)
+            checked_sni = valid_host_name(self.picked_sni, "the REALITY SNI")
+        except (PanelError, XrayError) as exc:
+            raise PanelError("the selected REALITY target is invalid: " + str(exc)) from None
+        _fresh, probe_error = await self.probe_reality_values(dest_host, dest_port, checked_sni, "reality")
+        if probe_error:
+            raise PanelError("REALITY preflight failed: " + probe_error)
         foreign, _owners = await self.free_of_strangers()
         port = int(draft.get("port") or self.next_port(foreign))
         port, moved = await self.guard_port(port)
@@ -799,11 +1054,11 @@ class XrayPanel:
         except (XrayError, ValueError) as exc:
             raise PanelError(str(exc)) from None
         inbound.remark = f"{network}-reality-{port}"
-        if self.picked_dest:
-            inbound.dest = self.picked_dest
-        if self.picked_sni:
-            inbound.sni = self.picked_sni
+        inbound.dest = checked_dest
+        inbound.sni = checked_sni
         inbound.ensure_credential()
+        await self.generate_default_vless_encryption(inbound)
+        inbound.enable = False
         self.state.add(inbound)
         self.state.ensure_sub_all()
         self.draft = {}
@@ -828,14 +1083,15 @@ class XrayPanel:
         await self.render(chat_id, msg_id, xscreens.busy_screen(t("BUSY_INBOUND_START"), self.bot.state.language))
         try:
             await self.deploy_inbound_daemon(inbound)
-        except (RpcError, XrayError) as exc:
-            err_msg = exc.message if isinstance(exc, RpcError) else str(exc)
+        except (RpcError, XrayError, PanelError) as exc:
+            err_msg = exc.message if isinstance(exc, (RpcError, PanelError)) else str(exc)
             await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(error=err_msg), inbound))
             return
         inbound.enable = True
         inbound.dirty = False
         self.state.ensure_sub_all()
         self.save()
+        await self.sync_fail2ban_logpath()
         verification_error = await self.verify_subscriptions_after_inbound_change()
         await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=t("NOTICE_INBOUND_STARTED"), error=verification_error), inbound))
 
@@ -854,6 +1110,7 @@ class XrayPanel:
         inbound.enable = False
         inbound.dirty = False
         self.save()
+        await self.sync_fail2ban_logpath()
         verification_error = await self.verify_subscriptions_after_inbound_change()
         await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=t("NOTICE_INBOUND_STOPPED"), error=verification_error), inbound))
 
@@ -863,14 +1120,15 @@ class XrayPanel:
         await self.render(chat_id, msg_id, xscreens.busy_screen(t("BUSY_INBOUND_RESTART"), self.bot.state.language))
         try:
             await self.deploy_inbound_daemon(inbound)
-        except (RpcError, XrayError) as exc:
-            err_msg = exc.message if isinstance(exc, RpcError) else str(exc)
+        except (RpcError, XrayError, PanelError) as exc:
+            err_msg = exc.message if isinstance(exc, (RpcError, PanelError)) else str(exc)
             await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(error=err_msg), inbound))
             return
         inbound.enable = True
         inbound.dirty = False
         self.state.ensure_sub_all()
         self.save()
+        await self.sync_fail2ban_logpath()
         verification_error = await self.verify_subscriptions_after_inbound_change()
         await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=t("NOTICE_INBOUND_APPLIED"), error=verification_error), inbound))
 
@@ -896,7 +1154,14 @@ class XrayPanel:
         if not private or not public:
             private, public = x25519_keypair()
         self.state.set_reality_keys(inbound.id, private, public)
-        inbound.short_ids = [gen_short_id()]
+        inbound.short_ids = []
+        used: set[str] = set()
+        for client in inbound.clients:
+            short_id = inbound.new_client_short_id()
+            while short_id in used:
+                short_id = inbound.new_client_short_id()
+            client.short_id = short_id
+            used.add(short_id)
         self.mark_inbound_dirty(inbound)
         self.save()
         verification_error = await self.verify_subscriptions_after_inbound_change()
@@ -1309,6 +1574,7 @@ class XrayPanel:
                 log.debug("inbound_remove skipped: %s", exc)
         self.state.remove(ident)
         self.save()
+        await self.sync_fail2ban_logpath()
         verification_error = await self.verify_subscriptions_after_inbound_change()
         notice = self.tr()("NOTICE_INBOUND_DELETED", remark=remark)
         if self.state.inbounds:
@@ -1604,6 +1870,27 @@ class XrayPanel:
             await self.set_version(chat_id, msg_id, extra)
             return
         t = self.tr()
+        if action in {"start", "stop", "restart"}:
+            await self.ensure_core_probed()
+            if self.core.get("daemons"):
+                try:
+                    if action == "stop":
+                        for inbound_id, status in list(self.core["daemons"].items()):
+                            if status == "active" and hasattr(self.control, "inbound_stop"):
+                                stopped = await self.control.inbound_stop(self.bot.state.ssh, int(inbound_id))
+                                self.core = state_report(stopped)
+                        probed = await self.control.probe(self.bot.state.ssh)
+                        self.core = state_report(probed)
+                        self.save()
+                    else:
+                        await self.reconcile_inbound_daemons(stop_disabled=True)
+                except (RpcError, XrayError, PanelError, ValueError) as exc:
+                    message = exc.message if isinstance(exc, (RpcError, PanelError)) else str(exc)
+                    await self.render(chat_id, msg_id, xscreens.core_screen(self.view(error=message)))
+                    return
+                action_name = {"start": "start", "stop": "stop", "restart": "restart"}[action]
+                await self.render(chat_id, msg_id, xscreens.core_screen(self.view(notice=t("NOTICE_CORE_DONE", action=action_name))))
+                return
         if action == "purge":
             await self.render(
                 chat_id,
@@ -1621,6 +1908,10 @@ class XrayPanel:
             await self.apply(chat_id, msg_id)
             return
         if action == "restart":
+            target_error = await self.validate_enabled_reality_targets()
+            if target_error:
+                await self.render(chat_id, msg_id, xscreens.core_screen(self.view(error="REALITY preflight failed: " + target_error)))
+                return
             await self.run_core(chat_id, msg_id, t("BUSY_CORE_RESTART"), self.control.restart)
             return
         if action == "stop":
@@ -1639,6 +1930,10 @@ class XrayPanel:
         await self.render(chat_id, msg_id, xscreens.core_screen(self.view(notice=t("NOTICE_VERSION_SELECTED", value=value))))
 
     async def install_core(self, chat_id: int, msg_id: int) -> None:
+        target_error = await self.validate_enabled_reality_targets()
+        if target_error:
+            await self.render(chat_id, msg_id, xscreens.core_screen(self.view(error="REALITY preflight failed: " + target_error)))
+            return
         version = self.state.install_version()
         t = self.tr()
         await self.render(
@@ -1653,16 +1948,18 @@ class XrayPanel:
         try:
             response = await self.control.install_core(self.bot.state.ssh, version, force=True)
             state = CoreState.from_dict(response.data)
-        except RpcError as exc:
-            await self.render(chat_id, msg_id, xscreens.core_screen(self.view(error=exc.message)))
-            return
-        if self.state.inbounds:
-            try:
+            self.core = state_report(state)
+            if self.core.get("daemons"):
+                await self.reconcile_inbound_daemons(stop_disabled=True)
+                state = CoreState.from_dict(self.core)
+            elif self.state.inbounds:
                 applied = await self.control.apply(self.bot.state.ssh, self.state.to_config(), version=version)
                 state = applied
-            except (RpcError, XrayError):
-                pass
-        self.core = state_report(state)
+                self.core = state_report(state)
+        except (RpcError, XrayError, PanelError) as exc:
+            message = exc.message if isinstance(exc, (RpcError, PanelError)) else str(exc)
+            await self.render(chat_id, msg_id, xscreens.core_screen(self.view(error=message)))
+            return
         self.bot.state.last_probe = dict(self.core)
         self.save()
         subs_sync_fn = getattr(self.bot, "subs_sync", None)
@@ -1684,6 +1981,24 @@ class XrayPanel:
         t = self.tr()
         if not self.state.inbounds:
             await self.render(chat_id, msg_id, xscreens.core_screen(self.view(error="there are no inbounds to apply")))
+            return
+        await self.ensure_core_probed()
+        if isinstance(self.control, XrayControl) and "daemons" not in self.core:
+            await self.render(chat_id, msg_id, xscreens.core_screen(self.view(error="the Xray deployment mode could not be determined; no config was applied")))
+            return
+        if self.core.get("daemons"):
+            try:
+                await self.reconcile_inbound_daemons(stop_disabled=True)
+            except (RpcError, XrayError, PanelError) as exc:
+                message = exc.message if isinstance(exc, (RpcError, PanelError)) else str(exc)
+                await self.render(chat_id, msg_id, xscreens.core_screen(self.view(error=message)))
+                return
+            await self.refresh_identity_after_restart("xray-apply")
+            await self.render(chat_id, msg_id, xscreens.core_screen(self.view(notice=self.tr()("NOTICE_CORE_APPLIED"))))
+            return
+        target_error = await self.validate_enabled_reality_targets()
+        if target_error:
+            await self.render(chat_id, msg_id, xscreens.core_screen(self.view(error="REALITY preflight failed: " + target_error)))
             return
         moves, clashes = await self.check_ports()
         if clashes:
@@ -1844,7 +2159,11 @@ class XrayPanel:
         if arg1 == "cand":
             ctx = arg2 or "new"
             self.last_subnet = ""
-            await self.run_subnet_scan(chat_id, msg_id, list(FAST_SCAN_TARGETS), ctx)
+            targets = list(self.state.scan_targets or self.state.candidates())
+            if not targets:
+                await self.render(chat_id, msg_id, xscreens.subnet_scan_screen(self.view(error="add an owner-controlled target or enter a target/SNI to probe"), self.results, ctx=ctx))
+                return
+            await self.run_subnet_scan(chat_id, msg_id, targets, ctx)
             return
         if arg1 == "sec":
             ctx = arg2
@@ -1854,18 +2173,19 @@ class XrayPanel:
             except ValueError:
                 raise PanelError("the encryption is not supported") from None
             target = self.wiz_target
-            if target is not None:
-                ok, reason = security_fit(target, kind)
-                if not ok:
-                    bad = t("XR_SCAN_SEC_BAD", security=xscreens.security_label(kind, self.bot.state.language))
-                    msg = f"{bad}: {reason}" if reason else bad
-                    await self.render(chat_id, msg_id, xscreens.wiz_sec_screen(self.view(error=msg), inbound.network, target, ctx=ctx))
-                    return
-                host = target.host or target.target.rsplit(":", 1)[0]
-                port = int(target.port or 443)
-                sni = (target.server_names[0] if target.server_names else "") or host
-                self.state.adopt_scan(inbound.id, host, sni, port)
-            self.state.switch_security(inbound.id, kind)
+            if target is None:
+                await self.render(chat_id, msg_id, xscreens.subnet_scan_screen(self.view(error="select a target from a successful scan first"), self.results, ctx=ctx))
+                return
+            target, probe_error = await self.reprobe_scan_result(target, kind)
+            if probe_error or target is None:
+                self.wiz_target = None
+                await self.render(chat_id, msg_id, xscreens.subnet_scan_screen(self.view(error=probe_error or "the target probe failed"), self.results, ctx=ctx))
+                return
+            try:
+                self.state.switch_security(inbound.id, kind)
+            except XrayError as exc:
+                await self.render(chat_id, msg_id, xscreens.wiz_sec_screen(self.view(error=str(exc)), inbound.network, target, ctx=ctx))
+                return
             if kind_has_mldsa(kind) and not (inbound.mldsa65_seed and inbound.mldsa65_verify):
                 try:
                     seed, verify = await self.control.mldsa65(self.bot.state.ssh, auto_install=True)
@@ -1873,6 +2193,7 @@ class XrayPanel:
                     await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(error=exc.message), inbound))
                     return
                 self.state.set_mldsa65(inbound.id, seed, verify)
+            self.apply_target(inbound, target)
             self.mark_inbound_dirty(inbound)
             self.save()
             verification_error = await self.verify_subscriptions_after_inbound_change()
@@ -1882,28 +2203,30 @@ class XrayPanel:
         if arg1 == "pick":
             ctx = arg2 or "new"
             _, item = self.result_at(arg3)
-            if not item.feasible:
+            inbound = self.get(ctx) if ctx.isdigit() else None
+            kind = inbound.security_kind() if inbound is not None else "reality"
+            item, probe_error = await self.reprobe_scan_result(item, kind)
+            if probe_error or item is None:
+                self.wiz_target = None
                 await self.render(
                     chat_id,
                     msg_id,
-                    xscreens.subnet_scan_screen(self.view(error="the selected target is not suitable for Reality"), self.results, ctx=ctx),
+                    xscreens.subnet_scan_screen(self.view(error=probe_error or "the target probe failed"), self.results, ctx=ctx),
                 )
                 return
-            host = item.host or item.target
-            port = int(item.port or 443)
-            sni = (item.server_names[0] if item.server_names else "") or host
-            dest = f"{host}:{port}"
+            host, port = split_target(item.target)
+            sni = self.scan_result_sni(item, host)
+            dest = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
             self.picked_dest = dest
             self.picked_sni = sni
             self.wiz_target = item
             notice = t("XR_SUBSCAN_PICKED_NOTICE", dest=dest, sni=sni)
-            if ctx.isdigit():
-                inbound = self.get(ctx)
-                ok, _ = security_fit(item, inbound.security_kind())
-                if not ok:
-                    await self.render(chat_id, msg_id, xscreens.wiz_sec_screen(self.view(), inbound.network, item, ctx=ctx))
+            if inbound is not None:
+                try:
+                    self.state.adopt_scan(inbound.id, host, sni, port)
+                except XrayError as exc:
+                    await self.render(chat_id, msg_id, xscreens.subnet_scan_screen(self.view(error=str(exc)), self.results, ctx=ctx))
                     return
-                self.state.adopt_scan(inbound.id, host, sni, port)
                 self.mark_inbound_dirty(inbound)
                 self.save()
                 verification_error = await self.verify_subscriptions_after_inbound_change()
@@ -1991,8 +2314,9 @@ class XrayPanel:
         return None
 
     def apply_target(self, inbound: XrayInbound, result: ScanResult) -> None:
-        sni = (result.server_names[0] if result.server_names else "") or result.host or result.target
-        self.state.adopt_scan(inbound.id, result.host or result.target, sni, result.port)
+        host, port = split_target(result.target)
+        sni = self.scan_result_sni(result, host)
+        self.state.adopt_scan(inbound.id, host, sni, port)
 
     def result_at(self, index: str) -> tuple[int, ScanResult]:
         if not index.isdigit():
@@ -2005,16 +2329,17 @@ class XrayPanel:
     async def use_target(self, chat_id: int, msg_id: int, index: str) -> None:
         position, result = self.result_at(index)
         inbound = self.target_inbound()
-        if inbound is None:
+        if inbound is None or inbound.security != "reality":
             await self.render(chat_id, msg_id, xscreens.scan_screen(self.view(error="create a reality inbound first"), self.results))
             return
-        ok, _ = security_fit(result, inbound.security_kind())
-        if not ok:
-            await self.render(chat_id, msg_id, xscreens.scan_mismatch_screen(self.view(), result, inbound, position))
+        fresh, probe_error = await self.reprobe_scan_result(result, inbound.security_kind())
+        if probe_error or fresh is None:
+            await self.render(chat_id, msg_id, xscreens.scan_screen(self.view(error=probe_error or "the target probe failed"), self.results))
             return
-        self.apply_target(inbound, result)
+        self.apply_target(inbound, fresh)
+        self.mark_inbound_dirty(inbound)
         self.save()
-        notice = self.tr()("NOTICE_TARGET_APPLIED", target=result.target, remark=inbound.remark)
+        notice = self.tr()("NOTICE_TARGET_APPLIED", target=fresh.target, remark=inbound.remark)
         await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=notice), inbound))
 
     async def check_target(self, chat_id: int, msg_id: int, ident: str) -> None:
@@ -2048,10 +2373,11 @@ class XrayPanel:
         if inbound is None:
             await self.render(chat_id, msg_id, xscreens.scan_screen(self.view(error="create a reality inbound first"), self.results))
             return
-        ok, _ = security_fit(result, kind)
-        if not ok:
+        fresh, probe_error = await self.reprobe_scan_result(result, kind)
+        if probe_error or fresh is None:
             bad = self.tr()("XR_SCAN_SEC_BAD", security=xscreens.security_label(kind, self.bot.state.language))
-            await self.render(chat_id, msg_id, xscreens.scan_mismatch_screen(self.view(error=bad), result, inbound, position))
+            message = probe_error or bad
+            await self.render(chat_id, msg_id, xscreens.scan_mismatch_screen(self.view(error=message), result, inbound, position))
             return
         try:
             self.state.switch_security(inbound.id, kind)
@@ -2066,9 +2392,10 @@ class XrayPanel:
                 await self.render(chat_id, msg_id, xscreens.mldsa_screen(self.view(error=exc.message), inbound))
                 return
             self.state.set_mldsa65(inbound.id, seed, verify)
-        self.apply_target(inbound, result)
+        self.apply_target(inbound, fresh)
+        self.mark_inbound_dirty(inbound)
         self.save()
-        notice = self.tr()("XR_SCAN_SEC_APPLIED", security=xscreens.security_label(kind, self.bot.state.language), target=result.target, remark=inbound.remark)
+        notice = self.tr()("XR_SCAN_SEC_APPLIED", security=xscreens.security_label(kind, self.bot.state.language), target=fresh.target, remark=inbound.remark)
         await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=notice), inbound))
 
     def inbound_of_ctx(self, ctx: str) -> XrayInbound | None:
@@ -2113,15 +2440,22 @@ class XrayPanel:
                 inbound.sni = inbound.dest.rsplit(":", 1)[0]
             return t("NOTICE_DEST", value=inbound.dest)
         if ident == "xr_short_id":
-            inbound.short_ids = [valid_short_id(text or gen_short_id())]
+            short_id = valid_short_id(text or gen_short_id())
+            inbound.short_ids = [short_id]
+            for client in inbound.clients:
+                client.short_id = short_id
             return t("NOTICE_SHORT_ID")
         if ident == "xr_spider_x":
             inbound.spider_x = checked(valid_request_path, text, "the spider path")
+            for client in inbound.clients:
+                client.spider_x = inbound.spider_x
             return t("NOTICE_SPIDER")
         if ident == "xr_fingerprint":
             if text not in FINGERPRINTS:
                 raise PanelError("the fingerprint is not supported")
             inbound.fingerprint = text
+            for client in inbound.clients:
+                client.fingerprint = text
             if text in MASS_FINGERPRINTS:
                 return t("NOTICE_FINGERPRINT_MASS", value=text)
             if text in SYNTHETIC_FINGERPRINTS:
@@ -2316,10 +2650,14 @@ class XrayPanel:
             self.store_tunnel_key(parsed.key)
             return t("NOTICE_TUNNEL_KEY", value=self.key_mask())
         if ident == "xr_access_log":
-            if not text.startswith("/") or "\n" in text or "\r" in text:
-                raise PanelError("the access log path must be an absolute path without newlines")
-            self.state.access_log = text
-            return t("NOTICE_ACCESS_LOG", value=text)
+            self.state.access_log = checked(valid_access_log, text)
+            return t("NOTICE_ACCESS_LOG", value=self.state.access_log)
+        if ident == "xr_mask_address":
+            value = text.lower()
+            if value not in {"off", "quarter", "half"}:
+                raise PanelError("the address mask must be off, quarter or half")
+            self.state.mask_address = "" if value == "off" else value
+            return t("NOTICE_MASK_ADDRESS", value=value)
         if ident == "ssh_new_port":
             port = parse_port(text)
             return t("NOTICE_SSH_PORT", port=port)
@@ -2361,9 +2699,12 @@ class XrayPanel:
         if ident == "xr_tgcloud_key":
             await self.apply_tgcloud_key(chat_id, value)
             return
+        logging_before = (self.state.access_log, self.state.mask_address) if ident in {"xr_access_log", "xr_mask_address"} else None
         try:
             notice = self.set_field(ident, ctx, value)
-        except (PanelError, XrayError, InlineError, ModelError, ValueError) as exc:
+            if logging_before is not None:
+                await self.apply_logging_policy(*logging_before)
+        except (PanelError, RpcError, XrayError, InlineError, ModelError, ValueError) as exc:
             await self.send(chat_id, self.error_screen(ident, ctx, str(exc)))
             return
         edited_inbound = self.inbound_of_ctx(ctx) if ident not in GLOBAL_FIELDS else None
@@ -2419,7 +2760,7 @@ class XrayPanel:
                     self.wiz_target = chosen
                     host = chosen.host or chosen.target.rsplit(":", 1)[0]
                     port = int(chosen.port or 443)
-                    sni = (chosen.server_names[0] if chosen.server_names else "") or host
+                    sni = self.scan_result_sni(chosen, host)
                     self.picked_dest = f"{host}:{port}" if ":" not in host else f"[{host}]:{port}"
                     self.picked_sni = sni
                     await self.send(chat_id, xscreens.wiz_sec_screen(self.view(), self.wiz_network or "raw", chosen, ctx="wiz"))
@@ -2496,7 +2837,7 @@ class XrayPanel:
             return xscreens.inbound_screen(self.view(notice=notice), inbound)
         if ident in {"xr_scan_targets", "xr_scan_manual", "xr_scan_candidates", "xr_scan_sni", "xr_scan_xver"}:
             return xscreens.scan_targets_screen(self.view(notice=notice))
-        if ident in {"xr_dns_servers", "xr_api_port", "xr_access_log"}:
+        if ident in {"xr_dns_servers", "xr_api_port", "xr_access_log", "xr_mask_address"}:
             return screens.settings(self.bot.view(notice=notice))
         if ident == "xr_log_level":
             return xscreens.core_screen(self.view(notice=notice))
@@ -2617,6 +2958,7 @@ def state_report(state: CoreState) -> dict[str, Any]:
         "ports": state.ports,
         "listening": state.listening,
         "service": state.service,
+        "daemons": dict(state.daemons),
         "unit": state.unit,
         "systemd": state.systemd,
         "arch": state.arch,

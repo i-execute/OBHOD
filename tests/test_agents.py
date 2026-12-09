@@ -98,7 +98,11 @@ def test_the_xray_release_url_is_guarded(xray) -> None:
     url = "https://github.com/XTLS/Xray-core/releases/download/%s/Xray-linux-64.zip" % release_versions.XRAY_MINIMUM_VERSION
     assert xray.safe_url(url)
     for bad in ("http://github.com/XTLS/Xray-core/releases/download/v1/Xray-linux-64.zip", "https://evil.example/x.zip",
-                "https://github.com@evil.example/x.zip", "https://user:pass@github.com/x.zip", "file:///etc/passwd"):
+                "https://github.com@evil.example/x.zip", "https://user:pass@github.com/x.zip", "https://github.com:444/x.zip",
+                "https://github.com:/x.zip", "https://@github.com/x.zip", "https://github.com/x.zip#fragment",
+                "https://[::1/x.zip",
+                "file:///etc/passwd", "file://localhost/tmp/release.zip", "file:///tmp/release.zip?query=1",
+                "file:/tmp/release.zip", "file:////tmp/release.zip"):
         with pytest.raises(xray.ScriptError):
             xray.safe_url(bad)
     local = "/tmp/" + "release.zip"

@@ -8,6 +8,7 @@ import re
 import select
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -84,6 +85,8 @@ STATE = path_of("/var/lib/xray-manager")
 INB_CONF_ROOT = path_of("/etc/obhod/xray/inbounds")
 INB_LOG_ROOT = path_of("/var/log/obhod/xray")
 INB_STATE_ROOT = path_of("/var/lib/obhod/xray/inbounds")
+DEFAULT_ACCESS_LOG = "/var/log/xray/access.log"
+DEFAULT_ERROR_LOG = "/var/log/xray/error.log"
 
 
 def note(text):
@@ -347,33 +350,41 @@ SAFE_VERSION = re.compile(r"^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$")
 
 
 def safe_url(url, redirect=False):
-    if url.startswith("file://"):
-        if redirect:
-            raise ScriptError("bad_arg", "a release redirect cannot use a local file", "download")
-        path = os.path.realpath(url[len("file://") :])
+    value = str(url or "")
+    if not value or value != value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ScriptError("bad_arg", "the release url is malformed", "download")
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        raise ScriptError("bad_arg", "the release url is malformed", "download") from None
+    if parsed.scheme == "file":
+        if not value.startswith("file://") or not parsed.path.startswith("/") or parsed.path.startswith("//"):
+            raise ScriptError("bad_arg", "a local release url must use a local absolute file path", "download")
+        if redirect or parsed.netloc or parsed.query or parsed.fragment:
+            raise ScriptError("bad_arg", "a local release url must be a plain absolute path", "download")
+        path = os.path.realpath(parsed.path)
         roots = tuple(os.path.realpath(item).rstrip("/") + "/" for item in ALLOWED_FILES)
         if not any(path.startswith(item) for item in roots):
             raise ScriptError("bad_arg", "a local release must live under /opt, /tmp or /usr/local/bin", "download")
-        return url
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        port = parsed.port
-    except (TypeError, ValueError):
-        raise ScriptError("bad_arg", "the release url is invalid", "download") from None
+        return value
     if parsed.scheme != "https":
         raise ScriptError("bad_arg", "the release must be fetched over https", "download")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ScriptError("bad_arg", "the release url has an invalid port", "download") from None
+    if parsed.netloc.endswith(":") or port not in (None, 443):
+        raise ScriptError("bad_arg", "the release url must use the standard https port", "download")
     host = (parsed.hostname or "").lower()
     if host not in ALLOWED_HOSTS:
         raise ScriptError("bad_arg", "the release host %s is not allowed" % host, "download")
-    if parsed.username is not None or parsed.password is not None:
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ScriptError("bad_arg", "the release url must not carry credentials", "download")
-    if port not in (None, 443):
-        raise ScriptError("bad_arg", "the release url must use the default https port", "download")
     if parsed.fragment:
         raise ScriptError("bad_arg", "the release url must not contain a fragment", "download")
     if not redirect and not parsed.path.endswith(".zip") and not parsed.path.endswith(".dgst"):
         raise ScriptError("bad_arg", "only a release archive or its digest can be fetched", "download")
-    return url
+    return value
 
 
 DOWNLOAD_LIMIT = 256 * 1024 * 1024
@@ -700,19 +711,79 @@ def restore_config(backup):
     return True
 
 
-def ensure_log_dirs(config):
+def inbound_log_paths(config, ident):
+    if not isinstance(config, dict):
+        return config
+    log_cfg = config.get("log") if isinstance(config.get("log"), dict) else {}
+    access = str(log_cfg.get("access") or "").strip()
+    error = str(log_cfg.get("error") or "").strip()
+    inbound_logs = inb_log_dir(ident)
+    if not access or access == DEFAULT_ACCESS_LOG:
+        access = os.path.join(inbound_logs, "access.log")
+    elif access.lower() == "none":
+        access = "none"
+    if not error or error == DEFAULT_ERROR_LOG:
+        error = os.path.join(inbound_logs, "error.log")
+    elif error.lower() == "none":
+        error = "none"
+    log_cfg["access"] = access
+    log_cfg["error"] = error
+    config["log"] = log_cfg
+    return config
+
+
+def log_file_path(raw_path):
+    if not ROOT:
+        return raw_path
+    root = os.path.abspath(ROOT)
+    resolved = os.path.abspath(raw_path)
+    try:
+        if os.path.commonpath((root, resolved)) == root:
+            return resolved
+    except ValueError:
+        pass
+    return path_of(raw_path)
+
+
+def prepare_log_files(config):
     if not isinstance(config, dict):
         return
     log_cfg = config.get("log")
     if not isinstance(log_cfg, dict):
         return
+    prepared = set()
     for field_name in ("access", "error"):
         raw_path = str(log_cfg.get(field_name) or "").strip()
-        if not raw_path or raw_path == "none":
+        if not raw_path or raw_path.lower() == "none" or raw_path in prepared:
             continue
-        parent = os.path.dirname(raw_path)
-        if parent and not os.path.isdir(parent):
+        if (
+            not os.path.isabs(raw_path)
+            or "\x00" in raw_path
+            or "\n" in raw_path
+            or "\r" in raw_path
+            or ".." in raw_path.split("/")
+            or raw_path.startswith(("/proc/", "/sys/", "/dev/"))
+        ):
+            raise ScriptError("bad_arg", "the Xray log path must be a safe absolute file path or none", "logs")
+        target = log_file_path(raw_path)
+        parent = os.path.dirname(target)
+        if parent:
             os.makedirs(parent, mode=0o750, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(target, flags, 0o600)
+        except OSError as exc:
+            raise ScriptError("log_prepare_failed", "could not prepare the Xray log file: " + str(exc), "logs") from None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ScriptError("bad_arg", "the Xray log target must be a regular file", "logs")
+            os.fchmod(fd, 0o600)
+        except OSError as exc:
+            raise ScriptError("log_prepare_failed", "could not secure the Xray log file: " + str(exc), "logs") from None
+        finally:
+            os.close(fd)
+        prepared.add(raw_path)
 
 
 def write_config(payload):
@@ -727,7 +798,7 @@ def write_config(payload):
     ok, text = test_config(payload)
     if not ok:
         raise ScriptError("config_invalid", text[:600] or "the core rejected the configuration", "config")
-    ensure_log_dirs(config)
+    prepare_log_files(config)
     backup_config()
     write_bytes_atomic(CONF, payload, 0o600)
     note("the configuration is written")
@@ -1232,17 +1303,13 @@ def cmd_inbound_apply(flags, rest):
     l_dir = inb_log_dir(ident)
     s_dir = inb_state_dir(ident)
     os.makedirs(c_dir, mode=0o700, exist_ok=True)
-    os.makedirs(l_dir, mode=0o750, exist_ok=True)
     os.makedirs(s_dir, mode=0o700, exist_ok=True)
-    log_cfg = config.get("log") if isinstance(config.get("log"), dict) else {}
-    log_cfg["access"] = os.path.join(l_dir, "access.log")
-    log_cfg["error"] = os.path.join(l_dir, "error.log")
-    config["log"] = log_cfg
+    inbound_log_paths(config, ident)
     final_payload = json.dumps(config, ensure_ascii=False, indent=2).encode("utf-8")
     ok, text = test_config(final_payload)
     if not ok:
         raise ScriptError("config_invalid", text[:600] or "the core rejected the configuration", "config")
-    ensure_log_dirs(config)
+    prepare_log_files(config)
     stop_legacy_monolith()
     stop_inbound_daemon(ident)
     c_path = inb_conf_path(ident)

@@ -7,6 +7,7 @@ from BOT.store import State
 from BOT.scan import ScanResult, security_fits
 from BOT.ui import MAX_BUTTONS, count_buttons
 from BOT.xray import NETWORKS, SECURITIES, XrayState, new_inbound
+from tests.fakes import make_inbound
 
 
 def view(security: str = "reality", network: str = "raw") -> xscreens.XrayView:
@@ -127,6 +128,9 @@ def test_inbound_screen_offers_a_list_for_fixed_choices() -> None:
 
 def test_inbound_screen_direct_link_without_clients() -> None:
     inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound.dest = "93.184.216.34:443"
+    inbound.sni = "example.com"
+    inbound.enable = True
     item = view()
     item.address = "203.0.113.10"
     html = xscreens.inbound_screen(item, inbound).to_html()
@@ -198,8 +202,7 @@ def test_subs_screen_keeps_one_link_in_a_collapsed_block() -> None:
     state.tunnel_host = "obhod-test.tail1234.ts.net:8443"
     state.tunnel_enabled = True
     state.sub_enabled = True
-    inbound = new_inbound("vless", 28443, "raw", "reality")
-    inbound.make_client("owner")
+    inbound = make_inbound("reality", "raw", 28443)
     state.add(inbound)
     bundle = subs.aggregate(state, [], "203.0.113.10", 30960)
     html = xscreens.subs_screen(xscreens.XrayView(state=state, lang="en", bundle=bundle, address="203.0.113.10"), []).to_html()
@@ -267,7 +270,7 @@ def test_confirm_logs_busy() -> None:
 
 def test_version_row_and_defaults() -> None:
     assert "xr:core:ver:latest" in xscreens.version_row(release_versions.XRAY_MINIMUM_VERSION)
-    assert len(xscreens.default_targets()) >= 100
+    assert xscreens.default_targets() == []
     assert xscreens.stat_line(new_inbound("vless", 443, "raw", "reality")) == "vless 443 raw reality"
 
 
