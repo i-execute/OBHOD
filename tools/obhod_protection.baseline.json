@@ -1,11 +1,11 @@
 {
   "files": {
     "BOT/antiddos.py": "aafe36ce51b3570f4a147d3ccea7ca9d31584c8f9ff4231d131dfbd0154fccd6",
-    "BOT/app.py": "87b4b860ffca7501a5917769a830f1ba0eaeb6128c92ec815cbe48fc697f27d4",
+    "BOT/app.py": "d3f16dab8c8e40defb4735922d3112e0631533d8c370ff08019c443f4d8924a0",
     "BOT/audit.py": "10df919dc8bb9d0affdc513dfa4ad0c78870d43619cca60cddb44269cbc71676",
     "BOT/cloudflared.py": "240f6b4072b23520851c450a0f1efb358065eb69c7921dad450f13cbe67a3307",
     "BOT/guard.py": "bea381db2ce10d69806a88495e48e6d272f57f7db94fe3e82a54cebef7003f8d",
-    "BOT/inline.py": "e6d81b107d9ce11bba8f1cd6f7ad24e3413d7bd992b2c625aff326a5a394d950",
+    "BOT/inline.py": "4da8a2eb8b2e4c09844dbd692f179f48f6fa036ea4453d3600819b9fb10e13a8",
     "BOT/ratelimit.py": "42caff3e46368ba39fff9f7fce015bdb094904e6b8ef4ad9bf95a3eb2b1d9328",
     "BOT/release_versions.py": "ff9760f1400981a7da16f4b94bbdb6533e048d9f7a02d62184a7ca7da05be339",
     "BOT/releases.py": "cdbf678672946363b7e0a921535e2d0b56e960ca8cdfdad6b98c23292d14bba8",
@@ -18,13 +18,13 @@
     "Storage/obhod_install.sh": "e3f5f633c963871f2e2efe84dfcd083d35b3dd2d5fcba413b8efc0a460760552",
     "Storage/remote/cloudflared_agent.py": "59ddb207b91dc1a44cfcb65cde8f939a06d1a8dfd57327606d597494bf3dcda8",
     "Storage/remote/ddos_agent.py": "2c8691a17ca6e3168901335382358d5fbb140d1d76076dcb64c8d27bfe8436cb",
-    "Storage/remote/fail2ban_agent.py": "e7a4929a5e170928b2594317a3f650dd61760732b5ef2a9065b0b7088676b184",
+    "Storage/remote/fail2ban_agent.py": "08fa9bf19dad93d6d47e05e579af8e02be8d01af72946dfbd32b56ae9548de02",
     "Storage/remote/freeturn_agent.py": "cce7325d2c1f1b1cc7466b213264f798968eae5479ed43fe359f89e8b4f77d94",
     "Storage/remote/freeturn_install.b64": "46ea4924fb5167967ba7f035e67f22705dae132bcf61a637a0a476434ed67798",
     "Storage/remote/rkn_upstream_agent.py": "47eb3352cb758281b8ba22fb0f5f64087d4d3a815294d11fb09f7bd62c484cee",
     "Storage/remote/ssh_agent.py": "474d2d480a96bdaf2d79c94c74908128aff70dfd141207e6e69f7005fc545e6b",
     "Storage/remote/sub_server.py": "f769499d19bf398f0933a7bc507cc97c19e6190eb9c0cce2b689839c7bdca49d",
-    "Storage/remote/xray_agent.py": "f6e3c24a816b0addaf09afeaec4b1f8e773cc8a9724b9a156998caba024ef200",
+    "Storage/remote/xray_agent.py": "4639a4e8d114e8c1b4d4a60865b75dcb3a3d84eeca6f5c2bf83e541541e8a7d7",
     "tools/obhod_watchdog.py": "02a770bc3cd4dd1ea4a60cb387f61d09e1d5b16b029ba4ceff5a2c414b5777af"
   },
   "policy": [
@@ -42,5 +42,6 @@
     "subscription_path",
     "audit_trail"
   ],
+  "rationale": "Reviewed PR #30 protected-file changes: coordinate Fail2Ban enable/disable and rollback with Xray address masking; route Fail2Ban to validated per-inbound regular access logs; create Xray log files with owner-only permissions and reject unsafe log targets; expose the mask-address setting; and tighten Xray release URL parsing without relaxing the HTTPS host allowlist or digest checks.",
   "version": 1
 }

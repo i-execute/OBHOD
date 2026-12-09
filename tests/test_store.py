@@ -176,7 +176,7 @@ def test_config_defaults_survive_an_old_state_file(tmp_path: Path) -> None:
     assert state.xray.metrics == DEFAULT_METRICS
     assert state.xray.api_enabled is True
     assert state.xray.scan_candidates == []
-    assert state.xray.candidates()
+    assert state.xray.candidates() == []
 
 
 def test_language_survives_a_roundtrip(tmp_path: Path) -> None:

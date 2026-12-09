@@ -159,7 +159,7 @@ def test_no_clients_anywhere_and_all_inbounds_hosted_on_single_sub(tmp_path: Pat
     assert len(bot.state.xray.inbounds) == 3
     assert all(not inbound.enable for inbound in bot.state.xray.inbounds)
     for inbound in bot.state.xray.inbounds:
-        inbound.enable = True  # exercise link and subscription serialization for active inbounds
+        inbound.enable = True
     for inb in bot.state.xray.inbounds:
         assert len(inb.clients) == 1
         assert inb.clients[0].email == ""

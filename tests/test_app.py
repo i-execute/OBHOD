@@ -12,7 +12,7 @@ from BOT.config import ConfigError
 from BOT.guard import SshState
 from BOT.models import ModelError
 from BOT.xray import API_PORT, SUB_PORT, new_inbound
-from tests.fakes import FakeEvent, FakeFtControl, make_bot, make_config
+from tests.fakes import FakeEvent, FakeFtControl, make_bot, make_config, make_inbound
 
 
 def run(coro: object) -> None:
@@ -365,8 +365,7 @@ def test_callback_pipeline_registers_admin(tmp_path: Path) -> None:
 
 def test_qr_callback_sends_a_local_photo_only_for_the_admin(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
-    inbound = new_inbound("vless", 443, "raw", "reality")
-    inbound.make_client("owner")
+    inbound = make_inbound()
     bot.state.xray.add(inbound)
     bot.state.xray.sub_address = "203.0.113.10"
     data = f"xr:qr:{inbound.id}:0"
@@ -588,8 +587,7 @@ def test_freeturm_inline_inputs_are_routed(tmp_path: Path) -> None:
 
 def test_a_new_inbound_is_pushed_to_the_live_subscription(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
-    inbound = new_inbound("vless", 443, "raw", "reality")
-    inbound.make_client("owner")
+    inbound = make_inbound()
     bot.state.xray.add(inbound)
     bot.state.xray.sub_address = "203.0.113.10"
     bot.state.xray.sub_enabled = True
@@ -602,6 +600,7 @@ def test_a_new_inbound_is_pushed_to_the_live_subscription(tmp_path: Path) -> Non
     again = asyncio.run(bot.subs_sync())
     assert again is False
     extra = new_inbound("vless", 8443, "grpc", "tls")
+    extra.enable = True
     extra.make_client("owner")
     bot.state.xray.add(extra)
     assert asyncio.run(bot.subs_sync()) is True
@@ -615,8 +614,7 @@ def test_telegram_serverless_subscription_refreshes_for_new_inbounds(tmp_path: P
     bot.xray.tgcloud_token = "app" + "123456" + ":" + "A" * 32
     pushes = []
     monkeypatch.setattr(serverless, "publish_static", lambda token, files: pushes.append((token, dict(files))) or {})
-    first = new_inbound("vless", 443, "raw", "reality")
-    first.make_client("owner")
+    first = make_inbound()
     bot.state.xray.add(first)
     assert asyncio.run(bot.subs_sync(force=True)) is True
     first_files = pushes[-1][1]
@@ -624,6 +622,7 @@ def test_telegram_serverless_subscription_refreshes_for_new_inbounds(tmp_path: P
     first_payload = next(iter(first_files.values())).strip()
     assert len(base64.b64decode(first_payload, validate=True).decode().splitlines()) == 1
     second = new_inbound("vless", 8443, "grpc", "tls")
+    second.enable = True
     second.make_client("owner")
     bot.state.xray.add(second)
     assert asyncio.run(bot.subs_sync()) is True
@@ -655,8 +654,7 @@ def test_serverless_input_shows_progress_then_both_subscription_links(tmp_path: 
     bot.state.xray.sub_address = "203.0.113.10"
     bot.state.xray.tunnel_host = "obhod.tail1234.ts.net"
     bot.state.xray.tunnel_enabled = True
-    inbound = new_inbound("vless", 443, "raw", "reality")
-    inbound.make_client("owner")
+    inbound = make_inbound()
     bot.state.xray.add(inbound)
     uploaded = []
     monkeypatch.setattr(serverless, "verify_token", lambda value: {"app_id": "123456", "revision": 7})

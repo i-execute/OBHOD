@@ -54,8 +54,6 @@ VLESS_TICKETS = ("600s", "0s", "300-600s")
 VLESS_CLIENT_MODES = ("0rtt", "1rtt")
 XHTTP_MODES = ("auto", "packet-up", "stream-up", "stream-one")
 FLOWS = ("", "xtls-rprx-vision")
-# Only fingerprints documented as guaranteed to support ML-KEM are offered for
-# new profiles. Legacy values are still readable, except randomized profiles.
 FINGERPRINTS = ("chrome", "firefox", "safari")
 LEGACY_FINGERPRINTS = ("edge", "ios", "android", "360", "qq")
 DEFAULT_FINGERPRINT = "chrome"
@@ -472,7 +470,6 @@ def client_fingerprint(inbound: "XrayInbound", client: "XrayClient | None" = Non
     candidate = str((client.fingerprint if client else "") or inbound.fingerprint or "").strip().lower()
     if candidate in FINGERPRINTS or candidate in LEGACY_FINGERPRINTS:
         return candidate
-    # Randomized fingerprints are not a stable or reliable browser profile.
     return DEFAULT_FINGERPRINT
 
 
@@ -559,8 +556,6 @@ class VlessEncryption:
             private_key=str(data.get("private_key", "") or ""),
             public_key=str(data.get("public_key", "") or ""),
             auth=str(data.get("auth", "") or ""),
-            # Previously emitted links used 0-RTT. Preserve them when loading
-            # an old saved profile; freshly constructed profiles default to 1-RTT.
             client_mode=str(data.get("client_mode", "0rtt") or "0rtt"),
         )
 
@@ -2063,7 +2058,6 @@ class XrayState:
         return {"port": safe_port(self.sub_port), "sub_id_len": SUB_SEGMENT_LEN, "entries": {bundle["path"].split("/")[1]: bundle}}
 
     def effective_access_log(self) -> str:
-        # Fail2Ban's Xray reject filter requires a full, parseable peer IP.
         if self.fail2ban_enabled and str(self.access_log or "").lower() == "none":
             return DEFAULT_ACCESS_LOG
         return self.access_log

@@ -740,8 +740,6 @@ class XrayPanel:
             self.bot.state.last_probe = dict(self.core)
         except Exception:
             self.state.fail2ban_enabled = previous
-            # A multi-daemon refresh can partially succeed. Best-effort restore the
-            # previous privacy policy before surfacing the original failure.
             if changed and isinstance(daemons, dict) and daemons and hasattr(self.control, "inbound_apply"):
                 for inbound in changed:
                     try:

@@ -1437,7 +1437,6 @@ def _is_ip(text: str) -> bool:
 FAST_SCAN_TARGETS: tuple[str, ...] = ()
 
 def default_fast_targets(limit: int = 10) -> list[ScanResult]:
-    """Retained for callers of older versions; never fabricate scan evidence."""
     return []
 
 
@@ -1448,8 +1447,6 @@ def top_fastest_targets(results: list[ScanResult] | None, limit: int = 10, fallb
     good.sort(key=lambda r: (r.latency_ms if r.latency_ms > 0 else 10 ** 9, r.target))
     if good:
         return good[:cap]
-    # `fallback_defaults` is kept for API compatibility, but unprobed targets
-    # must never be promoted to feasible/selectable results.
     return []
 
 

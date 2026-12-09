@@ -37,10 +37,22 @@ def test_inbound_log_defaults_create_private_isolated_files(tmp_path: Path, monk
 
     assert access.is_file()
     assert error.is_file()
-    assert access.stat().st_mode & 0o027 == 0
-    assert error.stat().st_mode & 0o027 == 0
-    assert access.stat().st_mode & 0o200
-    assert error.stat().st_mode & 0o200
+    assert access.stat().st_mode & 0o777 == 0o600
+    assert error.stat().st_mode & 0o777 == 0o600
+
+
+def test_inbound_log_existing_files_are_restricted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_xray_agent(tmp_path, monkeypatch)
+    config = {"log": {"access": module.DEFAULT_ACCESS_LOG, "error": "none"}}
+    module.inbound_log_paths(config, 19)
+    access = Path(config["log"]["access"])
+    access.parent.mkdir(parents=True)
+    access.write_text("existing", encoding="utf-8")
+    access.chmod(0o666)
+
+    module.prepare_log_files(config)
+
+    assert access.stat().st_mode & 0o777 == 0o600
 
 
 def test_inbound_log_custom_paths_and_none_are_preserved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -189,7 +189,7 @@ def test_single_subscription_url_has_no_json_suffix_and_serves_incy_base64(tmp_p
     monkeypatch.setattr("BOT.panel.probe", fake_probe)
     asyncio.run(bot.xray.create_quick(1, 0, "reality", "raw", "443"))
     assert bot.state.xray.inbounds[0].enable is False
-    bot.state.xray.inbounds[0].enable = True  # exercise subscription rendering for an active inbound
+    bot.state.xray.inbounds[0].enable = True
     rows = bot.xray.sub_rows()
     assert len(rows) == 1
     _, sub_path, sub_url = rows[0]

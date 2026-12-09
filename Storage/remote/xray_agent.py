@@ -772,12 +772,15 @@ def prepare_log_files(config):
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
         flags |= getattr(os, "O_NOFOLLOW", 0)
         try:
-            fd = os.open(target, flags, 0o640)
+            fd = os.open(target, flags, 0o600)
         except OSError as exc:
             raise ScriptError("log_prepare_failed", "could not prepare the Xray log file: " + str(exc), "logs") from None
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ScriptError("bad_arg", "the Xray log target must be a regular file", "logs")
+            os.fchmod(fd, 0o600)
+        except OSError as exc:
+            raise ScriptError("log_prepare_failed", "could not secure the Xray log file: " + str(exc), "logs") from None
         finally:
             os.close(fd)
         prepared.add(raw_path)

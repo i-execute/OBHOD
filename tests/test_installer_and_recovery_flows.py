@@ -263,7 +263,9 @@ def test_owner_revoke_and_core_reinstall_recover_cleanly(tmp_path: Path) -> None
     asyncio.run(bot.freeturn.route(7, 10, "ft:apply"))
     assert bot.freeturn.state.installed is True
 
-    bot.state.xray.inbounds.append(make_inbound())
+    inbound = make_inbound()
+    inbound.enable = False
+    bot.state.xray.inbounds.append(inbound)
     asyncio.run(bot.xray.core_action(7, 11, "install", ""))
     assert bot.xray.core.get("installed") is True
     asyncio.run(bot.xray.core_action(7, 11, "purge", ""))
