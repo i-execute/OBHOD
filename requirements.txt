@@ -1,2 +1,2 @@
-goygram>=0.8.28
-qrcode[pil]>=7.4
+goygram>=0.8.32
+qrcode[pil]>=8.2
