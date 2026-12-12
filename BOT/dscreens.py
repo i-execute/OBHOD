@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from hashlib import sha256
+from datetime import datetime, timezone
 from typing import Any
 
-from . import antiddos, chebur, dpi, i18n, net, notify, scripts
+from . import antiddos, dpi, i18n, net, notify, scripts
 from .ui import (
     bold,
     button,
@@ -36,8 +38,6 @@ class DbgView:
     trace_text: str = ""
     emoji: bool = False
     owners: list[Any] = field(default_factory=list)
-    chebur: Any = None
-    chebur_target: str = ""
     dpi: Any = None
     notify: Any = None
     honeypot: Any = None
@@ -47,6 +47,7 @@ class DbgView:
     ddos_busy: bool = False
     ddos_page: int = 0
     ddos_alerts: bool = True
+    ddos_bot_mismatch: bool = False
     lang: str = i18n.DEFAULT_LANGUAGE
 
     def tr(self) -> i18n.Translator:
@@ -68,8 +69,9 @@ def home(view: DbgView) -> Any:
     buttons = [
         row(button(t("FT_FW_TITLE"), "ft:fw", icon="shield"), button(t("DDOS_BTN_OPEN"), "dbg:dd", icon="shield"), button(t("NAV_FAIL2BAN"), "nav:ban", icon="shield")),
         row(button(t("NAV_SSHD"), "nav:sshd", icon="key"), button(t("HP_BTN_OPEN"), "dbg:hp", icon="target"), button(t("NTF_BTN_OPEN"), "dbg:ntf", icon="bell")),
-        row(button(t("CHK_BTN_OPEN"), "dbg:chk", icon="shield"), button(t("DPI_BTN_OPEN"), "dbg:dpi", icon="warn"), button(t("DBG_VK_BTN"), "dbg:vk", icon="world")),
+        row(button(t("DPI_BTN_OPEN"), "dbg:dpi", icon="warn"), button(t("DBG_VK_BTN"), "dbg:vk", icon="world")),
         row(button(t("DBG_SCAN_BTN"), "dbg:scan", icon="radar"), button(t("DBG_TRACE_BTN"), "dbg:trace", icon="route"), button(t("DBG_PORTS_BTN"), "dbg:ports", icon="plug")),
+        row(button(t("VKCALLS_BTN"), "vk:home", icon="calls")),
         row(button(t("DBG_SCRIPTS_BTN"), "dbg:scr", icon="file"), button(t("DBG_INFO_BTN"), "dbg:info", icon="server"), button(t("UI_HOME"), "nav:home", icon="home")),
     ]
     return screen(t("TOOLS_TITLE"), t("DBG_SUBTITLE"), blocks, buttons, icon="tools")
@@ -251,11 +253,12 @@ def info_screen(view: DbgView, info: dict[str, Any]) -> Any:
     return screen(t("DBG_INFO_TITLE"), t("DBG_INFO_SUBTITLE"), blocks, buttons, icon="server")
 
 
-def busy(view: DbgView, text: str) -> Any:
+def busy(view: DbgView, text: str = "") -> Any:
     t = view.tr()
     blocks = banner(view, t)
-    blocks.append(quote(muted(text or t("LOADING_BODY"))))
-    return screen(t("LOADING_TITLE"), t("BUSY_SUBTITLE"), blocks, [], icon="loading")
+    if text:
+        blocks.append(quote(muted(text)))
+    return screen(t("BUSY_TITLE"), "", blocks, [], icon="loading")
 
 
 def stub_screen(view: DbgView, name: str, reason: str, host: str, retry: str = "") -> Any:
@@ -295,138 +298,6 @@ def trace_screen(view: DbgView, route: str, trace: str) -> Any:
     buttons = [row(button(t("TOOLS_TITLE"), "dbg:home", icon="tools"), button(t("UI_HOME"), "nav:home", icon="home"))]
     return screen(t("DBG_ERR_TITLE"), t("DBG_ERR_TRACE"), blocks, buttons, icon="fail")
 
-
-def chebur_status_key(verdict: str) -> str:
-    return {
-        "registry": "CHK_ST_REGISTRY",
-        "tspu_block": "CHK_ST_TSPU",
-        "sni_block": "CHK_ST_SNI",
-        "dns_spoofing": "CHK_ST_DNS",
-        "cdn_block": "CHK_ST_CDN",
-        "clean": "CHK_ST_CLEAN",
-        "partial": "CHK_ST_PARTIAL",
-        "uncertain": "CHK_ST_UNCERTAIN",
-        "unknown": "CHK_ST_UNKNOWN",
-    }.get(verdict or "unknown", "CHK_ST_UNKNOWN")
-
-
-def chebur_quote(t: Any, answer: Any, target: str) -> str:
-    if answer is None:
-        return t("CHK_QUOTE_UNKNOWN")
-    probe = answer.reach
-    if probe is not None and not probe.reachable():
-        detail = probe.error or (t("CHK_NET_TCP_FAIL") if probe.dns_ok else t("CHK_NET_DNS_FAIL"))
-        return t("CHK_QUOTE_API_DOWN", value=detail[:90])
-    if answer.error and answer.registry is None:
-        return t("CHK_QUOTE_API_DOWN", value=answer.error[:90])
-    if answer.registry is not None and answer.registry.blocked:
-        return t("CHK_QUOTE_REGISTRY")
-    live = answer.live
-    if live is not None and live.results:
-        total = len(live.results)
-        blocked = live.blocking()
-        counts = live.counts()
-        if live.blocked():
-            return t("CHK_QUOTE_BANNED", blocked=blocked, total=total, target=target)
-        if live.blocking():
-            return t("CHK_QUOTE_PARTIAL", blocked=blocked, total=total, target=target)
-        if not counts.get("ok", 0):
-            return t("CHK_QUOTE_UNCERTAIN", target=target)
-        return t("CHK_QUOTE_CLEAN", ok=counts.get("ok", 0), total=total, target=target)
-    if answer.registry is not None:
-        if not chebur.probe_supported(answer.registry.kind):
-            return t("CHK_QUOTE_WIDE", target=target)
-        return t("CHK_QUOTE_REGISTRY_CLEAN", target=target)
-    return t("CHK_QUOTE_UNKNOWN")
-
-
-def chebur_net_rows(t: Any, probe: Any) -> list[tuple[str, str, str]]:
-    rows = [("world", t("CHK_NET_HOST"), code("%s:%d" % (probe.host, chebur.PORT)))]
-    if probe.addresses:
-        dns_row = ", ".join(probe.addresses)
-    else:
-        dns_row = t("CHK_NET_YES") if probe.dns_ok else t("CHK_NET_DNS_FAIL")
-    rows.append(("link", t("CHK_NET_DNS"), code(dns_row)))
-    rows.append(("plug", t("CHK_NET_TCP"), code(t("CHK_NET_YES") if probe.tcp_ok else t("CHK_NET_TCP_FAIL"))))
-    rows.append(("clock", t("CHK_NET_LATENCY"), code("%.2f s" % probe.latency)))
-    rows.append(("ok" if probe.reachable() else "fail", t("CHK_NET_STATE"), code(t("CHK_NET_YES") if probe.reachable() else t("CHK_NET_NO"))))
-    return rows
-
-
-def chebur_screen(view: "DbgView") -> Any:
-    t = view.tr()
-    blocks = banner(view, t)
-    answer = view.chebur
-    target = (answer.target if answer is not None and answer.target else view.chebur_target) or "-"
-    status_key = chebur_status_key(answer.verdict() if answer is not None else "unknown")
-    head_pairs = [
-        ("target", t("CHK_TARGET"), code(target)),
-        ("shield", t("CHK_VERDICT"), code(t(status_key))),
-    ]
-    blocks.append(table(head_pairs, (t("CHK_TITLE"), t("UI_VALUE"))))
-    blocks.append(quote(bold(chebur_quote(t, answer, target))))
-    if answer is None:
-        blocks.append(quote(muted(t("CHK_NO_ANSWER"))))
-    down = answer is not None and answer.reach is not None and not answer.reach.reachable()
-    if answer is not None and answer.error and not down:
-        key = chebur.error_key(answer.code)
-        if i18n.has_key(key, view.lang):
-            blocks.append(quote(bold(t(key, value=answer.error[:120]))))
-        else:
-            blocks.append(quote(bold(answer.error[:200])))
-    if answer is not None and answer.reach is not None:
-        blocks.append(table(chebur_net_rows(t, answer.reach), (t("CHK_NET_TITLE"), t("UI_VALUE"))))
-    registry = answer.registry if answer is not None else None
-    if registry is not None:
-        shown = ", ".join(registry.ips[:4])
-        if registry.ip_count and registry.ip_count > len(registry.ips[:4]):
-            shown = "%s %s" % (shown, t("CHK_IPS_MORE", count=registry.ip_count - len(registry.ips[:4])))
-        rows_data = [
-            ("file", t("CHK_REGISTRY"), code(t("CHK_BLOCKED") if registry.blocked else t("CHK_CLEAN"))),
-            ("world", t("CHK_GEO"), code(registry.geo.label())),
-            ("target", t("CHK_IPS"), code(shown or "-")),
-            ("module", t("CHK_SUBNETS"), code(", ".join(registry.subnets[:4]) or t("UI_NONE"))),
-            ("bell", t("CHK_COMPLAINTS"), code(registry.complaint_total())),
-        ]
-        if registry.cdn:
-            rows_data.append(("world", t("CHK_CDN"), code(", ".join(sorted(registry.cdn)[:4]))))
-        blocks.append(table(rows_data, (t("CHK_REGISTRY_TITLE"), t("UI_VALUE"))))
-    live = answer.live if answer is not None else None
-    if live is not None:
-        counts = live.counts()
-        pairs = [
-            ("radar", t("CHK_PROBES"), code("%d / %d" % (len(live.results), live.online or 0))),
-            ("clock", t("CHK_ELAPSED"), code("%.1f s" % live.elapsed)),
-            ("chart", t("CHK_SHARE"), code("%d%%" % round(live.share() * 100))),
-            ("route", t("CHK_STREAM"), code(t("CHK_STREAM_DONE") if live.finished else t("CHK_STREAM_CUT"))),
-        ]
-        for name in chebur.VERDICT_ORDER:
-            if counts.get(name):
-                mark = "shield" if name in chebur.BLOCKING else ("ok" if name == "ok" else "warn")
-                pairs.append((mark, t("CHK_V_" + name.upper()), code(counts[name])))
-        blocks.append(table(pairs, (t("CHK_LIVE_TITLE"), t("UI_VALUE"))))
-        blocking: list[str] = []
-        for kind in live.blocking_kinds():
-            for name in live.providers_for(kind):
-                if name not in blocking:
-                    blocking.append(name)
-        if blocking:
-            blocks.append(quote(muted(t("CHK_PROVIDERS", value=", ".join(blocking[:8])))))
-        if live.error:
-            blocks.append(quote(bold(t("CHK_ERR_PROBE", value=live.error[:120]))))
-        if live.results:
-            lines = []
-            for item in live.results:
-                lines.append("%s %s (%s): %s" % (item.provider or "?", item.region or "-", item.asn or "-", ", ".join(item.verdicts) or "uncertain"))
-            blocks.append(details(t("CHK_DETAILS", count=len(live.results)), pre("\n".join(lines[:40]))))
-    blocks.append(quote(muted(t("CHK_NOTE"))))
-    buttons = [
-        row(button(t("CHK_BTN_CHECK"), "dbg:chk:check", icon="file"), button(t("CHK_BTN_NET"), "dbg:chk:net", icon="plug")),
-        row(button(t("CHK_BTN_PROBE"), "dbg:chk:probe", icon="radar"), button(t("CHK_BTN_BOTH"), "dbg:chk:both", icon="scan")),
-        input_row(t("CHK_INPUT"), "dbg_chk_target", "-", view.lang),
-        row(button(t("TOOLS_TITLE"), "dbg:home", icon="tools"), button(t("UI_HOME"), "nav:home", icon="home")),
-    ]
-    return screen(t("CHK_TITLE"), t("CHK_SUBTITLE"), blocks, buttons, icon="shield")
 
 def dpi_value(t: Any, item: Any) -> str:
     return t("DPI_F_" + str(item.key).upper(), value=item.value, min=dpi.MIN_CORE_TAG)
@@ -533,7 +404,7 @@ def dpi_screen(view: "DbgView") -> Any:
         blocks.append(details(t("DPI_FIX_TITLE"), pre(dpi.fix_text())))
     blocks.append(quote(muted(t("DPI_NOTE"))))
     buttons = [
-        row(button(t("DPI_BTN_RUN"), "dbg:dpi:scan", icon="scan"), button(t("CHK_BTN_OPEN"), "dbg:chk", icon="shield")),
+        row(button(t("DPI_BTN_RUN"), "dbg:dpi:scan", icon="scan")),
         row(button(t("TOOLS_TITLE"), "dbg:home", icon="tools"), button(t("UI_HOME"), "nav:home", icon="home")),
     ]
     return screen(t("DPI_TITLE"), t("DPI_SUBTITLE"), blocks, buttons, icon="shield")
@@ -584,10 +455,7 @@ def _ddos_reason_label(t: Any, reason: str) -> str:
 
 
 def _ddos_cb_token(address: str, index: int) -> str:
-    clean = str(address or "").strip()
-    if clean and len(clean) <= 42:
-        return clean
-    return "@%d" % index
+    return str(address or "").strip()
 
 
 def _ddos_short_ip(address: str) -> str:
@@ -607,8 +475,8 @@ def ddos_screen(view: DbgView) -> Any:
             blocks.append(table([("scan", t("DDOS_EXPOSURE"), ddos_exposure_text(t, view.ddos_exposure))], (t("DDOS_EXPOSURE"), t("UI_VALUE"))))
         buttons = [
             row(button(t("DDOS_BTN_INSTALL"), "dbg:dd:install", icon="shield"), button(t("DDOS_BTN_PROBE"), "dbg:dd:probe", icon="scan")),
-            row(button(t("DDOS_BTN_RKN_SYNC"), "dbg:dd:rkn_sync", icon="refresh"), button(t("DDOS_BTN_REFRESH"), "dbg:dd:refresh", icon="refresh")),
-            row(button(t("TOOLS_TITLE"), "dbg:home", icon="tools"), button(t("UI_HOME"), "nav:home", icon="home")),
+            row(button(t("DDOS_BTN_RKN_SYNC"), "dbg:dd:rkn_sync", icon="refresh"), button(t("DDOS_BTN_REFRESH"), "dbg:dd:refresh", icon="refresh"), button(t("DDOS_SOURCES"), "dbg:dd:src", icon="world"), button(t("DDOS_LOGS"), "dbg:dd:logs", icon="file")),
+            row(button(t("DDOS_FW_DIAG"), "dbg:dd:fwdiag", icon="scan"), button(t("TOOLS_TITLE"), "dbg:home", icon="tools"), button(t("UI_HOME"), "nav:home", icon="home")),
         ]
         return screen(t("DDOS_TITLE"), t("DDOS_SUBTITLE"), blocks, buttons, icon="shield")
     level = "ok"
@@ -618,21 +486,27 @@ def ddos_screen(view: DbgView) -> Any:
         level = "ok"
     mark = {"ok": "shield", "warn": "warn", "bad": "fail"}.get(level, "shield")
     policy = status.policy
-    rkn_on = bool(getattr(status, "rkn_enabled", policy.rkn_enabled))
+    rkn_on = bool(getattr(status, "rkn_enabled", policy.rkn_enabled) and status.enabled and status.table)
     v4_count = int(getattr(status, "rkn_v4_count", 0) or 0)
     v6_count = int(getattr(status, "rkn_v6_count", 0) or 0)
-    if rkn_on and v4_count == 0 and v6_count == 0:
-        sv4, sv6 = antiddos.seed_rkn_subnets()
-        v4_count, v6_count = len(sv4), len(sv6)
     records = status.ip_records()
     blocked_total = status.blocked_count()
-    active_state = (t("UI_ON") + " · " + ddos_level(t, status)) if (status.enabled and status.table) else t("UI_OFF")
-    rkn_state = ("%s · %d IPv4, %d IPv6" % (t("UI_ON"), v4_count, v6_count)) if rkn_on else t("UI_OFF")
+    table_unknown = getattr(status, "table_inspection", "not_checked") == "unknown"
+    if table_unknown:
+        active_state = t("DDOS_FW_UNKNOWN")
+    elif status.enabled and status.table:
+        active_state = t("UI_ON") + " · " + ddos_level(t, status)
+    elif status.table:
+        active_state = t("UI_OFF") + " · " + t("DDOS_FW_PRESENT")
+    else:
+        active_state = t("UI_OFF")
+    rkn_state = t("DDOS_FW_UNKNOWN") if table_unknown else (("%s · %d IPv4, %d IPv6" % (t("UI_ON"), v4_count, v6_count)) if rkn_on else t("UI_OFF"))
     total_drops = int(status.dropped())
     rkn_drops = int(status.rkn_dropped())
     flood_drops = max(0, total_drops - rkn_drops)
     state_rows = [
         (mark, t("DDOS_STATE"), code(active_state)),
+        ("shield", t("DDOS_BACKEND"), code("nftables" if status.table else "-")),
         ("shield", t("DDOS_RKN_STATE"), code(rkn_state)),
         ("bell", t("DDOS_ALERTS"), code(t("UI_ON") if view.ddos_alerts else t("UI_OFF"))),
         ("speed", t("DDOS_TRAFFIC"), code(t("DDOS_TRAFFIC_VAL", pps=status.pps, conns=status.connections))),
@@ -642,6 +516,31 @@ def ddos_screen(view: DbgView) -> Any:
     if not records:
         state_rows.append(("ok", t("DDOS_BLOCKED_IPS"), code("0")))
     blocks.append(table(state_rows, (t("DDOS_TITLE"), t("UI_VALUE"))))
+    if table_unknown:
+        blocks.append(quote(t("DDOS_TABLE_UNKNOWN")))
+    elif status.table and not status.enabled:
+        blocks.append(quote(t("DDOS_TABLE_UNEXPECTED")))
+    elif status.table and not status.installed:
+        blocks.append(quote(t("DDOS_TABLE_UNMANAGED")))
+    if view.ddos_bot_mismatch:
+        blocks.append(quote(t("DDOS_BOT_POLICY_MISMATCH")))
+    transaction = getattr(status, "transaction_state", "none")
+    if transaction in ("automatic", "manual"):
+        blocks.append(quote(t("DDOS_WAL_PENDING")))
+    elif transaction != "none":
+        blocks.append(quote(t("DDOS_WAL_INVALID")))
+    consistency = getattr(status, "saved_policy_consistency", "not_checked")
+    if status.enabled and consistency == "mismatch":
+        blocks.append(quote(t("DDOS_SAVED_MISMATCH")))
+    elif status.enabled and consistency == "unknown":
+        blocks.append(quote(t("DDOS_SAVED_UNKNOWN")))
+    live_rates = getattr(status, "live_rate_consistency", "not_checked")
+    if status.enabled and status.table and live_rates == "mismatch":
+        blocks.append(quote(t("DDOS_LIVE_RATE_MISMATCH")))
+    elif status.enabled and status.table and live_rates == "unknown":
+        blocks.append(quote(t("DDOS_LIVE_RATE_UNKNOWN")))
+    if rkn_on:
+        blocks.append(quote(muted(t("DDOS_RKN_COUNTS_CACHE"))))
     if records:
         ip_rows = [
             ("stop" if rec.blocked else "ok", code(rec.address), _ddos_reason_label(t, rec.reason))
@@ -662,11 +561,195 @@ def ddos_screen(view: DbgView) -> Any:
         row(button(t("DDOS_BTN_IPS", count=blocked_total), "dbg:dd:ips", icon="target"), button(t("DDOS_BTN_REFRESH"), "dbg:dd:refresh", icon="refresh")),
         row(button(rkn_btn_label, "dbg:dd:rkn", icon="shield"), button(ntf_btn_label, "dbg:dd:ntf", icon="bell")),
         input_row(t("DDOS_BTN_BAN"), "dbg_ddos_ban", "-", view.lang),
-        row(button(t("DDOS_BTN_RKN_SYNC"), "dbg:dd:rkn_sync", icon="refresh"), button(t("DDOS_BTN_PROBE"), "dbg:dd:probe", icon="scan")),
+        row(button(t("DDOS_BTN_RKN_SYNC"), "dbg:dd:rkn_sync", icon="refresh"), button(t("DDOS_SOURCES"), "dbg:dd:src", icon="world"), button(t("DDOS_LOGS"), "dbg:dd:logs", icon="file"), button(t("DDOS_BTN_PROBE"), "dbg:dd:probe", icon="scan")),
         row(button(t("DDOS_BTN_INSTALL"), "dbg:dd:install", icon="shield"), button(t("DDOS_BTN_REMOVE"), "dbg:dd:remove", icon="delete")),
-        row(button(t("TOOLS_TITLE"), "dbg:home", icon="tools"), button(t("UI_HOME"), "nav:home", icon="home")),
+        row(button(t("TOOLS_TITLE"), "dbg:home", icon="tools")),
     ]
+    if view.ddos_bot_mismatch and transaction == "none" and len(getattr(status, "policy_sha256", "")) == 64:
+        buttons.insert(-1, row(button(t("DDOS_ADOPT"), "dbg:dd:adopt_policy", icon="save")))
+    if transaction in ("automatic", "manual") and len(getattr(status, "transaction_digest", "")) == 64:
+        buttons.insert(-1, row(button(t("DDOS_WAL_RECOVER"), "dbg:dd:wal_recover", icon="refresh")))
+    if status.enabled and status.installed and getattr(status, "reconcile_fingerprint", ""):
+        buttons.insert(-1, row(button(t("DDOS_RECONCILE"), "dbg:dd:reconcile", icon="refresh")))
     return screen(t("DDOS_TITLE"), t("DDOS_SUBTITLE"), blocks, buttons, icon="shield")
+
+
+def ddos_reconcile_screen(view: DbgView, status: antiddos.Status, token: str) -> Any:
+    t = view.tr()
+    p = status.policy
+    blocks = banner(view, t)
+    blocks.append(quote(t("DDOS_RECONCILE_NOTE")))
+    blocks.append(table([
+        ("plug", t("DDOS_PORTS"), code(",".join(str(item) for item in p.ports))),
+        ("shield", t("DDOS_RKN_STATE"), code(t("UI_ON") if p.rkn_enabled else t("UI_OFF"))),
+        ("speed", "SYN / UDP", code("%d/%d · %d/%d" % (p.syn_rate, p.syn_burst, p.udp_rate, p.udp_burst))),
+        ("file", "SHA-256", code(status.reconcile_fingerprint[:16])),
+    ], (t("UI_PARAM"), t("UI_VALUE"))))
+    buttons = [row(button(t("DDOS_RECONCILE_CONFIRM"), "dbg:dd:reconcile_do:" + token, icon="save"), button(t("UI_CANCEL"), "dbg:dd", icon="back"))]
+    return screen(t("DDOS_RECONCILE"), t("DDOS_SUBTITLE"), blocks, buttons, icon="warn")
+
+
+def ddos_adopt_screen(view: DbgView, status: antiddos.Status, token: str) -> Any:
+    t = view.tr()
+    p = status.policy
+    blocks = banner(view, t)
+    blocks.append(quote(t("DDOS_ADOPT_NOTE")))
+    blocks.append(table([
+        ("plug", t("DDOS_PORTS"), code(",".join(str(item) for item in p.ports))),
+        ("shield", t("DDOS_RKN_STATE"), code(t("UI_ON") if p.rkn_enabled else t("UI_OFF"))),
+        ("speed", "SYN / UDP", code("%d/%d · %d/%d" % (p.syn_rate, p.syn_burst, p.udp_rate, p.udp_burst))),
+        ("file", "SHA-256", code(status.policy_sha256[:16])),
+    ], (t("UI_PARAM"), t("UI_VALUE"))))
+    buttons = [row(button(t("DDOS_ADOPT_CONFIRM"), "dbg:dd:adopt_do:" + token, icon="save"), button(t("UI_CANCEL"), "dbg:dd", icon="back"))]
+    return screen(t("DDOS_ADOPT"), t("DDOS_SUBTITLE"), blocks, buttons, icon="warn")
+
+
+def ddos_wal_screen(view: DbgView, status: antiddos.Status, token: str) -> Any:
+    t = view.tr()
+    p = status.transaction_policy
+    blocks = banner(view, t)
+    blocks.append(quote(t("DDOS_WAL_CONFIRM_NOTE")))
+    blocks.append(table([
+        ("plug", t("DDOS_PORTS"), code(",".join(str(item) for item in p.ports))),
+        ("shield", t("DDOS_RKN_STATE"), code(t("UI_ON") if p.rkn_enabled else t("UI_OFF"))),
+        ("speed", "SYN / UDP", code("%d/%d · %d/%d" % (p.syn_rate, p.syn_burst, p.udp_rate, p.udp_burst))),
+        ("file", "SHA-256", code(status.transaction_digest[:16])),
+    ], (t("UI_PARAM"), t("UI_VALUE"))))
+    buttons = [row(button(t("DDOS_WAL_CONFIRM"), "dbg:dd:wal_do:" + token, icon="save"), button(t("UI_CANCEL"), "dbg:dd", icon="back"))]
+    return screen(t("DDOS_WAL_RECOVER"), t("DDOS_SUBTITLE"), blocks, buttons, icon="warn")
+
+
+def ddos_sources_screen(view: DbgView, policy: antiddos.Policy, page: int = 0, cache: dict[str, Any] | None = None) -> Any:
+    t = view.tr()
+    entries = [(name, url, False) for name, url in antiddos.RKN_SOURCES]
+    entries.extend(("custom_%d" % (idx + 1), url, True) for idx, url in enumerate(policy.custom_sources) if all(url != base[1] for base in antiddos.RKN_SOURCES))
+    pages = max(1, (len(entries) + 2) // 3)
+    page = max(0, min(page, pages - 1))
+    blocks = banner(view, t)
+    blocks.append(quote(muted(t("DDOS_SOURCES_NOTE"))))
+    buttons = []
+    for name, url, custom in entries[page * 3:page * 3 + 3]:
+        enabled = url not in policy.disabled_sources
+        state = t("UI_ON") if enabled else t("UI_OFF")
+        short_url = url.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+        source_rows = [("world", name + " · " + state, code(short_url[:36] or url[:36]))]
+        saved = (cache or {}).get(url, {})
+        if isinstance(saved, dict):
+            count = len(saved.get("v4") or []) + len(saved.get("v6") or [])
+            try:
+                stamp = datetime.fromtimestamp(int(saved.get("updated_at") or 0), timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if saved.get("updated_at") else "-"
+            except (TypeError, ValueError, OverflowError, OSError):
+                stamp = "-"
+            source_rows.append(("clock", t("DDOS_SOURCE_CACHE"), code("%d · %s" % (count, stamp))))
+            if saved.get("error"):
+                source_rows.append(("warn", t("DDOS_SOURCE_ERROR"), code(str(saved["error"])[:80])))
+        blocks.append(table(source_rows, (t("DDOS_SOURCES"), t("UI_VALUE"))))
+        blocks.append(details(t("DDOS_SOURCE_URL"), pre(url)))
+        key = sha256(url.encode("utf-8")).hexdigest()[:12]
+        controls = [button((t("DDOS_SOURCE_DISABLE") if enabled else t("DDOS_SOURCE_ENABLE")) + " · " + name, "dbg:dd:src:t:" + key, icon="shield")]
+        if custom:
+            controls.append(button(t("DDOS_SOURCE_REMOVE") + " · " + name, "dbg:dd:src:d:" + key, icon="delete"))
+        buttons.append(row(*controls))
+    buttons.append(row(button("<", "dbg:dd:src:p:%d" % max(0, page - 1), icon="back"), button("%d / %d" % (page + 1, pages), "dbg:dd:src:p:%d" % page, icon="file"), button(">", "dbg:dd:src:p:%d" % min(pages - 1, page + 1), icon="route")))
+    buttons.append(input_row(t("DDOS_SOURCE_ADD"), "dbg_rkn_source", "-", view.lang))
+    buttons.append(row(button(t("DDOS_TITLE"), "dbg:dd", icon="shield")))
+    return screen(t("DDOS_SOURCES"), t("DDOS_SUBTITLE"), blocks, buttons, icon="world")
+
+
+def ddos_schedule_screen(view: DbgView, schedule: dict[str, Any]) -> Any:
+    t = view.tr()
+    blocks = banner(view, t)
+    mode = str(schedule.get("mode", "off"))
+    mode = {"hours": t("DDOS_SCHEDULE_HOURS"), "calendar": t("DDOS_SCHEDULE_CALENDAR"), "off": t("UI_OFF")}.get(mode, mode)
+    value = str(schedule.get("value", ""))
+    active = t("UI_ON") if schedule.get("active") else t("UI_OFF")
+    blocks.append(table([("clock", t("DDOS_SCHEDULE"), code(mode + (" " + value if value else ""))), ("shield", t("DDOS_TIMER_STATE"), code(active))], (t("DDOS_TITLE"), t("UI_VALUE"))))
+    blocks.append(quote(muted(t("DDOS_SCHEDULE_NOTE"))))
+    buttons = [input_row(t("DDOS_SCHEDULE_CHANGE"), "dbg_rkn_schedule", "-", view.lang), row(button(t("DDOS_SCHEDULE_12"), "dbg:dd:sched12", icon="clock"), button("06:00 MSK", "dbg:dd:sched6", icon="clock"), button(t("DDOS_SCHEDULE_OFF"), "dbg:dd:schedoff", icon="stop")), row(button(t("DDOS_BTN_REFRESH"), "dbg:dd:schedule", icon="refresh"), button(t("DDOS_TITLE"), "dbg:dd", icon="shield"))]
+    return screen(t("DDOS_SCHEDULE"), t("DDOS_SUBTITLE"), blocks, buttons, icon="clock")
+
+
+def ddos_exceptions_screen(view: DbgView, policy: antiddos.Policy) -> Any:
+    t = view.tr()
+    blocks = banner(view, t)
+    blocks.append(quote(muted(t("DDOS_EXCEPTION_NOTE"))))
+    blocks.append(pre("\n".join(policy.rkn_exceptions)[:3000] or "-"))
+    buttons = [input_row(t("DDOS_EXCEPTION_EDIT"), "dbg_rkn_exception", "-", view.lang), row(button(t("DDOS_TITLE"), "dbg:dd", icon="shield"))]
+    return screen(t("DDOS_EXCEPTIONS"), t("DDOS_SUBTITLE"), blocks, buttons, icon="key")
+
+
+def ddos_logs_screen(view: DbgView, text: str, kind: str = "v4", logging_enabled: bool = True, live: bool = False, stream: bool = False) -> Any:
+    t = view.tr()
+    blocks = banner(view, t)
+    blocks.append(quote(muted(t("DDOS_LOGS_NOTE") if kind in ("service", "update") else (t("DDOS_TOP_NOTE") if kind == "top" else t("DDOS_PACKET_LOG_NOTE")))))
+    if live:
+        blocks.append(quote(muted(t("DDOS_STREAM_NOTE" if stream else "DDOS_LIVE_NOTE"))))
+    blocks.append(pre(text[-3000:] or "-"))
+    state = t("UI_ON") if logging_enabled else t("UI_OFF")
+    buttons = [
+        row(button("IPv4", "dbg:dd:logs:v4", icon="file"), button("IPv6", "dbg:dd:logs:v6", icon="file"), button(t("DDOS_TOP"), "dbg:dd:logs:top", icon="target")),
+        row(button(t("DDOS_SERVICE_LOGS"), "dbg:dd:logs:service", icon="file"), button(t("DDOS_UPDATE_LOGS"), "dbg:dd:logs:update", icon="file"), button(t("DDOS_FW_DIAG"), "dbg:dd:fwdiag", icon="scan")),
+        row(button(t("DDOS_LOG_SWITCH", state=state), "dbg:dd:log_toggle", icon="shield"), button(t("DDOS_EXCEPTIONS"), "dbg:dd:exceptions", icon="key"), button(t("DDOS_SCHEDULE"), "dbg:dd:schedule", icon="clock")),
+        row(button(t("DDOS_BTN_REFRESH"), "dbg:dd:logs:" + kind, icon="refresh"), button(t("DDOS_LIVE_STOP" if live else "DDOS_LIVE_START"), "dbg:dd:" + ("live_stop:" if live else "live:") + kind, icon="clock"), button(t("DDOS_TITLE"), "dbg:dd", icon="shield")),
+    ]
+    if kind == "top":
+        buttons.insert(-1, row(button(t("DDOS_STATS_RESET"), "dbg:dd:stats_reset", icon="delete")))
+    return screen(t("DDOS_LOGS"), t("DDOS_SUBTITLE"), blocks, buttons, icon="file")
+
+
+def ddos_firewall_diag_screen(view: DbgView, data: dict[str, Any]) -> Any:
+    t = view.tr()
+    blocks = banner(view, t)
+    blocks.append(quote(muted(t("DDOS_FW_DIAG_NOTE"))))
+    rows_data = []
+    for name, label in (("backend", "OBHOD"), ("ufw", "UFW"), ("firewalld", "firewalld"), ("nft", "nft"), ("iptables", "iptables"), ("ip6tables", "ip6tables"), ("ipset", "ipset")):
+        value = str(data.get(name, "unknown"))[:100]
+        value = {"active": t("DDOS_FW_ACTIVE"), "inactive": t("DDOS_FW_INACTIVE"), "unknown": t("DDOS_FW_UNKNOWN"), "unavailable": t("DDOS_FW_UNAVAILABLE")}.get(value, value)
+        rows_data.append(("shield", label, code(value)))
+    upstream = data.get("upstream_state_present")
+    upstream_text = t("DDOS_FW_UNKNOWN") if upstream is None else t("UI_ON") if upstream else t("UI_OFF")
+    rows_data.append(("warn" if upstream else "info", "rkn-guard", code(upstream_text)))
+    for key, label in (("upstream_nft_table", "rkn nft table"), ("upstream_iptables_nft", "rkn iptables-nft"), ("upstream_ip6tables_nft", "rkn ip6tables-nft"), ("upstream_iptables_legacy", "rkn iptables-legacy"), ("upstream_ip6tables_legacy", "rkn ip6tables-legacy")):
+        value = data.get(key, "unknown")
+        text = {"present": t("DDOS_FW_PRESENT"), "absent": t("DDOS_FW_ABSENT"), "unknown": t("DDOS_FW_UNKNOWN"), "unavailable": t("DDOS_FW_UNAVAILABLE")}.get(value, t("DDOS_FW_UNKNOWN"))
+        rows_data.append(("warn" if value == "present" else "info", label, code(text)))
+    blocks.append(table(rows_data, (t("DDOS_BACKEND"), t("UI_VALUE"))))
+    if any(data.get(key) == "present" for key in ("upstream_nft_table", "upstream_iptables_nft", "upstream_ip6tables_nft", "upstream_iptables_legacy", "upstream_ip6tables_legacy")):
+        blocks.append(quote(t("DDOS_FW_UPSTREAM_PRESENT")))
+    if data.get("conflict"):
+        blocks.append(quote(muted(t("DDOS_FW_CONFLICT"))))
+    return screen(t("DDOS_FW_DIAG"), t("DDOS_SUBTITLE"), blocks, [row(button(t("DDOS_UPSTREAM_TITLE"), "dbg:dd:upstream", icon="file")), row(button(t("DDOS_BTN_REFRESH"), "dbg:dd:fwdiag", icon="refresh"), button(t("DDOS_TITLE"), "dbg:dd", icon="shield"))], icon="scan")
+
+
+def ddos_upstream_screen(view: DbgView, data: dict[str, Any], confirm: bool = False) -> Any:
+    t = view.tr()
+    blocks = banner(view, t)
+    blocks.append(quote(muted(t("DDOS_UPSTREAM_NOTE"))))
+    if confirm:
+        blocks.append(quote(muted(t("DDOS_UPSTREAM_CONFIRM_NOTE"))))
+        buttons = [row(button(t("DDOS_UPSTREAM_CONFIRM"), "dbg:dd:upstream_install", icon="save"), button(t("DDOS_UPSTREAM_TITLE"), "dbg:dd:upstream", icon="back"))]
+    else:
+        if "installed" not in data:
+            state = t("DDOS_FW_UNKNOWN")
+        elif not data.get("installed"):
+            state = t("DDOS_UPSTREAM_MISSING")
+        elif data.get("verified"):
+            state = t("DDOS_UPSTREAM_VERIFIED")
+        else:
+            state = t("DDOS_UPSTREAM_INVALID")
+        version = str(data.get("version", "") or data.get("expected_version", "v3.0.0"))[:40]
+        arch = str(data.get("architecture", "-"))[:24]
+        blocks.append(table([("shield", t("DDOS_STATE"), code(state)), ("file", t("DDOS_UPSTREAM_VERSION"), code(version)), ("info", t("DDOS_UPSTREAM_ARCH"), code(arch))], (t("DDOS_UPSTREAM_TITLE"), t("UI_VALUE"))))
+        buttons = [row(button(t("DDOS_UPSTREAM_INSTALL"), "dbg:dd:upstream_confirm", icon="save")), row(button(t("DDOS_BTN_REFRESH"), "dbg:dd:upstream", icon="refresh"), button(t("DDOS_FW_DIAG"), "dbg:dd:fwdiag", icon="back"))]
+    return screen(t("DDOS_UPSTREAM_TITLE"), t("DDOS_SUBTITLE"), blocks, buttons, icon="file")
+
+
+def ddos_stats_reset_screen(view: DbgView) -> Any:
+    t = view.tr()
+    blocks = banner(view, t)
+    blocks.append(quote(muted(t("DDOS_STATS_RESET_NOTE"))))
+    buttons = [row(button(t("DDOS_STATS_RESET_CONFIRM"), "dbg:dd:stats_reset_confirm", icon="delete"), button(t("DDOS_LOGS"), "dbg:dd:logs:top", icon="file"))]
+    return screen(t("DDOS_STATS_RESET"), t("DDOS_SUBTITLE"), blocks, buttons, icon="shield")
 
 
 def ddos_ips_screen(view: DbgView) -> Any:
@@ -693,10 +776,14 @@ def ddos_ips_screen(view: DbgView) -> Any:
     for idx, rec in slice_records:
         token = _ddos_cb_token(rec.address, idx)
         short = _ddos_short_ip(rec.address)
+        action = "ub" if rec.blocked else "rb"
+        callback = f"dbg:dd:{action}:{page}:{token}"
+        if not token or len(callback.encode("utf-8")) > 64:
+            continue
         if rec.blocked:
-            action_btns.append(button(t("DDOS_BTN_UNBAN_IP", ip=short), f"dbg:dd:ub:{page}:{token}", icon="unlock"))
+            action_btns.append(button(t("DDOS_BTN_UNBAN_IP", ip=short), callback, icon="unlock"))
         else:
-            action_btns.append(button(t("DDOS_BTN_REBAN_IP", ip=short), f"dbg:dd:rb:{page}:{token}", icon="stop"))
+            action_btns.append(button(t("DDOS_BTN_REBAN_IP", ip=short), callback, icon="stop"))
     for pos in range(0, len(action_btns), 2):
         buttons.append(row(*action_btns[pos : pos + 2]))
     if max_page > 0:

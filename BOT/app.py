@@ -19,7 +19,8 @@ from typing import Any
 
 from goygram import GoyGram
 
-from . import antiddos, commands, cores, dscreens, ftscreens, i18n, inline, ipscan, notify, screens, serverless, subs, tools, ui, xscreens
+from . import antiddos, commands, cores, dscreens, ftscreens, i18n, inline, ipscan, notify, screens, serverless, subs, ui, vkscreens, xscreens
+from .version import VERSION
 from .config import Config, ConfigError
 from .dbg import DebugPanel
 from .freeturn import FtControl, FtError
@@ -36,6 +37,7 @@ from .update import UpdateError, Updater
 from .scan import vps_subnet_cidr
 from .xrayrpc import XrayControl, XrayError as RpcError
 from .xray import API_PORT, SUB_PORT, current_funnel_port, tailnet_expiry_stage
+from .vkcalls import VKCallsPanel
 
 log = logging.getLogger("obhod.app")
 
@@ -45,12 +47,15 @@ INLINE_DUPLICATE_WINDOW = 8.0
 BUSY_QUIET = 5.0
 BUSY_TTL = 900.0
 RENDER_QUIET = 5.0
-LOADING_MARKS = ("xr:", "ft:", "dbg:", "upd:", "fb:", "sshd:", "ssh:", "tools:")
+LOADING_MARKS = ("xr:", "ft:", "dbg:", "vk:", "upd:", "fb:", "sshd:", "ssh:", "tools:")
 LOADING_SKIP = (
     "nav:",
     "lang:",
     "set:",
     "dbg:home",
+    "vk:home",
+    "vk:active",
+    "vk:auth",
     "dbg:emoji",
     "dbg:info",
     "dbg:dd:ips",
@@ -60,8 +65,6 @@ LOADING_SKIP = (
     "ft:home",
     "xr:home",
     "tools:home",
-    "tools:fortress",
-    "tools:pentest",
     "upd:commit:go",
     "upd:release:go",
     "upd:reinstall:go",
@@ -82,7 +85,7 @@ CLICK_QUIET = 2.0
 ACTION_LOCK_QUIET = 5.0
 
 NAV_PREFIXES = ("nav:", "lang:", "set:", "dbg:dd:ips")
-NAV_ROUTES = ("dbg:home", "dbg:scan", "dbg:trace", "dbg:vk", "dbg:scr", "dbg:ports", "dbg:chk", "dbg:dpi", "dbg:ntf", "dbg:hp", "dbg:dd", "dbg:dd:ntf", "dbg:dd:refresh", "dbg:info", "core:show", "ft:home", "xr:home", "xr:new", "xr:custom:open", "xr:subscan:new", "xr:subscan:custom", "xr:scan", "xr:subs", "xr:core")
+NAV_ROUTES = ("dbg:home", "dbg:scan", "dbg:trace", "dbg:vk", "dbg:scr", "dbg:ports", "dbg:dpi", "dbg:ntf", "dbg:hp", "dbg:dd", "dbg:dd:ntf", "dbg:dd:refresh", "dbg:info", "vk:home", "vk:active", "vk:auth", "core:show", "ft:home", "xr:home", "xr:new", "xr:custom:open", "xr:subscan:new", "xr:subscan:custom", "xr:scan", "xr:subs", "xr:core")
 
 def is_navigation(data: str) -> bool:
     if data.startswith(NAV_PREFIXES):
@@ -228,6 +231,7 @@ class Bot:
         self.xray = XrayPanel(self, self.control)
         self.freeturn = FtPanel(self, FtControl(shell=shell))
         self.debug = DebugPanel(self)
+        self.vkcalls = VKCallsPanel(self)
         self.updater = updater or Updater(shell=shell, state_dir=cfg.state_dir)
         self.update_info: dict[str, object] = {}
         self.update_result: dict[str, object] = {}
@@ -364,7 +368,7 @@ class Bot:
         self.store.save(self.state)
 
     def subs_payload(self) -> dict[str, Any]:
-        return self.state.xray.sub_registry(self.address(), [])
+        return self.state.xray.sub_registry(self.address(), [], title=self.xray.subscription_title())
 
     async def subs_sync(self, force: bool = False) -> bool:
         state = self.state.xray
@@ -377,7 +381,7 @@ class Bot:
             log.debug("subscription sync skipped: no public Xray address")
             return False
         try:
-            bundle = subs.aggregate(state, [], host, state.sub_port)
+            bundle = subs.aggregate(state, [], host, state.sub_port, title=self.xray.subscription_title())
         except Exception as exc:
             log.debug("the subscription bundle was skipped: %s", exc)
             return False
@@ -401,7 +405,12 @@ class Bot:
                     files[serverless.subscription_path(bundle.id, bundle.key)] = content
                 digest = hashlib.sha256((state.tgcloud_app_id + "\0" + bundle.id + "\0" + bundle.key + "\0").encode("ascii") + content).hexdigest()
                 if force or digest != self.serverless_digest:
-                    await asyncio.to_thread(serverless.publish_static, serverless_token, files)
+                    try:
+                        await asyncio.to_thread(serverless.publish_static, serverless_token, files, title=self.xray.subscription_title())
+                    except TypeError as exc:
+                        if "title" not in str(exc):
+                            raise
+                        await asyncio.to_thread(serverless.publish_static, serverless_token, files)
                     self.serverless_digest = digest
                     changed = True
             except Exception as exc:
@@ -438,7 +447,7 @@ class Bot:
             default_transport="mtproto",
             intake="mtproto",
             app_name="OBHOD",
-            app_version="3.0",
+            app_version=VERSION,
             device_model="desktop",
             system_version="linux",
             mt_host=self.cfg.dc_host,
@@ -466,6 +475,8 @@ class Bot:
                     and self.ddos_state.installed
                     and self.ddos_state.enabled
                     and self.ddos_state.rkn_enabled
+                    and not self.ddos_state.timer_active
+                    and (not self.ddos_state.timer_configured or self.ddos_state.timer_mode != "off")
                     and self.quiet("rkn_auto_sync", 43200.0)
                 ):
                     await self.debug.auto_sync_rkn()
@@ -661,20 +672,33 @@ class Bot:
             outcomes["vk_fw"] = str(self.freeturn.guard.get("mode") or "skip")
         try:
             policy = antiddos.Policy.from_dict(self.state.ddos)
-            merged_ports = antiddos.ports_of([*policy.ports, *self.expected_ddos_ports()])
-            ports_changed = set(merged_ports) != set(policy.ports)
-            if ports_changed:
-                policy.ports = merged_ports
-                self.state.ddos = policy.to_dict()
-                self.save()
             status = await ddos_call(self.guard, self.state.ssh, ddos_argv("status"), 60)
-            if not status.installed or not status.table or not status.enabled or set(status.policy.ports) != set(policy.ports):
-                status = await ddos_call(self.guard, self.state.ssh, ddos_argv("install", policy), 180)
+            suspicious = (
+                status.transaction_state != "none"
+                or status.table_inspection == "unknown"
+                or (status.table and not status.installed)
+                or (status.installed and antiddos.firewall_policy_differs(policy, status.policy))
+                or status.saved_policy_consistency in ("mismatch", "unknown")
+                or status.live_rate_consistency in ("mismatch", "unknown")
+            )
             self.ddos_state = status
             self.debug.ddos = status
-            outcomes["ddos"] = "on" if status.enabled else "off"
-            if self.app is not None and status.enabled and status.rkn_enabled and self.quiet("rkn_auto_sync", 43200.0):
-                await self.track(self.debug.auto_sync_rkn(), "rkn_boot_sync")
+            if suspicious:
+                outcomes["ddos"] = "review"
+            else:
+                merged_ports = antiddos.ports_of([*policy.ports, *self.expected_ddos_ports()])
+                ports_changed = set(merged_ports) != set(policy.ports)
+                if ports_changed:
+                    policy.ports = merged_ports
+                    self.state.ddos = policy.to_dict()
+                    self.save()
+                if policy.enabled and (not status.installed or not status.table or not status.enabled or set(status.policy.ports) != set(policy.ports)):
+                    status = await ddos_call(self.guard, self.state.ssh, ddos_argv("install", policy), 180)
+                self.ddos_state = status
+                self.debug.ddos = status
+                outcomes["ddos"] = "on" if policy.enabled and status.enabled and status.table else "off"
+                if self.app is not None and policy.enabled and status.enabled and status.table and status.rkn_enabled and (not status.timer_configured or status.timer_mode != "off") and self.quiet("rkn_auto_sync", 43200.0):
+                    await self.track(self.debug.auto_sync_rkn(), "rkn_boot_sync")
         except Exception as exc:
             log.debug("auto ddos skipped: %s", exc)
             outcomes["ddos"] = "skip"
@@ -1164,10 +1188,12 @@ class Bot:
             "xr_subnet_cidr": self.xray.last_subnet or vps_subnet_cidr(self.address()),
             "dbg_target": str(getattr(dbg, "scan_target", "") or ""),
             "dbg_ports": str(getattr(dbg, "scan_ports", "") or ""),
-            "dbg_chk_target": str(getattr(dbg, "chk_target", "") or ""),
-            "dbg_hops": str(getattr(dbg, "chk_hops", 12) or 12),
+            "dbg_hops": str(getattr(dbg, "hops", 12) or 12),
             "dbg_ddos_ban": "",
             "dbg_ddos_allow": "",
+            "dbg_rkn_source": "",
+            "dbg_rkn_exception": "",
+            "dbg_rkn_schedule": "",
             "xr_log_level": xr.log_level,
             "xr_scan_targets": ", ".join(xr.scan_targets),
             "xr_scan_manual": "",
@@ -1176,6 +1202,7 @@ class Bot:
             "xr_scan_candidates": ", ".join(xr.candidates()),
             "xr_sub_port": str(xr.sub_port),
             "xr_sub_address": xr.sub_address,
+            "xr_sub_tag": self.xray.subscription_tag,
             "xr_sub_support": xr.sub_support_url,
             "xr_sub_announce": xr.sub_announce,
             "xr_sub_refresh": str(xr.sub_refresh),
@@ -1372,19 +1399,13 @@ class Bot:
                 log.warning("mt inline fallback edit failed: %s", exc2)
         return False
 
-    async def run_inline_ipscan(self, inline_id: Any, raw_target: str, force: bool = True) -> None:
-        await self.edit_inline_rich(inline_id, ipscan.scanning_screen(raw_target, self.language))
-        report = await ipscan.full_scan_async(raw_target, default_target=self.default_scan_target(), force=force)
-        card, kbd = ipscan.rich_report(report, self.language)
-        await self.edit_inline_rich(inline_id, card, reply_markup=kbd)
-
     async def run_callback_ipscan(self, inline_id: Any, chat_id: int, msg_id: int, raw_target: str) -> None:
         loading = ipscan.scanning_screen(raw_target, self.language)
         if inline_id is not None:
             await self.edit_inline_rich(inline_id, loading)
         elif chat_id and msg_id:
             await self.render(chat_id, msg_id, loading)
-        report = await ipscan.full_scan_async(raw_target, default_target=self.default_scan_target(), force=True)
+        report = await ipscan.full_scan_async(raw_target, default_target=self.default_scan_target())
         card, kbd = ipscan.rich_report(report, self.language)
         if inline_id is not None:
             await self.edit_inline_rich(inline_id, card, reply_markup=kbd)
@@ -1488,14 +1509,22 @@ class Bot:
         await self.track(self.handle_message(evt), "msg")
 
     async def handle_message(self, evt: object) -> None:
+        text = str(getattr(evt, "text", "") or "")
         if not await self.guard_admin(evt):
+            raw = getattr(evt, "raw", None)
+            outgoing = bool(getattr(evt, "outgoing", False) or getattr(evt, "is_outgoing", False) or (isinstance(raw, dict) and raw.get("out")))
+            if not outgoing and self.vkcalls.contains_vk_token_url(text):
+                chat_id = int(getattr(evt, "chat_id", 0) or 0)
+                msg_id = int(getattr(evt, "msg_id", 0) or getattr(evt, "id", 0) or 0)
+                await self.vkcalls.schedule_token_delete(chat_id, msg_id, immediate=True)
             return
         who = int(getattr(evt, "from_id", 0) or 0)
+        if await self.vkcalls.handle_message(evt, text):
+            return
         if not self.allowed(who, "message", self.message_limit, 60.0):
             if self.quiet("rate:%d" % who, RATE_QUIET):
                 await self.toast(evt, self.tr()("TOAST_RATE"), alert=True)
             return
-        text = str(getattr(evt, "text", "") or "")
         if text.startswith(inline.marker_text()):
             await self.on_marker(evt, text)
             return
@@ -1526,6 +1555,14 @@ class Bot:
         if not cmd and text.startswith("/"):
             cmd = text.split()[0][1:].split("@")[0].lower()
         t = self.tr()
+        if cmd == "start" and await self.vkcalls.deep_auth_command(chat_id, text):
+            return
+        if cmd == "vkcall":
+            if chat_id != self.admin_id:
+                await self.send(chat_id, vkscreens.home_screen(self.language, error=self.tr()("VKCALLS_PRIVATE_AUTH")))
+                return
+            await self.send(chat_id, vkscreens.home_screen(self.language, authorized=bool(self.vkcalls.service.token), user_id=self.vkcalls.service.user_id))
+            return
         found = commands.known(cmd)
         if found is not None:
             await self.command_screen(chat_id, found, t)
@@ -1588,6 +1625,26 @@ class Bot:
 
     async def dispatch_input(self, chat_id: int, ident: str, ctx: str, value: str) -> None:
         if not chat_id:
+            return
+        if ident == "xr_tgcloud_key" and str(value or "").strip():
+            if not self.busy_begin():
+                await self.send(chat_id, screens.error_screen(self.view(), self.tr()("ERR_INPUT_TITLE"), self.tr()("TOAST_BUSY")))
+                return
+            progress_id = 0
+            try:
+                progress_id = await self.send(chat_id, xscreens.busy_screen(self.tr()("TGCLOUD_CONNECTING"), self.language))
+                await self.xray.apply_input(chat_id, ident, ctx, value)
+                self.audit.note(self.admin_id, "input:%s" % ident, "ok")
+            except Exception as exc:
+                self.audit.note(self.admin_id, "input:%s" % ident, "failed")
+                log.exception("Telegram Serverless input failed")
+                await self.send(chat_id, screens.error_screen(self.view(), self.tr()("ERR_CRASH_TITLE"), "%s: %s" % (type(exc).__name__, exc)))
+            finally:
+                try:
+                    if progress_id:
+                        await self.drop_marker(chat_id, progress_id)
+                finally:
+                    self.busy_end()
             return
         actor = self.admin_id
         try:
@@ -1669,7 +1726,7 @@ class Bot:
                     await self.toast(evt, self.tr()("TOAST_RATE"), alert=True)
                 return
         if is_expensive(data):
-            if not data.startswith(("dbg:chk:net", "dbg:dd:rkn", "dbg:dd:ub:", "dbg:dd:rb:")) and not self.audit.first_time(int(getattr(evt, "from_id", 0) or 0), data, time.monotonic()):
+            if not data.startswith(("dbg:dd:rkn", "dbg:dd:ub:", "dbg:dd:rb:")) and not self.audit.first_time(int(getattr(evt, "from_id", 0) or 0), data, time.monotonic()):
                 await self.toast(evt, self.tr()("TOAST_REPEAT"), alert=True)
                 return
             if not self.allowed(int(getattr(evt, "from_id", 0) or 0), "expensive", self.expensive_limit, 120.0):
@@ -1690,7 +1747,7 @@ class Bot:
                 return
         if self.slow_action(data):
             try:
-                await self.render(chat_id, msg_id, screens.busy_screen(self.tr()("LOADING_BODY"), self.language, [self.tr()("LOADING_STEP")]))
+                await self.render(chat_id, msg_id, screens.busy_screen("", self.language))
             except Exception as exc:
                 log.debug("the loading screen failed: %s", exc)
         await self.answer_click(evt)
@@ -1796,6 +1853,7 @@ class Bot:
                 log.warning("the crash screen was not shown: %s", finer)
 
     async def dispatch(self, chat_id: int, msg_id: int, data: str) -> None:
+        self.debug.stop_rkn_live(chat_id, msg_id)
         parts = data.split(":")
         head = parts[0] if parts else ""
         if data.startswith("tools:"):
@@ -1824,6 +1882,9 @@ class Bot:
             return
         if head == "ft":
             await self.freeturn.route(chat_id, msg_id, data)
+            return
+        if head == "vk":
+            await self.vkcalls.route(chat_id, msg_id, data)
             return
         if head == "upd":
             await self.update_action(chat_id, msg_id, parts[1] if len(parts) > 1 else "", parts[2] if len(parts) > 2 else "")
@@ -2275,9 +2336,6 @@ class Bot:
         if action == "scan":
             await self.debug.route(chat_id, msg_id, "dbg:scan:go" if sub == "go" else "dbg:scan")
             return
-        if action in ("chebur", "chk"):
-            await self.debug.route(chat_id, msg_id, "dbg:chk:probe" if sub == "probe" else "dbg:chk")
-            return
         if action == "dpi":
             await self.debug.route(chat_id, msg_id, "dbg:dpi:scan" if sub == "scan" else "dbg:dpi")
             return
@@ -2286,9 +2344,6 @@ class Bot:
             return
         if action == "fw":
             await self.freeturn.route(chat_id, msg_id, "ft:fw")
-            return
-        if action in ("fortress", "pentest"):
-            await self.render(chat_id, msg_id, tools.fortress_screen(self.debug.view()))
             return
         await self.debug.route(chat_id, msg_id, "dbg:home")
 

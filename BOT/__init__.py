@@ -1,4 +1,5 @@
 from __future__ import annotations
 
-VERSION = "2.5.8"
+from .version import VERSION
+
 __all__ = ["VERSION"]

@@ -6,6 +6,7 @@ import ipaddress
 import logging
 import os
 import re
+import socket
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,13 @@ from .xray import (
     NETWORKS,
     SUB_PORT,
     SYNTHETIC_FINGERPRINTS,
+    XHTTP_MODES,
+    XHTTP_META_PLACEMENTS,
+    XHTTP_PADDING_METHODS,
+    XHTTP_PADDING_PLACEMENTS,
+    XHTTP_UPLINK_DATA_PLACEMENTS,
+    XHTTP_UPLINK_METHODS,
+    XHTTP_INPUT_FIELDS,
     TUNNEL_HOST_RE,
     VERSION_CHOICES,
     VLESS_COMBOS,
@@ -48,6 +56,9 @@ from .xray import (
     valid_request_path,
     valid_short_id,
     valid_token,
+    normalize_xhttp_options,
+    validate_xhttp_options,
+    xhttp_input_from_context,
     x25519_keypair,
 )
 from .xrayrpc import DEFAULT_VERSION, CoreState, SubState, XrayControl, XrayError as RpcError
@@ -67,6 +78,7 @@ GLOBAL_FIELDS = frozenset(
         "xr_log_level",
         "xr_sub_port",
         "xr_sub_address",
+        "xr_sub_tag",
         "xr_sub_refresh",
         "xr_sub_support",
         "xr_sub_announce",
@@ -88,6 +100,15 @@ GLOBAL_FIELDS = frozenset(
         "ssh_pubkey",
     }
 )
+XHTTP_SELECT_OPTIONS = {
+    "xPaddingPlacement": XHTTP_PADDING_PLACEMENTS,
+    "xPaddingMethod": XHTTP_PADDING_METHODS,
+    "sessionIDPlacement": XHTTP_META_PLACEMENTS,
+    "seqPlacement": XHTTP_META_PLACEMENTS,
+    "uplinkHTTPMethod": XHTTP_UPLINK_METHODS,
+    "uplinkDataPlacement": XHTTP_UPLINK_DATA_PLACEMENTS,
+}
+XHTTP_BOOL_OPTIONS = frozenset({"xPaddingObfsMode", "noGRPCHeader", "noSSEHeader"})
 
 
 class PanelError(Exception):
@@ -118,6 +139,36 @@ class XrayPanel:
         self.pending_subnet_targets: list[str] = []
         self.tunnel_key = self.load_tunnel_key()
         self.tgcloud_token = self.load_tgcloud_token()
+        configured_tag = str(getattr(bot.cfg, "extra", {}).get("OBHOD_TAG", "") or "").strip()
+        hostname_tag = re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname().split(".", 1)[0]).strip(".-_")[:32] or "server"
+        self.default_subscription_tag = hostname_tag
+        if configured_tag and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", configured_tag):
+            configured_tag = ""
+        self.subscription_tag = configured_tag or hostname_tag
+        if not configured_tag:
+            try:
+                from .config import write_env_value
+                if getattr(bot.cfg, "env_path", None):
+                    write_env_value(bot.cfg.env_path, "OBHOD_TAG", self.subscription_tag)
+                    bot.cfg.extra["OBHOD_TAG"] = self.subscription_tag
+            except Exception as exc:
+                log.warning("the default Xray subscription tag could not be saved: %s", type(exc).__name__)
+
+    def subscription_title(self) -> str:
+        return subs.title_for_tag(self.subscription_tag)
+
+    def set_subscription_tag(self, value: str) -> str:
+        tag = str(value or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", tag):
+            raise PanelError("tag must be 1-32 letters, numbers, dots, underscores or hyphens")
+        from .config import write_env_value
+        path = getattr(self.bot.cfg, "env_path", None)
+        if path is None:
+            raise PanelError("the environment file path is unavailable")
+        write_env_value(path, "OBHOD_TAG", tag)
+        self.bot.cfg.extra["OBHOD_TAG"] = tag
+        self.subscription_tag = tag
+        return tag
 
     @property
     def state(self) -> XrayState:
@@ -216,6 +267,7 @@ class XrayPanel:
         item.bundle = self.sub_bundle()
         item.key_mask = self.key_mask()
         item.serverless_status = str(getattr(self.bot, "serverless_status", {}).get("status", "unknown"))
+        item.serverless_token_set = bool(self.tgcloud_token)
         item.picked_dest = self.picked_dest
         item.picked_sni = self.picked_sni
         item.vps_subnet = vps_subnet_cidr(item.address)
@@ -348,8 +400,19 @@ class XrayPanel:
         if head == "inapply":
             await self.apply_inbound_changes(chat_id, msg_id, arg1)
             return
+        if head == "xh":
+            await self.xhttp_action(
+                chat_id,
+                msg_id,
+                arg1,
+                arg2,
+                parts[4] if len(parts) > 4 else "",
+                parts[5] if len(parts) > 5 else "",
+                parts[6] if len(parts) > 6 else "home",
+            )
+            return
         if head == "edit":
-            await self.render(chat_id, msg_id, xscreens.input_screen(self.view(), arg2, arg1, f"xr:in:{arg1}"))
+            await self.render(chat_id, msg_id, xscreens.input_screen(self.view(), arg2, arg1, self.back_target(arg1, arg2)))
             return
         if head == "toggle":
             await self.toggle(chat_id, msg_id, arg1)
@@ -458,11 +521,14 @@ class XrayPanel:
         if inbound.enable:
             inbound.dirty = True
 
-    async def push_subs_live(self) -> None:
+    async def push_subs_live(self, force: bool = False) -> None:
         subs_sync_fn = getattr(self.bot, "subs_sync", None)
         if callable(subs_sync_fn):
             try:
-                res = subs_sync_fn()
+                try:
+                    res = subs_sync_fn(force=force)
+                except TypeError:
+                    res = subs_sync_fn()
                 if inspect.isawaitable(res):
                     await res
             except Exception as exc:
@@ -473,7 +539,7 @@ class XrayPanel:
                 self.state.ensure_sub_all()
                 port = self.ensure_random_sub_port()
                 domain = (self.state.tunnel_host or "").split(":", 1)[0]
-                registry = self.state.sub_registry(host, [])
+                registry = self.state.sub_registry(host, [], title=self.subscription_title())
                 try:
                     if not self.state.sub_enabled and hasattr(self.control, "sub_install"):
                         await self.control.sub_install(self.bot.state.ssh, port, domain)
@@ -511,10 +577,26 @@ class XrayPanel:
             except Exception as exc:
                 log.debug("auto ddos sync skipped: %s", exc)
 
-    async def sync_live_and_subs(self) -> None:
+    async def verify_subscriptions_after_inbound_change(self) -> str:
+        await self.push_subs_live(force=True)
+        good, errors = await self.check_public_subscriptions()
+        t = self.tr()
+        if errors:
+            return t("SUBS_VERIFY_FAILED", details="; ".join(errors))
+        configured = bool(
+            (self.state.tunnel_enabled and self.state.public_base())
+            or (self.state.tgcloud_app_id and self.tgcloud_token)
+        )
+        if not configured:
+            return t("SUBS_PROVIDER_REQUIRED")
+        if not good:
+            return t("SUBS_VERIFY_NO_LINKS")
+        return ""
+
+    async def sync_live_and_subs(self) -> str:
         if not (self.core or {}).get("daemons"):
             await self.auto_apply_live()
-        await self.push_subs_live()
+        return await self.verify_subscriptions_after_inbound_change()
 
     async def wizard_action(self, chat_id: int, msg_id: int, action: str, arg1: str = "", arg2: str = "") -> None:
         if action == "net":
@@ -666,8 +748,9 @@ class XrayPanel:
         self.state.ensure_sub_all()
         self.register_ddos_port(port)
         self.save()
+        verification_error = await self.sync_live_and_subs()
         notice = t("NOTICE_INBOUND_CREATED")
-        await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice="%s %s" % (notice, moved) if moved else notice), inbound))
+        await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice="%s %s" % (notice, moved) if moved else notice, error=verification_error), inbound))
 
     async def create_quick(self, chat_id: int, msg_id: int, security: str, network: str, port: str = "") -> None:
         if network not in NETWORKS:
@@ -691,9 +774,9 @@ class XrayPanel:
         self.state.ensure_sub_all()
         self.register_ddos_port(number)
         self.save()
-        await self.sync_live_and_subs()
+        verification_error = await self.sync_live_and_subs()
         notice = self.tr()("NOTICE_INBOUND_CREATED")
-        await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice="%s %s" % (notice, moved) if moved else notice), inbound))
+        await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice="%s %s" % (notice, moved) if moved else notice, error=verification_error), inbound))
 
     async def create_custom(self, chat_id: int, msg_id: int) -> None:
         draft = dict(self.draft)
@@ -720,9 +803,9 @@ class XrayPanel:
         self.state.ensure_sub_all()
         self.draft = {}
         self.save()
-        await self.sync_live_and_subs()
+        verification_error = await self.sync_live_and_subs()
         notice = self.tr()("NOTICE_INBOUND_CREATED")
-        await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice="%s %s" % (notice, moved) if moved else notice), inbound))
+        await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice="%s %s" % (notice, moved) if moved else notice, error=verification_error), inbound))
 
     def get(self, ident: str) -> XrayInbound:
         item = self.state.inbound(ident)
@@ -733,6 +816,142 @@ class XrayPanel:
     async def open_inbound(self, chat_id: int, msg_id: int, ident: str) -> None:
         inbound = self.get(ident)
         await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(), inbound))
+
+    def xhttp_validation_error(self, field_key: str, exc: XrayError) -> PanelError:
+        t = self.tr()
+        raw = str(exc).lower()
+        label = xscreens.xhttp_option_label(field_key, self.bot.state.language)
+        if "too small" in raw or "too few" in raw or "2.1b" in raw:
+            return PanelError(t("XR_XHTTP_ERROR_CAPACITY"))
+        if "downloadsettings" in raw and "stream-one" in raw:
+            return PanelError(t("XR_XHTTP_ERROR_DOWNLOAD"))
+        if "packet-up" in raw or "only in packet-up" in raw or "only with packet-up" in raw:
+            return PanelError(t("XR_XHTTP_ERROR_PACKET"))
+        if "maxconnections" in raw and "maxconcurrency" in raw:
+            return PanelError(t("XR_XHTTP_ERROR_XMUX"))
+        if "json object" in raw or "json" in raw:
+            return PanelError(t("XR_XHTTP_ERROR_JSON", field=label))
+        return PanelError(t("XR_XHTTP_ERROR_INVALID_VALUE", field=label, hint=t("XR_XHTTP_ERROR_CHECK")))
+
+    def store_xhttp_option(self, inbound: XrayInbound, key: str, value: object) -> str:
+        t = self.tr()
+        options = normalize_xhttp_options(inbound.xhttp_options)
+        text = "" if value is None else str(value).strip()
+        defaults = {
+            "xPaddingPlacement": "queryInHeader",
+            "xPaddingMethod": "repeat-x",
+            "sessionIDPlacement": "path",
+            "seqPlacement": "path",
+            "uplinkHTTPMethod": "POST",
+            "uplinkDataPlacement": "auto",
+        }
+        if key.startswith("xmux."):
+            name = key.split(".", 1)[1]
+            xmux = dict(options.get("xmux") or {})
+            if text:
+                xmux[name] = text
+            else:
+                xmux.pop(name, None)
+            if xmux:
+                options["xmux"] = xmux
+            else:
+                options.pop("xmux", None)
+        elif key == "sessionIDTable":
+            if text:
+                options[key] = text
+                if not options.get("sessionIDLength"):
+                    options["sessionIDLength"] = "22-26"
+            else:
+                options.pop("sessionIDTable", None)
+                options.pop("sessionIDLength", None)
+        elif key == "sessionIDLength":
+            if text:
+                if not options.get("sessionIDTable"):
+                    raise PanelError(t("XR_XHTTP_ERROR_SESSION_TABLE_REQUIRED"))
+                options[key] = text
+            else:
+                options.pop("sessionIDTable", None)
+                options.pop("sessionIDLength", None)
+        elif not text or defaults.get(key) == text:
+            options.pop(key, None)
+        else:
+            options[key] = text
+        try:
+            inbound.xhttp_options = validate_xhttp_options(options, inbound.xhttp_mode or "auto")
+        except XrayError as exc:
+            raise self.xhttp_validation_error(key, exc) from None
+        return t("XR_XHTTP_OPTION_NOTICE", field=xscreens.xhttp_option_label(key, self.bot.state.language))
+
+    async def xhttp_action(
+        self,
+        chat_id: int,
+        msg_id: int,
+        ident: str,
+        action: str,
+        key: str = "",
+        value: str = "",
+        section: str = "home",
+    ) -> None:
+        t = self.tr()
+        section = section if section in xscreens.XHTTP_SECTIONS else "home"
+        try:
+            inbound = self.get(ident)
+        except PanelError as exc:
+            await self.render(chat_id, msg_id, xscreens.home(self.view(error=exc.message)))
+            return
+        if inbound.network != "xhttp":
+            await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(error=t("XR_XHTTP_ERROR_ONLY")), inbound))
+            return
+        if action == "open":
+            section = key if key in xscreens.XHTTP_SECTIONS else "home"
+            await self.render(chat_id, msg_id, xscreens.xhttp_settings_screen(self.view(), inbound, section))
+            return
+        try:
+            if action == "set" and key == "mode":
+                if value not in XHTTP_MODES:
+                    raise PanelError(t("XR_XHTTP_ERROR_MODE"))
+                try:
+                    options = validate_xhttp_options(inbound.xhttp_options, value)
+                except XrayError as exc:
+                    raise self.xhttp_validation_error(key, exc) from None
+                inbound.xhttp_mode = value
+                inbound.xhttp_options = options
+                notice = t("XR_XHTTP_MODE_NOTICE", mode=xscreens.xhttp_mode_label(value, self.bot.state.language))
+            elif action == "set" and key == "sessionIDTable":
+                if value not in {"", "Base62"}:
+                    raise PanelError(t("XR_XHTTP_ERROR_INVALID_VALUE", field=xscreens.xhttp_option_label(key, self.bot.state.language), hint=t("XR_XHTTP_ERROR_CHECK")))
+                notice = self.store_xhttp_option(inbound, key, value)
+            elif action == "set" and key in XHTTP_SELECT_OPTIONS:
+                allowed = XHTTP_SELECT_OPTIONS[key]
+                if value not in allowed:
+                    raise PanelError(t("XR_XHTTP_ERROR_INVALID_VALUE", field=xscreens.xhttp_option_label(key, self.bot.state.language), hint=t("XR_XHTTP_ERROR_CHECK")))
+                notice = self.store_xhttp_option(inbound, key, value)
+            elif action == "toggle" and key in XHTTP_BOOL_OPTIONS:
+                options = normalize_xhttp_options(inbound.xhttp_options)
+                active = not bool(options.get(key))
+                if active:
+                    options[key] = True
+                else:
+                    options.pop(key, None)
+                try:
+                    inbound.xhttp_options = validate_xhttp_options(options, inbound.xhttp_mode or "auto")
+                except XrayError as exc:
+                    raise self.xhttp_validation_error(key, exc) from None
+                label = xscreens.xhttp_option_label(key, self.bot.state.language)
+                notice = t("XR_XHTTP_OPTION_NOTICE", field=label + " · " + i18n.t("UI_ON" if active else "UI_OFF", self.bot.state.language))
+            else:
+                raise PanelError(t("XR_HOME_NOTICE_UNKNOWN"))
+        except PanelError as exc:
+            await self.render(chat_id, msg_id, xscreens.xhttp_settings_screen(self.view(error=exc.message), inbound, section))
+            return
+        self.mark_inbound_dirty(inbound)
+        self.save()
+        verification_error = await self.verify_subscriptions_after_inbound_change()
+        await self.render(
+            chat_id,
+            msg_id,
+            xscreens.xhttp_settings_screen(self.view(notice=notice, error=verification_error), inbound, section),
+        )
 
     async def start_inbound(self, chat_id: int, msg_id: int, ident: str) -> None:
         inbound = self.get(ident)
@@ -748,8 +967,8 @@ class XrayPanel:
         inbound.dirty = False
         self.state.ensure_sub_all()
         self.save()
-        await self.push_subs_live()
-        await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=t("NOTICE_INBOUND_STARTED")), inbound))
+        verification_error = await self.verify_subscriptions_after_inbound_change()
+        await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=t("NOTICE_INBOUND_STARTED"), error=verification_error), inbound))
 
     async def stop_inbound(self, chat_id: int, msg_id: int, ident: str) -> None:
         inbound = self.get(ident)
@@ -766,8 +985,8 @@ class XrayPanel:
         inbound.enable = False
         inbound.dirty = False
         self.save()
-        await self.push_subs_live()
-        await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=t("NOTICE_INBOUND_STOPPED")), inbound))
+        verification_error = await self.verify_subscriptions_after_inbound_change()
+        await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=t("NOTICE_INBOUND_STOPPED"), error=verification_error), inbound))
 
     async def apply_inbound_changes(self, chat_id: int, msg_id: int, ident: str) -> None:
         inbound = self.get(ident)
@@ -783,8 +1002,8 @@ class XrayPanel:
         inbound.dirty = False
         self.state.ensure_sub_all()
         self.save()
-        await self.push_subs_live()
-        await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=t("NOTICE_INBOUND_APPLIED")), inbound))
+        verification_error = await self.verify_subscriptions_after_inbound_change()
+        await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=t("NOTICE_INBOUND_APPLIED"), error=verification_error), inbound))
 
     async def toggle(self, chat_id: int, msg_id: int, ident: str) -> None:
         inbound = self.get(ident)
@@ -811,7 +1030,8 @@ class XrayPanel:
         inbound.short_ids = [gen_short_id()]
         self.mark_inbound_dirty(inbound)
         self.save()
-        await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=self.tr()("NOTICE_KEYS_REGEN")), inbound))
+        verification_error = await self.verify_subscriptions_after_inbound_change()
+        await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=self.tr()("NOTICE_KEYS_REGEN"), error=verification_error), inbound))
 
     def ensure_random_sub_port(self) -> int:
         current = int(self.state.sub_port or 0)
@@ -976,7 +1196,7 @@ class XrayPanel:
         self.state.ensure_sub_all()
         try:
             await self.control.sub_install(self.bot.state.ssh, port, domain)
-            registry = self.state.sub_registry(self.state.address(self.address()), [])
+            registry = self.state.sub_registry(self.state.address(self.address()), [], title=self.subscription_title())
             await self.control.sub_sync(self.bot.state.ssh, registry, port, domain)
         except (RpcError, OSError) as exc:
             self.save()
@@ -1144,7 +1364,8 @@ class XrayPanel:
         inbound.encryption = chosen
         self.mark_inbound_dirty(inbound)
         self.save()
-        await self.render(chat_id, msg_id, xscreens.encryption_screen(self.view(notice=t("XR_ENC_APPLIED", combo=wanted)), inbound))
+        verification_error = await self.verify_subscriptions_after_inbound_change()
+        await self.render(chat_id, msg_id, xscreens.encryption_screen(self.view(notice=t("XR_ENC_APPLIED", combo=wanted), error=verification_error), inbound))
 
     async def mldsa_action(self, chat_id: int, msg_id: int, ident: str, action: str) -> None:
         inbound = self.get(ident)
@@ -1162,13 +1383,15 @@ class XrayPanel:
             self.state.set_mldsa65(inbound.id, seed, verify)
             self.mark_inbound_dirty(inbound)
             self.save()
-            await self.render(chat_id, msg_id, xscreens.mldsa_screen(self.view(notice=self.tr()("NOTICE_MI_MLDSA_GENERATED")), inbound))
+            verification_error = await self.verify_subscriptions_after_inbound_change()
+            await self.render(chat_id, msg_id, xscreens.mldsa_screen(self.view(notice=self.tr()("NOTICE_MI_MLDSA_GENERATED"), error=verification_error), inbound))
             return
         if action == "clear":
             self.state.clear_mldsa65(inbound.id)
             self.mark_inbound_dirty(inbound)
             self.save()
-            await self.render(chat_id, msg_id, xscreens.mldsa_screen(self.view(notice=self.tr()("NOTICE_MLDSA_REMOVED")), inbound))
+            verification_error = await self.verify_subscriptions_after_inbound_change()
+            await self.render(chat_id, msg_id, xscreens.mldsa_screen(self.view(notice=self.tr()("NOTICE_MLDSA_REMOVED"), error=verification_error), inbound))
             return
         await self.render(chat_id, msg_id, xscreens.mldsa_screen(self.view(), inbound))
 
@@ -1184,12 +1407,12 @@ class XrayPanel:
                 log.debug("inbound_remove skipped: %s", exc)
         self.state.remove(ident)
         self.save()
-        await self.push_subs_live()
+        verification_error = await self.verify_subscriptions_after_inbound_change()
         notice = self.tr()("NOTICE_INBOUND_DELETED", remark=remark)
         if self.state.inbounds:
-            await self.render(chat_id, msg_id, xscreens.inbounds_list_screen(self.view(notice=notice)))
+            await self.render(chat_id, msg_id, xscreens.inbounds_list_screen(self.view(notice=notice, error=verification_error)))
         else:
-            await self.render(chat_id, msg_id, xscreens.home(self.view(notice=notice)))
+            await self.render(chat_id, msg_id, xscreens.home(self.view(notice=notice, error=verification_error)))
 
     async def show_links(self, chat_id: int, msg_id: int, ident: str) -> None:
         inbound = self.get(ident)
@@ -1202,12 +1425,18 @@ class XrayPanel:
         bundle = self.sub_bundle(host)
         if bundle is not None:
             out.append((self.tr()("XR_SUBS_ALL"), bundle.path(), subs.url_of(bundle, host, self.state.sub_port, self.state.public_base())))
-            if self.state.tgcloud_app_id:
+            if self.state.tgcloud_app_id and bundle.links:
                 try:
                     url = serverless.subscription_url(self.state.tgcloud_app_id, bundle.id, bundle.key)
+                    try:
+                        serverless.validate_subscription(self.tgcloud_token, url, bundle.links, title=self.subscription_title())
+                    except TypeError as exc:
+                        if "title" not in str(exc):
+                            raise
+                        serverless.validate_subscription(self.tgcloud_token, url, bundle.links)
                 except serverless.ServerlessError:
-                    url = ""
-                if url:
+                    out.append(("__TGCLOUD_VERIFY_ERROR__", "", ""))
+                else:
                     out.append((self.tr()("TGCLOUD_SUB"), bundle.path(), url))
         return out
 
@@ -1224,16 +1453,104 @@ class XrayPanel:
     def sub_bundle(self, host: str = ""):
         address = str(host or self.state.address(self.address()))
         try:
-            return subs.aggregate(self.state, [], address, self.state.sub_port)
+            return subs.aggregate(self.state, [], address, self.state.sub_port, title=self.subscription_title())
         except subs.SubError:
             return None
 
+    async def check_public_subscriptions(self) -> tuple[list[str], list[str]]:
+        host = self.state.address(self.address())
+        try:
+            bundle = self.sub_bundle(host)
+        except Exception:
+            bundle = None
+        checks: list[tuple[str, Any]] = []
+        base = self.state.public_base()
+        if self.state.tunnel_enabled and base:
+            checks.append(("Tailscale", lambda: subs.validate_public_subscription(
+                bundle.public_url(base) if bundle is not None else "", bundle.links if bundle is not None else [], title=self.subscription_title())))
+        if self.state.tgcloud_app_id and self.tgcloud_token:
+            try:
+                url = serverless.subscription_url(self.state.tgcloud_app_id, bundle.id if bundle is not None else "", bundle.key if bundle is not None else "")
+            except serverless.ServerlessError as exc:
+                return [], ["Telegram Serverless: " + exc.message]
+            checks.append(("Telegram Serverless", lambda: serverless.validate_subscription(
+                self.tgcloud_token, url, bundle.links if bundle is not None else [], title=self.subscription_title())))
+        if not checks:
+            return [], []
+        if bundle is None or not bundle.links:
+            return [], ["%s: no active Xray configurations are available to verify" % label for label, _check in checks]
+        good: list[str] = []
+        errors: list[str] = []
+        for label, check in checks:
+            try:
+                await asyncio.to_thread(check)
+            except Exception as exc:
+                status = int(getattr(exc, "status", 0) or 0)
+                detail = str(getattr(exc, "message", "") or type(exc).__name__)
+                errors.append("%s: HTTP %s; %s" % (label, status if status else "unavailable", detail))
+            else:
+                good.append(label)
+        return good, errors
+
+    async def recover_public_subscriptions(self) -> tuple[list[str], list[str]]:
+        good, errors = await self.check_public_subscriptions()
+        if not errors:
+            return good, []
+        diagnostics = list(errors)
+        try:
+            await self.bot.subs_sync(force=True)
+        except Exception as exc:
+            diagnostics.append("publication refresh failed: " + type(exc).__name__)
+        if self.state.tunnel_enabled and any(item.startswith("Tailscale:") for item in errors):
+            try:
+                status = await self.control.tunnel_status(self.bot.state.ssh)
+                if not bool(getattr(status, "installed", False)) or not str(getattr(status, "url", "") or ""):
+                    await self.control.tunnel_install(self.bot.state.ssh)
+                    port = int(self.state.sub_port or self.ensure_random_sub_port())
+                    tunnel = await self.call_tunnel_up(self.tunnel_key, self.tunnel_host_hint, port, self.pending_funnel_port or random_funnel_port())
+                    notice, failure = await self.finalize_tunnel_subs(tunnel, port)
+                    if failure:
+                        diagnostics.append("Tailscale recreation did not complete subscription setup")
+                    elif notice:
+                        diagnostics.append("Tailscale tunnel recreated and subscription publication refreshed")
+                else:
+                    await self.control.tunnel_down(self.bot.state.ssh)
+                    await self.control.tunnel_install(self.bot.state.ssh)
+                    port = int(self.state.sub_port or self.ensure_random_sub_port())
+                    tunnel = await self.call_tunnel_up(self.tunnel_key, self.tunnel_host_hint, port, self.pending_funnel_port or random_funnel_port())
+                    notice, failure = await self.finalize_tunnel_subs(tunnel, port)
+                    if failure:
+                        diagnostics.append("Tailscale recreation did not complete subscription setup")
+                    elif notice:
+                        diagnostics.append("Tailscale tunnel fully recreated and subscription publication refreshed")
+            except Exception as exc:
+                diagnostics.append("Tailscale recreation failed: " + type(exc).__name__)
+        good, retry_errors = await self.check_public_subscriptions()
+        if retry_errors:
+            diagnostics.append("retry check failed: " + " | ".join(retry_errors))
+        else:
+            diagnostics.append("retry check passed; public subscription link refreshed")
+        return good, diagnostics
+
     async def subs_action(self, chat_id: int, msg_id: int, action: str) -> None:
+        if action == "skip_tag":
+            try:
+                tag = self.set_subscription_tag(self.default_subscription_tag)
+                await self.bot.subs_sync(force=True)
+            except Exception as exc:
+                await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(error=str(getattr(exc, "message", exc))), self.sub_rows()))
+                return
+            await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(notice="Xray subscription title set to %s" % subs.title_for_tag(tag)), self.sub_rows()))
+            return
         if not action:
+            await self.render(chat_id, msg_id, xscreens.busy_screen("Checking Xray subscriptions and recovering public links...", self.bot.state.language, ["Loading the current Xray list", "Checking HTTP status and exact configuration list", "Repairing publication if needed"]))
             await self.ensure_core_probed()
             await self.refresh_traffic()
             await self.refresh_tunnel_meta()
             await self.push_subs_live()
+            health_ok, health_diagnostics = await self.recover_public_subscriptions()
+            health_error = "\n".join(health_diagnostics) if health_diagnostics else ""
+            health_notice = "Xray public subscriptions verified: " + ", ".join(health_ok) if health_ok else ""
             if not self.state.tunnel_enabled and self.state.tunnel_approval_url and not self.state.tunnel_expired:
                 port = int(self.state.sub_port or 0)
                 if port in {0, 80, 443}:
@@ -1253,9 +1570,9 @@ class XrayPanel:
                     pass
                 else:
                     ready_notice, err = await self.finalize_tunnel_subs(up_tunnel, port)
-                    await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(notice=ready_notice, error=err), self.sub_rows()))
+                    await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(notice=ready_notice or health_notice, error=err or health_error), self.sub_rows()))
                     return
-            await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(), self.sub_rows()))
+            await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(notice=health_notice, error=health_error), self.sub_rows()))
             return
         if action == "apply":
             await self.subs_apply(chat_id, msg_id)
@@ -1295,7 +1612,7 @@ class XrayPanel:
         try:
             port = self.ensure_random_sub_port()
             await self.control.sub_install(self.bot.state.ssh, port, domain)
-            registry = state.sub_registry(state.address(self.address()), [])
+            registry = state.sub_registry(state.address(self.address()), [], title=self.subscription_title())
             await self.control.sub_sync(self.bot.state.ssh, registry, port, domain)
         except (RpcError, OSError) as exc:
             message = getattr(exc, "message", str(exc))
@@ -1605,8 +1922,9 @@ class XrayPanel:
                 self.state.set_mldsa65(inbound.id, seed, verify)
             self.mark_inbound_dirty(inbound)
             self.save()
+            verification_error = await self.verify_subscriptions_after_inbound_change()
             notice = t("XR_SUBSCAN_PICKED_NOTICE", dest=inbound.dest, sni=inbound.sni)
-            await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=notice), inbound))
+            await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=notice, error=verification_error), inbound))
             return
         if arg1 == "pick":
             ctx = arg2 or "new"
@@ -1635,7 +1953,8 @@ class XrayPanel:
                 self.state.adopt_scan(inbound.id, host, sni, port)
                 self.mark_inbound_dirty(inbound)
                 self.save()
-                await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=notice), inbound))
+                verification_error = await self.verify_subscriptions_after_inbound_change()
+                await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=notice, error=verification_error), inbound))
                 return
             if ctx == "custom":
                 await self.render(chat_id, msg_id, xscreens.custom_menu(self.view(notice=notice)))
@@ -1810,6 +2129,13 @@ class XrayPanel:
         if ident in GLOBAL_FIELDS:
             return self.set_global(ident, ctx, value)
         text = (value or "").strip()
+        xhttp_id, xhttp_field = xhttp_input_from_context(ctx)
+        if ident == "xr_path" and xhttp_id and xhttp_field:
+            inbound = self.state.inbound(xhttp_id)
+            if inbound is None or inbound.network != "xhttp":
+                raise PanelError(self.tr()("XR_XHTTP_ERROR_ONLY"))
+            wire_key = XHTTP_INPUT_FIELDS[xhttp_field][0]
+            return self.store_xhttp_option(inbound, wire_key, text)
         inbound = self.inbound_of_ctx(ctx)
         if inbound is None and ident == "xr_port" and ctx in {"-", "custom"}:
             port = parse_port(text)
@@ -1937,6 +2263,9 @@ class XrayPanel:
         if ident == "xr_sub_address":
             self.state.sub_address = text
             return t("NOTICE_SUB_ADDRESS", value=text) if text else t("NOTICE_SUB_ADDRESS_RESET")
+        if ident == "xr_sub_tag":
+            self.set_subscription_tag(text)
+            return "Xray subscription title set to %s" % self.subscription_title()
         if ident == "xr_bantime":
             if not text.isdigit() or int(text) < 1:
                 raise PanelError("the ban time must be a positive number of minutes")
@@ -2093,7 +2422,10 @@ class XrayPanel:
         if edited_inbound is not None:
             self.mark_inbound_dirty(edited_inbound)
         self.save()
-        if ident in {"xr_sub_address", "xr_sub_refresh", "xr_sub_support", "xr_sub_announce"}:
+        verification_error = ""
+        if edited_inbound is not None:
+            verification_error = await self.verify_subscriptions_after_inbound_change()
+        if ident in {"xr_sub_address", "xr_sub_tag", "xr_sub_refresh", "xr_sub_support", "xr_sub_announce"}:
             await self.push_subs_live()
         if ident == "xr_subnet_cidr":
             clean = list(self.pending_subnet_targets)[:CANDIDATE_LIMIT]
@@ -2186,15 +2518,28 @@ class XrayPanel:
             if err and self.state.tunnel_approval_url and sent_id > 0:
                 self.start_funnel_autopilot(chat_id, sent_id, int(self.state.sub_port or 0), self.pending_funnel_port)
             return
+        if edited_inbound is not None:
+            await self.send(chat_id, xscreens.inbound_screen(self.view(notice=notice, error=verification_error), edited_inbound))
+            return
         await self.send(chat_id, await self.screen_for(ident, ctx, notice))
 
     def error_screen(self, ident: str, ctx: str, message: str) -> Any:
+        xhttp_id, xhttp_field = xhttp_input_from_context(ctx)
+        if xhttp_id and xhttp_field:
+            inbound = self.state.inbound(xhttp_id)
+            if inbound is not None and inbound.network == "xhttp":
+                section = XHTTP_INPUT_FIELDS[xhttp_field][2]
+                return xscreens.xhttp_settings_screen(self.view(error=message), inbound, section)
         try:
             return xscreens.input_screen(self.view(error=message), ident, ctx, self.back_target(ctx, ident))
         except InlineError:
             return xscreens.home(self.view(error=message))
 
     def back_target(self, ctx: str, ident: str = "") -> str:
+        xhttp_id, xhttp_field = xhttp_input_from_context(ctx)
+        if xhttp_id and xhttp_field:
+            section = XHTTP_INPUT_FIELDS[xhttp_field][2]
+            return "xr:xh:%d:open:%s" % (xhttp_id, section)
         if ident == "xr_subnet_cidr":
             if ctx == "wiz":
                 return "xr:wiz:back"
@@ -2206,6 +2551,12 @@ class XrayPanel:
         return f"xr:in:{parts[0]}" if parts[0].isdigit() else "xr:home"
 
     async def screen_for(self, ident: str, ctx: str, notice: str) -> Any:
+        xhttp_id, xhttp_field = xhttp_input_from_context(ctx)
+        if xhttp_id and xhttp_field:
+            inbound = self.state.inbound(xhttp_id)
+            if inbound is not None and inbound.network == "xhttp":
+                section = XHTTP_INPUT_FIELDS[xhttp_field][2]
+                return xscreens.xhttp_settings_screen(self.view(notice=notice), inbound, section)
         inbound = self.inbound_of_ctx(ctx)
         if inbound is None and ident == "xr_port" and ctx in {"-", "custom"}:
             return xscreens.custom_menu(self.view(notice=notice))
@@ -2217,7 +2568,7 @@ class XrayPanel:
             return screens.settings(self.bot.view(notice=notice))
         if ident == "xr_log_level":
             return xscreens.core_screen(self.view(notice=notice))
-        if ident in {"xr_sub_port", "xr_sub_address", "xr_sub_refresh", "xr_sub_support", "xr_sub_announce", "xr_tunnel_host", "xr_tunnel_key", "xr_tgcloud_key"}:
+        if ident in {"xr_sub_port", "xr_sub_address", "xr_sub_tag", "xr_sub_refresh", "xr_sub_support", "xr_sub_announce", "xr_tunnel_host", "xr_tunnel_key", "xr_tgcloud_key"}:
             return xscreens.subs_screen(self.view(notice=notice), self.sub_rows())
         if ident in {"xr_ban_ip", "xr_bantime", "xr_ssh_bantime", "xr_ssh_maxretry", "xr_ignoreip"}:
             return screens.ban_screen(self.bot.ban_view(notice=notice))

@@ -22,7 +22,7 @@ def test_the_table_is_syntactically_shaped() -> None:
     assert body.count("{") == body.count("}")
     for name in (antiddos.SET_SYN, antiddos.SET_CONN, antiddos.SET_UDP, antiddos.SET_SCAN):
         assert "set %s {" % name in body
-    assert "hook input priority raw" in body
+    assert "hook input priority -10" in body
 
 
 def test_every_counter_rule_is_counted() -> None:
@@ -299,8 +299,14 @@ def test_the_ddos_notification_goes_to_the_owner_only() -> None:
 def test_the_agent_source_has_no_shell() -> None:
     root = Path(__file__).resolve().parents[1]
     body = (root / "Storage" / "remote" / "ddos_agent.py").read_text(encoding="utf-8")
-    for banned in ("shell=True", "os.system", "os.popen", "eval(", "exec(", "Popen("):
+    for banned in ("shell=True", "os.system", "os.popen", "eval(", "exec("):
         assert banned not in body, banned
+    import ast
+    tree = ast.parse(body)
+    calls = [(node.name, call) for node in tree.body if isinstance(node, ast.FunctionDef) for call in ast.walk(node) if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name) and call.func.value.id == "subprocess" and call.func.attr == "Popen"]
+    assert len(calls) == 1 and calls[0][0] == "journal_batch"
+    assert isinstance(calls[0][1].args[0], ast.Name) and calls[0][1].args[0].id == "command"
+    assert not any(keyword.arg in ("shell", "executable", "preexec_fn") for keyword in calls[0][1].keywords)
     assert body.lstrip("\n").startswith("import ")
 
 

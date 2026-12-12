@@ -13,7 +13,8 @@ from typing import Any
 
 from . import portguard
 
-from . import i18n, subs
+from . import i18n, subs, xrayrpc
+from .dpi import MIN_CORE_TAG as XRAY_VERSION
 from .scan import DEFAULT_CANDIDATES
 
 LEGACY_JAIL = "3x-ipl"
@@ -52,6 +53,87 @@ VLESS_COMBOS = tuple("%s/%s" % (mode, auth) for mode in VLESS_MODES for auth in 
 VLESS_TICKETS = ("600s", "0s", "300-600s")
 VLESS_CLIENT_MODES = ("0rtt", "1rtt")
 XHTTP_MODES = ("auto", "packet-up", "stream-up", "stream-one")
+XHTTP_PADDING_PLACEMENTS = ("queryInHeader", "header", "cookie", "query")
+XHTTP_PADDING_METHODS = ("repeat-x", "tokenish")
+XHTTP_META_PLACEMENTS = ("path", "query", "header", "cookie")
+XHTTP_UPLINK_METHODS = ("POST", "PUT", "OPTIONS", "GET")
+XHTTP_UPLINK_DATA_PLACEMENTS = ("auto", "body", "header", "cookie")
+XHTTP_SESSION_TABLES = ("", "hex", "Base62", "number", "base36", "BASE36", "Alphabet", "ALPHABET", "alphabet", "HEX")
+XHTTP_PREDEFINED_TABLES = {
+    "ALPHABET": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "Alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    "BASE36": "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "Base62": "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    "HEX": "0123456789ABCDEF",
+    "alphabet": "abcdefghijklmnopqrstuvwxyz",
+    "base36": "0123456789abcdefghijklmnopqrstuvwxyz",
+    "hex": "0123456789abcdef",
+    "number": "0123456789",
+}
+XHTTP_EXTRA_SHARED = (
+    "xPaddingBytes",
+    "xPaddingObfsMode",
+    "xPaddingKey",
+    "xPaddingHeader",
+    "xPaddingPlacement",
+    "xPaddingMethod",
+    "uplinkHTTPMethod",
+    "sessionIDPlacement",
+    "sessionIDKey",
+    "seqPlacement",
+    "seqKey",
+    "uplinkDataPlacement",
+    "uplinkDataKey",
+    "scMaxEachPostBytes",
+)
+XHTTP_INPUT_FIELDS: dict[str, tuple[str, str, str, str]] = {
+    "padding_bytes": ("xPaddingBytes", "range", "padding", "FLD_XHTTP_PADDING_BYTES"),
+    "padding_header": ("xPaddingHeader", "header_token", "padding", "FLD_XHTTP_PADDING_HEADER"),
+    "padding_key": ("xPaddingKey", "header_token", "padding", "FLD_XHTTP_PADDING_KEY"),
+    "session_key": ("sessionIDKey", "header_token", "session", "FLD_XHTTP_SESSION_KEY"),
+    "session_table": ("sessionIDTable", "session_table", "session", "FLD_XHTTP_SESSION_TABLE"),
+    "session_length": ("sessionIDLength", "session_length", "session", "FLD_XHTTP_SESSION_LENGTH"),
+    "seq_key": ("seqKey", "header_token", "session", "FLD_XHTTP_SEQ_KEY"),
+    "uplink_data_key": ("uplinkDataKey", "header_token", "uplink", "FLD_XHTTP_UPLINK_DATA_KEY"),
+    "uplink_chunk_size": ("uplinkChunkSize", "chunk_range", "uplink", "FLD_XHTTP_UPLINK_CHUNK_SIZE"),
+    "xmux_max_connections": ("xmux.maxConnections", "xmux_range", "pool", "FLD_XHTTP_MAX_CONNECTIONS"),
+    "xmux_max_concurrency": ("xmux.maxConcurrency", "xmux_range", "pool", "FLD_XHTTP_MAX_CONCURRENCY"),
+    "xmux_c_max_reuse_times": ("xmux.cMaxReuseTimes", "xmux_range", "pool", "FLD_XHTTP_C_MAX_REUSE_TIMES"),
+    "xmux_h_max_request_times": ("xmux.hMaxRequestTimes", "xmux_range", "pool", "FLD_XHTTP_H_MAX_REQUEST_TIMES"),
+    "xmux_h_max_reusable_secs": ("xmux.hMaxReusableSecs", "xmux_range", "pool", "FLD_XHTTP_H_MAX_REUSABLE_SECS"),
+    "xmux_h_keep_alive_period": ("xmux.hKeepAlivePeriod", "signed_integer", "pool", "FLD_XHTTP_H_KEEP_ALIVE_PERIOD"),
+    "sc_max_each_post_bytes": ("scMaxEachPostBytes", "chunk_range", "server", "FLD_XHTTP_SC_MAX_EACH_POST_BYTES"),
+    "sc_min_posts_interval_ms": ("scMinPostsIntervalMs", "interval_range", "uplink", "FLD_XHTTP_SC_MIN_POSTS_INTERVAL_MS"),
+    "sc_max_buffered_posts": ("scMaxBufferedPosts", "positive_integer", "server", "FLD_XHTTP_SC_MAX_BUFFERED_POSTS"),
+    "sc_stream_up_server_secs": ("scStreamUpServerSecs", "positive_range", "server", "FLD_XHTTP_SC_STREAM_UP_SERVER_SECS"),
+    "server_max_header_bytes": ("serverMaxHeaderBytes", "nonnegative_integer", "server", "FLD_XHTTP_SERVER_MAX_HEADER_BYTES"),
+    "headers": ("headers", "headers_json", "client", "FLD_XHTTP_HEADERS"),
+    "download_settings": ("downloadSettings", "download_json", "client", "FLD_XHTTP_DOWNLOAD_SETTINGS"),
+    "h2_params": ("h2Params", "object_json", "server", "FLD_XHTTP_H2_PARAMS"),
+}
+XHTTP_INPUT_CODES = {name: "%02x" % index for index, name in enumerate(XHTTP_INPUT_FIELDS)}
+XHTTP_INPUT_CODE_FIELDS = {value: key for key, value in XHTTP_INPUT_CODES.items()}
+
+
+def xhttp_input_context(inbound_id: object, field_name: str) -> str:
+    if field_name not in XHTTP_INPUT_CODES:
+        raise XrayError("the XHTTP input field is not supported")
+    try:
+        ident = int(inbound_id)
+    except (TypeError, ValueError):
+        raise XrayError("the XHTTP inbound ID is invalid") from None
+    if ident < 1:
+        raise XrayError("the XHTTP inbound ID is invalid")
+    return "%d:xh:%s" % (ident, XHTTP_INPUT_CODES[field_name])
+
+
+def xhttp_input_from_context(context: object) -> tuple[int, str]:
+    parts = str(context or "").split(":")
+    if len(parts) != 3 or not parts[0].isdigit() or parts[1] != "xh" or parts[2] not in XHTTP_INPUT_CODE_FIELDS:
+        return 0, ""
+    return int(parts[0]), XHTTP_INPUT_CODE_FIELDS[parts[2]]
+
+
 FLOWS = ("", "xtls-rprx-vision")
 FINGERPRINTS = (
     "firefox",
@@ -241,7 +323,7 @@ def tailnet_expiry_label(expiry: object, expired: bool = False, lang: str = i18n
         return i18n.t("TAILNET_EXPIRY_DAYS", lang, date=raw[:10], days=days)
     except ValueError:
         return raw[:19]
-XRAY_VERSION = "v26.10.31"
+RECOMMENDED_VERSION = xrayrpc.RECOMMENDED_VERSION
 LATEST_CHOICE = "latest"
 VERSION_CHOICES = (XRAY_VERSION, LATEST_CHOICE)
 LOG_LEVELS = ("debug", "info", "warning", "error")
@@ -398,6 +480,408 @@ def valid_token(value: object, label: str = "the value") -> str:
         raise XrayError("%s may hold only letters, digits, dot, dash and underscore" % label)
     return text
 
+
+XHTTP_HEADER_TOKEN_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}$")
+XHTTP_RANGE_RE = re.compile(r"^([0-9]{1,10})(?:-([0-9]{1,10}))?$")
+
+
+def valid_xhttp_range(value: object, label: str, minimum: int = 1, maximum: int = 2_147_483_647) -> str:
+    text = "" if value is None else str(value).strip()
+    if not text:
+        return ""
+    match = XHTTP_RANGE_RE.fullmatch(text)
+    if not match:
+        raise XrayError("%s must be an integer or a range such as 100-1000" % label)
+    first = int(match.group(1))
+    last = int(match.group(2) or match.group(1))
+    if first < minimum or last < minimum or first > last or last > maximum:
+        raise XrayError("%s is outside the supported range" % label)
+    return str(first) if first == last else "%d-%d" % (first, last)
+
+
+def valid_xhttp_header_token(value: object, label: str) -> str:
+    if isinstance(value, bool):
+        raise XrayError("%s must be a short HTTP token without spaces" % label)
+    text = "" if value is None else str(value).strip()
+    if text and not XHTTP_HEADER_TOKEN_RE.fullmatch(text):
+        raise XrayError("%s must be a short HTTP token without spaces" % label)
+    return text
+
+
+def valid_xhttp_session_table(value: object) -> str:
+    if isinstance(value, bool):
+        raise XrayError("the session ID table must contain printable ASCII characters")
+    text = "" if value is None else str(value).strip()
+    if not text:
+        return ""
+    charset = XHTTP_PREDEFINED_TABLES.get(text, text)
+    if len(charset) < 2 or len(charset) > 128 or any(ord(char) >= 128 or char.isspace() or ord(char) < 33 for char in charset):
+        raise XrayError("the session ID table must contain 2-128 printable ASCII characters")
+    if len(set(charset)) != len(charset):
+        raise XrayError("the session ID table must not contain duplicate characters")
+    return text
+
+
+def valid_xhttp_session_capacity(table: object, length: object) -> str:
+    table_text = valid_xhttp_session_table(table)
+    if not table_text:
+        return ""
+    length_text = valid_xhttp_range(length, "sessionIDLength", minimum=1, maximum=256)
+    if not length_text:
+        raise XrayError("sessionIDLength is required when a session ID table is set")
+    charset = XHTTP_PREDEFINED_TABLES.get(table_text, table_text)
+    first, _, last = length_text.partition("-")
+    lo, hi = int(first), int(last or first)
+    room = sum(len(charset) ** exponent for exponent in range(lo, hi + 1))
+    if room < 2**31:
+        raise XrayError("the session ID alphabet and length provide too few unique IDs")
+    return length_text
+
+
+def valid_xhttp_json_object(value: object, label: str) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return json.loads(json.dumps(value, ensure_ascii=False))
+    text = "" if value is None else str(value).strip()
+    if not text:
+        return {}
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        raise XrayError("%s must be a JSON object" % label) from None
+    if not isinstance(data, dict):
+        raise XrayError("%s must be a JSON object" % label)
+    return data
+
+
+def valid_xhttp_headers(value: object) -> dict[str, str]:
+    data = valid_xhttp_json_object(value, "headers")
+    if len(data) > 32:
+        raise XrayError("headers may contain no more than 32 entries")
+    result: dict[str, str] = {}
+    for name, raw in data.items():
+        key = str(name)
+        if not XHTTP_HEADER_TOKEN_RE.fullmatch(key) or key.lower() == "host":
+            raise XrayError("headers contain an invalid name or the reserved Host header")
+        if not isinstance(raw, str) or len(raw) > 256 or any(ord(char) < 32 or ord(char) == 127 for char in raw):
+            raise XrayError("header values must be short printable strings")
+        result[key] = raw
+    return result
+
+
+def valid_xhttp_download_settings(value: object) -> dict[str, Any]:
+    data = valid_xhttp_json_object(value, "downloadSettings")
+    if not data:
+        return {}
+    address = str(data.get("address", "") or "").strip()
+    if not address or len(address) > 253 or any(char in address for char in "/?#@"):
+        raise XrayError("downloadSettings.address must be a host or IP address")
+    try:
+        ipaddress.ip_address(address.strip("[]"))
+    except ValueError:
+        if not HOST_RE.fullmatch(address) or ".." in address:
+            raise XrayError("downloadSettings.address must be a host or IP address") from None
+    port = data.get("port")
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise XrayError("downloadSettings.port must be between 1 and 65535")
+    if str(data.get("method", "") or "").lower() != "xhttp":
+        raise XrayError('downloadSettings.method must be "xhttp"')
+    data["method"] = "xhttp"
+    settings = data.get("xhttpSettings")
+    if not isinstance(settings, dict):
+        raise XrayError("downloadSettings.xhttpSettings must be an object")
+    path = settings.get("path", "/")
+    if not isinstance(path, str):
+        raise XrayError("downloadSettings path must be text")
+    settings["path"] = valid_request_path(path, "the download path")
+    if settings.get("mode") and str(settings["mode"]) not in XHTTP_MODES:
+        raise XrayError("downloadSettings.mode is not supported")
+    if settings.get("host"):
+        settings["host"] = valid_host_name(settings["host"], "the download host")
+    security = str(data.get("security", "none") or "none")
+    if security not in SECURITIES:
+        raise XrayError("downloadSettings.security is not supported")
+    for name in ("tlsSettings", "realitySettings"):
+        if name in data and not isinstance(data[name], dict):
+            raise XrayError("downloadSettings.%s must be an object" % name)
+    for parent in ("tlsSettings", "realitySettings"):
+        block = data.get(parent)
+        if isinstance(block, dict):
+            for name in ("serverName", "serverNames"):
+                if name in block:
+                    values = block[name] if isinstance(block[name], list) else [block[name]]
+                    for server_name in values:
+                        if server_name and not HOST_RE.fullmatch(str(server_name)):
+                            raise XrayError("downloadSettings.%s.%s contains an invalid host" % (parent, name))
+    return data
+
+
+XHTTP_OPTION_KEYS = frozenset(
+    XHTTP_EXTRA_SHARED
+    + (
+        "sessionIDTable",
+        "sessionIDLength",
+        "uplinkChunkSize",
+        "noGRPCHeader",
+        "noSSEHeader",
+        "scMinPostsIntervalMs",
+        "scMaxBufferedPosts",
+        "scStreamUpServerSecs",
+        "serverMaxHeaderBytes",
+        "headers",
+        "downloadSettings",
+        "h2Params",
+        "xmux",
+    )
+)
+XHTTP_XMUX_KEYS = frozenset(
+    ("maxConnections", "maxConcurrency", "cMaxReuseTimes", "hMaxRequestTimes", "hMaxReusableSecs", "hKeepAlivePeriod")
+)
+
+
+def normalize_xhttp_options(raw: object) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key in XHTTP_OPTION_KEYS - {"xmux"}:
+        value = raw.get(key)
+        if isinstance(value, (str, int, bool)):
+            out[key] = value
+        elif key in {"headers", "downloadSettings", "h2Params"} and isinstance(value, dict):
+            out[key] = json.loads(json.dumps(value, ensure_ascii=False))
+    xmux = raw.get("xmux")
+    if isinstance(xmux, dict):
+        values = {
+            key: value
+            for key, value in xmux.items()
+            if key in XHTTP_XMUX_KEYS and isinstance(value, (str, int)) and not isinstance(value, bool)
+        }
+        if values:
+            out["xmux"] = values
+    return out
+
+
+def _wire_range(value: Any) -> Any:
+    text = "" if value is None else str(value)
+    return int(text) if text.isdigit() else text
+
+
+def validate_xhttp_options(raw: object, mode: str = "auto") -> dict[str, Any]:
+    options = normalize_xhttp_options(raw)
+    if mode not in XHTTP_MODES:
+        raise XrayError("the XHTTP mode is not supported")
+
+    range_specs = {
+        "xPaddingBytes": ("xPaddingBytes", 1, 2_147_483_647),
+        "scMaxEachPostBytes": ("scMaxEachPostBytes", 1, 2_147_483_647),
+        "sessionIDLength": ("sessionIDLength", 1, 256),
+        "uplinkChunkSize": ("uplinkChunkSize", 64, 2_147_483_647),
+        "scMinPostsIntervalMs": ("scMinPostsIntervalMs", 0, 2_147_483_647),
+        "scStreamUpServerSecs": ("scStreamUpServerSecs", 1, 2_147_483_647),
+    }
+    for key, (label, minimum, maximum) in range_specs.items():
+        if key not in options:
+            continue
+        value = options[key]
+        if isinstance(value, bool):
+            raise XrayError("%s must be an integer or a range" % label)
+        result = valid_xhttp_range(value, label, minimum=minimum, maximum=maximum)
+        if result:
+            options[key] = result
+        else:
+            options.pop(key, None)
+
+    integer_specs = {
+        "scMaxBufferedPosts": ("scMaxBufferedPosts", 1, 2_147_483_647),
+        "serverMaxHeaderBytes": ("serverMaxHeaderBytes", 0, 2_147_483_647),
+    }
+    for key, (label, minimum, maximum) in integer_specs.items():
+        if key not in options:
+            continue
+        value = options[key]
+        if isinstance(value, bool) or not re.fullmatch(r"[0-9]{1,10}", str(value)):
+            raise XrayError("%s must be an integer" % label)
+        number = int(value)
+        if number < minimum or number > maximum:
+            raise XrayError("%s is outside the supported range" % label)
+        options[key] = number
+
+    signed_period = options.get("xmux", {}).get("hKeepAlivePeriod") if isinstance(options.get("xmux"), dict) else None
+    if signed_period not in (None, ""):
+        if isinstance(signed_period, bool) or not re.fullmatch(r"-?[0-9]{1,10}", str(signed_period)):
+            raise XrayError("hKeepAlivePeriod must be a signed integer")
+        period = int(signed_period)
+        if period < -2_147_483_648 or period > 2_147_483_647:
+            raise XrayError("hKeepAlivePeriod is outside the supported range")
+        options.setdefault("xmux", {})["hKeepAlivePeriod"] = period
+
+    enum_specs = {
+        "xPaddingPlacement": XHTTP_PADDING_PLACEMENTS,
+        "xPaddingMethod": XHTTP_PADDING_METHODS,
+        "sessionIDPlacement": XHTTP_META_PLACEMENTS,
+        "seqPlacement": XHTTP_META_PLACEMENTS,
+        "uplinkDataPlacement": XHTTP_UPLINK_DATA_PLACEMENTS,
+    }
+    for key, allowed in enum_specs.items():
+        if key in options and str(options[key]) not in allowed:
+            raise XrayError("%s is not supported" % key)
+    if "uplinkHTTPMethod" in options:
+        method = str(options["uplinkHTTPMethod"]).upper()
+        if method not in XHTTP_UPLINK_METHODS:
+            raise XrayError("uplinkHTTPMethod is not supported")
+        options["uplinkHTTPMethod"] = method
+    if str(options.get("uplinkHTTPMethod", "POST")).upper() == "GET" and mode != "packet-up":
+        raise XrayError("uplinkHTTPMethod can be GET only in packet-up mode")
+    if options.get("uplinkDataPlacement") in {"header", "cookie"} and mode != "packet-up":
+        raise XrayError("header/cookie uplink data placement is available only in packet-up mode")
+
+    for key in ("xPaddingObfsMode", "noGRPCHeader", "noSSEHeader"):
+        if key in options and not isinstance(options[key], bool):
+            raise XrayError("%s must be a boolean" % key)
+    if "xPaddingObfsMode" in options and not options["xPaddingObfsMode"]:
+        options.pop("xPaddingObfsMode", None)
+
+    for key, label in (
+        ("xPaddingKey", "xPaddingKey"),
+        ("xPaddingHeader", "xPaddingHeader"),
+        ("sessionIDKey", "sessionIDKey"),
+        ("seqKey", "seqKey"),
+        ("uplinkDataKey", "uplinkDataKey"),
+    ):
+        if key not in options:
+            continue
+        value = valid_xhttp_header_token(options[key], label)
+        if value:
+            options[key] = value
+        else:
+            options.pop(key, None)
+
+    if "sessionIDTable" in options:
+        table = valid_xhttp_session_table(options["sessionIDTable"])
+        if table:
+            options["sessionIDTable"] = table
+        else:
+            options.pop("sessionIDTable", None)
+    if options.get("sessionIDTable"):
+        if "sessionIDLength" not in options:
+            raise XrayError("sessionIDLength is required when a session ID table is set")
+        options["sessionIDLength"] = valid_xhttp_session_capacity(options["sessionIDTable"], options["sessionIDLength"])
+    elif "sessionIDLength" in options:
+        raise XrayError("sessionIDTable is required when sessionIDLength is set")
+
+    if "headers" in options:
+        headers = valid_xhttp_headers(options["headers"])
+        if headers:
+            options["headers"] = headers
+        else:
+            options.pop("headers", None)
+    if "downloadSettings" in options:
+        download = valid_xhttp_download_settings(options["downloadSettings"])
+        if download:
+            if mode == "stream-one":
+                raise XrayError('downloadSettings cannot be used with "stream-one" mode')
+            options["downloadSettings"] = download
+        else:
+            options.pop("downloadSettings", None)
+    if "h2Params" in options:
+        h2_params = valid_xhttp_json_object(options["h2Params"], "h2Params")
+        if h2_params:
+            options["h2Params"] = h2_params
+        else:
+            options.pop("h2Params", None)
+
+    xmux = options.get("xmux")
+    if isinstance(xmux, dict):
+        clean_xmux: dict[str, Any] = {}
+        for key, value in xmux.items():
+            if value in (None, ""):
+                continue
+            if key == "hKeepAlivePeriod":
+                clean_xmux[key] = int(value)
+                continue
+            if key not in XHTTP_XMUX_KEYS:
+                continue
+            minimum = 1
+            result = valid_xhttp_range(value, key, minimum=minimum, maximum=2_147_483_647)
+            if result:
+                clean_xmux[key] = result
+        if clean_xmux.get("maxConnections") and clean_xmux.get("maxConcurrency"):
+            raise XrayError("maxConnections and maxConcurrency cannot be used together")
+        if clean_xmux:
+            options["xmux"] = clean_xmux
+        else:
+            options.pop("xmux", None)
+    return options
+
+
+def xhttp_extra_settings(inbound: "XrayInbound", client: bool = False) -> dict[str, Any]:
+    options = validate_xhttp_options(inbound.xhttp_options, inbound.xhttp_mode or "auto")
+    extra: dict[str, Any] = {}
+    for key in XHTTP_EXTRA_SHARED:
+        if key not in options:
+            continue
+        value = options[key]
+        if key in {"xPaddingKey", "xPaddingHeader", "xPaddingPlacement", "xPaddingMethod"} and not options.get("xPaddingObfsMode"):
+            continue
+        if key == "xPaddingObfsMode" and not value:
+            continue
+        if key == "xPaddingPlacement" and value == "queryInHeader":
+            continue
+        if key == "xPaddingMethod" and value == "repeat-x":
+            continue
+        if key == "sessionIDPlacement" and value == "path":
+            continue
+        if key == "sessionIDKey" and options.get("sessionIDPlacement", "path") == "path":
+            continue
+        if key == "seqPlacement" and value == "path":
+            continue
+        if key == "seqKey" and options.get("seqPlacement", "path") == "path":
+            continue
+        if key == "uplinkHTTPMethod" and value == "POST":
+            continue
+        if key == "uplinkDataPlacement" and value == "auto":
+            continue
+        if key == "uplinkDataKey" and options.get("uplinkDataPlacement", "auto") not in {"header", "cookie"}:
+            continue
+        if key in {"xPaddingBytes", "scMaxEachPostBytes"}:
+            extra[key] = _wire_range(value)
+        else:
+            extra[key] = value
+
+    if client:
+        for key in ("sessionIDTable", "sessionIDLength", "uplinkChunkSize", "scMinPostsIntervalMs"):
+            if key in options and options[key] not in ("", None):
+                extra[key] = _wire_range(options[key]) if key in {"sessionIDLength", "uplinkChunkSize", "scMinPostsIntervalMs"} else options[key]
+        if options.get("noGRPCHeader"):
+            extra["noGRPCHeader"] = True
+        for key in ("headers", "downloadSettings"):
+            if options.get(key):
+                extra[key] = options[key]
+        raw_xmux = options.get("xmux") or {}
+        if raw_xmux:
+            xmux: dict[str, Any] = {
+                "hMaxRequestTimes": "600-900",
+                "hMaxReusableSecs": "1800-3000",
+            }
+            if raw_xmux.get("maxConcurrency") not in (None, ""):
+                xmux["maxConcurrency"] = _wire_range(raw_xmux["maxConcurrency"])
+            else:
+                xmux["maxConnections"] = _wire_range(raw_xmux.get("maxConnections", "3"))
+            for key, value in raw_xmux.items():
+                if value in (None, ""):
+                    continue
+                if key in {"maxConnections", "maxConcurrency", "cMaxReuseTimes", "hMaxRequestTimes", "hMaxReusableSecs"}:
+                    xmux[key] = _wire_range(value)
+                elif key == "hKeepAlivePeriod":
+                    xmux[key] = int(value)
+            extra["xmux"] = xmux
+    else:
+        if options.get("noSSEHeader"):
+            extra["noSSEHeader"] = True
+        for key in ("scMaxBufferedPosts", "scStreamUpServerSecs", "serverMaxHeaderBytes", "h2Params"):
+            if key in options:
+                value = options[key]
+                extra[key] = _wire_range(value) if key == "scStreamUpServerSecs" else value
+    return extra
 
 def valid_alpn(value: object) -> list[str]:
     items = [item.strip() for item in str(value or "").replace(" ", ",").split(",") if item.strip()]
@@ -690,6 +1174,7 @@ class XrayInbound:
     path: str = "/"
     host_header: str = ""
     xhttp_mode: str = "auto"
+    xhttp_options: dict[str, Any] = field(default_factory=dict)
     service_name: str = ""
     multi_mode: bool = False
     dirty: bool = False
@@ -768,9 +1253,15 @@ class XrayInbound:
         if self.network == "grpc":
             stream["grpcSettings"] = {"serviceName": self.service_name or self.tag or "grpc", "multiMode": bool(self.multi_mode)}
         if self.network == "xhttp":
-            settings: dict[str, Any] = {"path": self.path or "/", "mode": self.xhttp_mode or "auto"}
+            mode = self.xhttp_mode or "auto"
+            if mode not in XHTTP_MODES:
+                raise XrayError("the XHTTP mode is not supported")
+            settings: dict[str, Any] = {"path": self.path or "/", "mode": mode}
             if self.host_header:
                 settings["host"] = self.host_header
+            extra = xhttp_extra_settings(self, client=False)
+            if extra:
+                settings["extra"] = extra
             stream["xhttpSettings"] = settings
         if self.security == "reality":
             names: list[str] = []
@@ -837,6 +1328,7 @@ class XrayInbound:
             "path": self.path,
             "host_header": self.host_header,
             "xhttp_mode": self.xhttp_mode,
+            "xhttp_options": normalize_xhttp_options(self.xhttp_options),
             "service_name": self.service_name,
             "multi_mode": bool(self.multi_mode),
             "dirty": bool(self.dirty),
@@ -873,6 +1365,7 @@ class XrayInbound:
             path=str(data.get("path", "/")),
             host_header=str(data.get("host_header", "")),
             xhttp_mode=str(data.get("xhttp_mode", "auto") or "auto"),
+            xhttp_options=normalize_xhttp_options(data.get("xhttp_options")),
             service_name=str(data.get("service_name", "")),
             multi_mode=bool(data.get("multi_mode", False)),
             dirty=bool(data.get("dirty", False)),
@@ -991,9 +1484,15 @@ def client_stream(inbound: XrayInbound) -> dict[str, Any]:
             "multiMode": bool(inbound.multi_mode),
         }
     elif inbound.network == "xhttp":
-        xhttp: dict[str, Any] = {"path": inbound.path or "/", "mode": inbound.xhttp_mode or "auto"}
+        mode = inbound.xhttp_mode or "auto"
+        if mode not in XHTTP_MODES:
+            raise XrayError("the XHTTP mode is not supported")
+        xhttp: dict[str, Any] = {"path": inbound.path or "/", "mode": mode}
         if inbound.host_header:
             xhttp["host"] = inbound.host_header
+        extra = xhttp_extra_settings(inbound, client=True)
+        if extra:
+            xhttp["extra"] = extra
         stream["xhttpSettings"] = xhttp
     if inbound.security == "reality":
         reality: dict[str, Any] = {
@@ -1194,10 +1693,16 @@ def _stream_params(inbound: XrayInbound, params: dict[str, str]) -> None:
         params["serviceName"] = inbound.service_name or inbound.tag or "grpc"
         params["mode"] = "multi" if inbound.multi_mode else "gun"
     if inbound.network == "xhttp":
+        mode = inbound.xhttp_mode or "auto"
+        if mode not in XHTTP_MODES:
+            raise XrayError("the XHTTP mode is not supported")
         params["path"] = inbound.path or "/"
-        params["mode"] = inbound.xhttp_mode or "auto"
+        params["mode"] = mode
         if inbound.host_header:
             params["host"] = inbound.host_header
+        extra = xhttp_extra_settings(inbound, client=True)
+        if extra:
+            params["extra"] = json.dumps(extra, ensure_ascii=False, separators=(",", ":"))
 
 
 def _security_params(inbound: XrayInbound, params: dict[str, str]) -> None:
@@ -1924,8 +2429,8 @@ class XrayState:
                     continue
         return out
 
-    def aggregate_entry(self, address: str = "", extra_links: Any = None, refresh: int = 0) -> dict[str, Any]:
-        bundle = subs.aggregate(self, extra_links, address, self.sub_port)
+    def aggregate_entry(self, address: str = "", extra_links: Any = None, refresh: int = 0, title: str = "") -> dict[str, Any]:
+        bundle = subs.aggregate(self, extra_links, address, self.sub_port, title=title)
         quotas: list[dict[str, int]] = []
         seen: set[str] = set()
         for client in self.only_client():
@@ -1939,8 +2444,8 @@ class XrayState:
         entry["announce"] = self.announce()
         return entry
 
-    def sub_registry(self, address: str = "", extra_links: Any = None) -> dict[str, Any]:
-        bundle = self.aggregate_entry(address, extra_links)
+    def sub_registry(self, address: str = "", extra_links: Any = None, title: str = "") -> dict[str, Any]:
+        bundle = self.aggregate_entry(address, extra_links, title=title)
         return {"port": safe_port(self.sub_port), "sub_id_len": SUB_SEGMENT_LEN, "entries": {bundle["path"].split("/")[1]: bundle}}
 
     def to_config(self) -> str:

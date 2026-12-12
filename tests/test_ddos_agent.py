@@ -62,7 +62,7 @@ def bench(tmp_path: Path):
                 "#!/bin/sh",
                 'printf "%s\\n" "$*" >> "$STUB_LOG"',
                 'case "$1" in',
-                '  list) if [ -s "$STUB_LOADED" ]; then cat "$STUB_LOADED"; exit 0; fi; echo "nft: no such file" >&2; exit 1 ;;',
+                '  list) if [ "$2" = tables ]; then if [ -s "$STUB_LOADED" ]; then echo "table inet obhod_ddos"; fi; exit 0; fi; if [ -s "$STUB_LOADED" ]; then sed -n "/^table inet obhod_ddos/,\\$p" "$STUB_LOADED"; exit 0; fi; echo "nft: no such file" >&2; exit 1 ;;',
                 '  -c) exit "${STUB_CHECK:-0}" ;;',
                 '  -f) if [ -f "$STUB_FAIL" ]; then echo "syntax error" >&2; exit 1; fi; cp "$2" "$STUB_LOADED"; exit 0 ;;',
                 "  delete) exit 0 ;;",
@@ -164,7 +164,7 @@ def test_install_writes_and_loads(bench) -> None:
 def test_the_unit_and_the_sysctl_file_are_written(bench) -> None:
     bench.run("install")
     unit = (bench.root / "obhod-ddos.service").read_text(encoding="utf-8")
-    assert "ExecStart=" in unit and "delete table inet obhod_ddos" in unit
+    assert "ExecStart=" in unit and "restore" in unit and "ExecStop=" not in unit
     assert "RemainAfterExit=yes" in unit
     knobs = (bench.root / "99-obhod-ddos.conf").read_text(encoding="utf-8")
     assert "net.ipv4.tcp_syncookies = 1" in knobs
@@ -275,7 +275,7 @@ def test_missing_nft_is_reported_not_hidden(bench) -> None:
     payload = bench.run("install", "--nft=/nonexistent/nft")
     assert payload["ok"] is False
     assert payload["code"] == "no_nft"
-    assert (bench.root / "ddos.nft").is_file()
+    assert not (bench.root / "ddos.nft").exists()
 
 
 def test_the_render_command_shows_both_files(bench) -> None:
@@ -348,4 +348,41 @@ def test_ddos_rules_exempt_installed_freeturn_port(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr("builtins.open", fake_open, raising=False)
     rules = module.rules_text(module.policy_from({}, {}), {})
     assert "udp dport 56696 accept" in rules
-    assert rules.index("udp dport 56696 accept") < rules.index("ct state invalid counter drop")
+    assert rules.index("udp dport 56696 accept") > rules.index("ip saddr @rkn_v4 counter drop")
+
+
+def test_protocol_matches_bot_transport(bench) -> None:
+    from BOT.xrayrpc import parse_response
+
+    response = parse_response(json.dumps(bench.run("status")))
+    assert response.result == "ok"
+    bad = parse_response(json.dumps(bench.run("unknown")))
+    assert bad.result == "err"
+    assert bad.code == "bad_command"
+
+
+def test_atomic_replacement_keeps_loaded_rules_on_failure(bench) -> None:
+    assert bench.run("install")["ok"]
+    before = bench.loaded.read_bytes()
+    bench.fail.touch()
+    assert not bench.run("install", "--ports=9999")["ok"]
+    assert bench.loaded.read_bytes() == before
+    commands = bench.log.read_text()
+    assert "delete table inet obhod_ddos" not in commands
+
+
+def test_partial_sync_preserves_previous_subnets(bench) -> None:
+    module = bench.module
+    flags = module.parse_flags(bench.argv())
+    module.write_atomic(module.rkn_path(flags), json.dumps({"v4": ["5.143.224.0/24"], "v6": []}))
+    flags.update({"rkn_zhex": __import__("BOT.antiddos", fromlist=["encode_rkn_zhex"]).encode_rkn_zhex(["37.9.13.0/24"], []), "preserve_existing": "1"})
+    module.rkn_sync(flags)
+    stored = module.read_json(module.rkn_path(flags))
+    assert "5.143.224.0/24" in stored["v4"]
+    assert "37.9.13.0/24" in stored["v4"]
+
+
+def test_missing_live_table_is_not_active(bench) -> None:
+    result = bench.run("status")
+    assert result["data"]["rkn_enabled"] is False
+    assert result["data"]["rkn_v4_count"] == 0
