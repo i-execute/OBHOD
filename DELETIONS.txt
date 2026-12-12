@@ -1,0 +1,3 @@
+Deletions relative to source HEAD ff9291e; remove these from the target worktree when synchronizing this snapshot:
+BOT/chebur.py
+tests/test_chebur.py

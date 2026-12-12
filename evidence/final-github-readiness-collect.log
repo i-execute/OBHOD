@@ -1,0 +1,20 @@
+tests/test_scripts.py: 24
+tests/test_security.py: 79
+tests/test_serverless.py: 11
+tests/test_setup.py: 21
+tests/test_source.py: 11
+tests/test_store.py: 14
+tests/test_subs.py: 53
+tests/test_subserver.py: 12
+tests/test_traffic.py: 40
+tests/test_ui.py: 20
+tests/test_ui_keys_round14.py: 14
+tests/test_update.py: 56
+tests/test_vkcalls.py: 20
+tests/test_wal_recovery.py: 15
+tests/test_watchdog.py: 17
+tests/test_xray.py: 37
+tests/test_xray_dpi.py: 9
+tests/test_xrayrpc.py: 48
+tests/test_xscreens.py: 38
+
