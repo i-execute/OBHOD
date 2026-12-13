@@ -135,26 +135,17 @@ def xhttp_input_from_context(context: object) -> tuple[int, str]:
 
 
 FLOWS = ("", "xtls-rprx-vision")
-FINGERPRINTS = (
-    "firefox",
-    "edge",
-    "chrome",
-    "safari",
-    "ios",
-    "android",
-    "360",
-    "qq",
-    "random",
-    "randomized",
-)
-DEFAULT_FINGERPRINT = "firefox"
-MASS_FINGERPRINTS = ("chrome",)
-SYNTHETIC_FINGERPRINTS = ("randomized",)
+FINGERPRINTS = ("chrome", "firefox", "safari")
+LEGACY_FINGERPRINTS = ("edge", "ios", "android", "360", "qq")
+DEFAULT_FINGERPRINT = "chrome"
+LEGACY_DEFAULT_FINGERPRINT = "firefox"
+MASS_FINGERPRINTS: tuple[str, ...] = ()
+SYNTHETIC_FINGERPRINTS: tuple[str, ...] = ()
 MUX_CONCURRENCY = 8
 VISION_FLOW = "xtls-rprx-vision"
 VLESS_HANDSHAKE = "mlkem768x25519plus"
-DEFAULT_DEST = "dl.google.com:443"
-DEFAULT_SNI = "dl.google.com"
+DEFAULT_DEST = ""
+DEFAULT_SNI = ""
 DEFAULT_TAG_PREFIX = "in"
 PADDING_RE = re.compile(r"^[0-9]+-[0-9]+-[0-9]+$")
 TICKET_RE = re.compile(r"^([0-9]+s|[0-9]+-[0-9]+s)$")
@@ -340,6 +331,8 @@ DEFAULT_SSH_MAXRETRY = 3
 DEFAULT_IGNOREIP = "127.0.0.1/8 ::1"
 DEFAULT_ERROR_LOG = "/var/log/xray/error.log"
 DEFAULT_METRICS = "127.0.0.1:11111"
+INBOUND_ACCESS_LOG_GLOB = "/var/log/obhod/xray/inbound-*/access.log"
+MASK_ADDRESSES = ("", "quarter", "half")
 
 P = 2 ** 255 - 19
 A24 = 121665
@@ -430,6 +423,10 @@ def gen_uuid() -> str:
 def gen_short_id(length: int = 8) -> str:
     length = max(2, min(16, int(length)))
     return secrets.token_hex((length + 1) // 2)[:length]
+
+
+def gen_spider_x() -> str:
+    return "/" + secrets.token_urlsafe(12).rstrip("=")
 
 
 def gen_sub_segment(length: int = SUB_SEGMENT_LEN) -> str:
@@ -905,6 +902,18 @@ def valid_cert_path(value: object, label: str = "the certificate path") -> str:
     return text
 
 
+def valid_access_log(value: object) -> str:
+    text = str(value or "").strip()
+    if text.lower() == "none":
+        return "none"
+    if not text:
+        return DEFAULT_ACCESS_LOG
+    blocked = ("/proc", "/sys", "/dev")
+    if not FILE_RE.match(text) or ".." in text.split("/") or text.startswith(blocked):
+        raise XrayError("the access log path must be a simple absolute path or none")
+    return text
+
+
 def valid_dest(value: object) -> str:
     text = str(value or "").strip()
     if not text:
@@ -925,6 +934,26 @@ def valid_dest(value: object) -> str:
     except ValueError:
         host = valid_host_name(host, "the destination host")
     return "%s:%d" % (host, int(port))
+
+
+
+
+def validate_reality_fields(inbound: "XrayInbound") -> None:
+    if inbound.security != "reality":
+        return
+    if not str(inbound.dest or "").strip():
+        raise XrayError("a REALITY target must be set and probed before applying this inbound")
+    if not str(inbound.sni or "").strip():
+        raise XrayError("a REALITY SNI must be set and probed before applying this inbound")
+    valid_dest(inbound.dest)
+    valid_host_name(inbound.sni, "the REALITY SNI")
+
+
+def client_fingerprint(inbound: "XrayInbound", client: "XrayClient | None" = None) -> str:
+    candidate = str((client.fingerprint if client else "") or inbound.fingerprint or "").strip().lower()
+    if candidate in FINGERPRINTS or candidate in LEGACY_FINGERPRINTS:
+        return candidate
+    return DEFAULT_FINGERPRINT
 
 
 def sanitize_remark(value: object, limit: int = 40) -> str:
@@ -987,6 +1016,7 @@ class VlessEncryption:
     private_key: str = ""
     public_key: str = ""
     auth: str = ""
+    client_mode: str = "1rtt"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -996,6 +1026,7 @@ class VlessEncryption:
             "private_key": self.private_key,
             "public_key": self.public_key,
             "auth": self.auth_kind(),
+            "client_mode": self.client_mode,
         }
 
     @staticmethod
@@ -1008,6 +1039,7 @@ class VlessEncryption:
             private_key=str(data.get("private_key", "") or ""),
             public_key=str(data.get("public_key", "") or ""),
             auth=str(data.get("auth", "") or ""),
+            client_mode=str(data.get("client_mode", "0rtt") or "0rtt"),
         )
 
     def generate(self) -> "VlessEncryption":
@@ -1063,7 +1095,8 @@ class VlessEncryption:
         parts.append(self.private_key)
         return ".".join(item for item in parts if item)
 
-    def encryption(self, mode: str = "0rtt") -> str:
+    def encryption(self, mode: str | None = None) -> str:
+        mode = str(mode or self.client_mode or "1rtt")
         if mode not in VLESS_CLIENT_MODES:
             raise XrayError("the client encryption mode must be 0rtt or 1rtt")
         parts = [VLESS_HANDSHAKE, self.mode, mode]
@@ -1085,6 +1118,9 @@ class XrayClient:
     comment: str = ""
     sub_id: str = ""
     sub_key: str = ""
+    short_id: str = ""
+    spider_x: str = ""
+    fingerprint: str = ""
 
     def ensure_subscription(self) -> tuple[str, str]:
         if not self.sub_id:
@@ -1110,6 +1146,9 @@ class XrayClient:
             "comment": self.comment,
             "sub_id": self.sub_id,
             "sub_key": self.sub_key,
+            "short_id": self.short_id,
+            "spider_x": self.spider_x,
+            "fingerprint": self.fingerprint,
         }
 
     @staticmethod
@@ -1126,6 +1165,9 @@ class XrayClient:
             comment=str(data.get("comment", "")),
             sub_id=str(data.get("sub_id", "") or ""),
             sub_key=str(data.get("sub_key", "") or ""),
+            short_id=str(data.get("short_id", "") or ""),
+            spider_x=str(data.get("spider_x", "") or ""),
+            fingerprint=str(data.get("fingerprint", "") or ""),
         )
 
     def entry(self) -> dict[str, Any]:
@@ -1156,10 +1198,10 @@ class XrayInbound:
     network: str = "raw"
     security: str = "reality"
     tag: str = ""
-    enable: bool = True
+    enable: bool = False
     clients: list[XrayClient] = field(default_factory=list)
-    dest: str = DEFAULT_DEST
-    sni: str = DEFAULT_SNI
+    dest: str = ""
+    sni: str = ""
     short_ids: list[str] = field(default_factory=list)
     spider_x: str = ""
     fingerprint: str = DEFAULT_FINGERPRINT
@@ -1199,16 +1241,50 @@ class XrayInbound:
             return base + "-" + group if group else base
         return base + ("-" + group if group else "")
 
+    def effective_short_ids(self) -> list[str]:
+        values = [valid_short_id(item) for item in self.short_ids if str(item or "").strip()]
+        clients = self.clients if self.clients else [self.ensure_credential()]
+        for client in clients:
+            short_id = str(client.short_id or "").strip()
+            if short_id:
+                checked_id = valid_short_id(short_id)
+                if checked_id not in values:
+                    values.append(checked_id)
+        return values or [""]
+
+    def new_client_short_id(self) -> str:
+        used = {str(item or "").strip().lower() for item in self.short_ids}
+        used.update(str(client.short_id or "").strip().lower() for client in self.clients)
+        for _ in range(128):
+            candidate = gen_short_id()
+            if candidate not in used:
+                return candidate
+        raise XrayError("could not generate a unique REALITY short id")
+
     def ensure_credential(self) -> XrayClient:
         wanted_flow = "xtls-rprx-vision" if (self.security in {"reality", "tls"} and self.network == "raw") else ""
         if self.clients:
             first = self.clients[0]
             if not first.ident:
                 first.ident = gen_uuid()
+            for client in self.clients:
+                if not client.short_id and not self.short_ids:
+                    client.short_id = self.new_client_short_id()
+            if not first.spider_x:
+                first.spider_x = gen_spider_x()
+            if not first.fingerprint:
+                first.fingerprint = DEFAULT_FINGERPRINT
             if not first.email:
                 first.flow = wanted_flow
             return first
-        cred = XrayClient(email="", ident=gen_uuid(), flow=wanted_flow)
+        cred = XrayClient(
+            email="",
+            ident=gen_uuid(),
+            flow=wanted_flow,
+            short_id=self.new_client_short_id(),
+            spider_x=gen_spider_x(),
+            fingerprint=DEFAULT_FINGERPRINT,
+        )
         self.clients = [cred]
         return cred
 
@@ -1218,7 +1294,7 @@ class XrayInbound:
             self.clients = []
         if self.client(name) is not None:
             raise XrayError("a client with this name already exists")
-        client = XrayClient(email=name, ident=gen_uuid())
+        client = XrayClient(email=name, ident=gen_uuid(), short_id=self.new_client_short_id(), spider_x=gen_spider_x(), fingerprint=DEFAULT_FINGERPRINT)
         if self.security in {"reality", "tls"} and self.network == "raw":
             client.flow = "xtls-rprx-vision"
         client.ensure_subscription()
@@ -1236,12 +1312,29 @@ class XrayInbound:
     def post_quantum(self) -> bool:
         return bool(self.encryption.private_key and self.encryption.public_key)
 
+    def effective_flow(self, client: XrayClient) -> str:
+        flow = str(client.flow or "").strip()
+        if flow not in FLOWS:
+            return ""
+        if flow == VISION_FLOW and (self.network != "raw" or self.security not in {"reality", "tls"}):
+            return ""
+        return flow
+
     def settings(self) -> dict[str, Any]:
         if not self.post_quantum():
             raise XrayError("vless encryption needs a generated post quantum key pair")
         creds = self.clients if self.clients else [self.ensure_credential()]
+        clients: list[dict[str, Any]] = []
+        for client in creds:
+            entry = client.entry()
+            flow = self.effective_flow(client)
+            if flow:
+                entry["flow"] = flow
+            else:
+                entry.pop("flow", None)
+            clients.append(entry)
         return {
-            "clients": [client.entry() for client in creds],
+            "clients": clients,
             "decryption": self.encryption.decryption(),
         }
 
@@ -1265,7 +1358,7 @@ class XrayInbound:
             stream["xhttpSettings"] = settings
         if self.security == "reality":
             names: list[str] = []
-            primary_sni = (self.sni or "").strip() or DEFAULT_SNI
+            primary_sni = (self.sni or "").strip()
             names.append(primary_sni)
             extra_host = (self.host_header or "").strip()
             if extra_host and extra_host not in names and HOST_RE.match(extra_host):
@@ -1276,7 +1369,7 @@ class XrayInbound:
                 "dest": self.dest,
                 "serverNames": names,
                 "privateKey": self.reality_private,
-                "shortIds": self.short_ids or [""],
+                "shortIds": self.effective_short_ids(),
                 "spiderX": self.spider_x or "/",
             }
             if self.mldsa65_seed:
@@ -1290,6 +1383,7 @@ class XrayInbound:
         return stream
 
     def to_json(self) -> dict[str, Any]:
+        validate_reality_fields(self)
         return {
             "tag": self.tag or "%s-%d" % (DEFAULT_TAG_PREFIX, self.port),
             "listen": self.listen,
@@ -1297,7 +1391,7 @@ class XrayInbound:
             "protocol": self.protocol,
             "settings": self.settings(),
             "streamSettings": self.stream(),
-            "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": False},
+            "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": True},
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -1349,11 +1443,11 @@ class XrayInbound:
             tag=str(data.get("tag", "")),
             enable=bool(data.get("enable", True)),
             clients=[XrayClient.from_dict(item) for item in data.get("clients") or [] if isinstance(item, dict)],
-            dest=str(data.get("dest", DEFAULT_DEST)),
-            sni=str(data.get("sni", DEFAULT_SNI)),
+            dest=str(data.get("dest", "") or ""),
+            sni=str(data.get("sni", "") or ""),
             short_ids=[str(item) for item in data.get("short_ids") or []],
             spider_x=str(data.get("spider_x", "")),
-            fingerprint=str(data.get("fingerprint", DEFAULT_FINGERPRINT) or DEFAULT_FINGERPRINT),
+            fingerprint=str(data.get("fingerprint", LEGACY_DEFAULT_FINGERPRINT) or LEGACY_DEFAULT_FINGERPRINT),
             mldsa65_seed=str(data.get("mldsa65_seed", "") or ""),
             mldsa65_verify=str(data.get("mldsa65_verify", "") or ""),
             pq_mode=str(data.get("pq_mode", "") or ""),
@@ -1405,10 +1499,10 @@ def new_inbound(
     inbound.encryption = VlessEncryption().generate()
     if security == "reality":
         inbound.reality_private, inbound.reality_public = x25519_keypair()
-        inbound.short_ids = [gen_short_id()]
-        inbound.sni = DEFAULT_SNI
-        inbound.dest = DEFAULT_DEST
-        inbound.spider_x = ""
+        inbound.short_ids = []
+        inbound.spider_x = gen_spider_x()
+        inbound.fingerprint = DEFAULT_FINGERPRINT
+        inbound.enable = False
     if security == "tls":
         inbound.alpn = ["h2", "http/1.1"]
     return inbound
@@ -1473,7 +1567,7 @@ def mux_ignored(flow: str = "") -> bool:
     return (flow or "").strip() == VISION_FLOW
 
 
-def client_stream(inbound: XrayInbound) -> dict[str, Any]:
+def client_stream(inbound: XrayInbound, client: XrayClient | None = None) -> dict[str, Any]:
     network = "tcp" if inbound.network == "raw" else inbound.network
     stream: dict[str, Any] = {"network": network, "security": inbound.security, "sockopt": sockopt_block()}
     if inbound.network == "raw":
@@ -1496,11 +1590,11 @@ def client_stream(inbound: XrayInbound) -> dict[str, Any]:
         stream["xhttpSettings"] = xhttp
     if inbound.security == "reality":
         reality: dict[str, Any] = {
-            "serverName": inbound.sni or DEFAULT_SNI,
-            "fingerprint": inbound.fingerprint or DEFAULT_FINGERPRINT,
+            "serverName": inbound.sni,
+            "fingerprint": client_fingerprint(inbound, client),
             "publicKey": inbound.reality_public,
-            "shortId": (inbound.short_ids or [""])[0],
-            "spiderX": inbound.spider_x or "/",
+            "shortId": client.short_id if client and client.short_id else (inbound.short_ids or [""])[0],
+            "spiderX": (client.spider_x if client and client.spider_x else inbound.spider_x) or "/",
         }
         if inbound.mldsa65_verify:
             reality["mldsa65Verify"] = inbound.mldsa65_verify
@@ -1515,10 +1609,12 @@ def client_stream(inbound: XrayInbound) -> dict[str, Any]:
 
 
 def client_config(inbound: XrayInbound, client: XrayClient, address: str, port: int | None = None) -> dict[str, Any]:
+    validate_reality_fields(inbound)
     if not inbound.post_quantum():
         raise XrayError("the inbound has no post quantum vless key pair")
     remark_head = inbound.remark or inbound.network
     remarks = "%s-%s" % (remark_head, client.email) if client.email else remark_head
+    flow = inbound.effective_flow(client)
     outbound: dict[str, Any] = {
         "protocol": "vless",
         "settings": {
@@ -1529,17 +1625,17 @@ def client_config(inbound: XrayInbound, client: XrayClient, address: str, port: 
                     "users": [
                         {
                             "id": client.ident,
-                            "encryption": inbound.encryption.encryption("0rtt"),
-                            "flow": client.flow if inbound.network == "raw" and inbound.security in {"reality", "tls"} else "",
+                            "encryption": inbound.encryption.encryption(),
+                            "flow": flow,
                         }
                     ],
                 }
             ]
         },
-        "streamSettings": client_stream(inbound),
+        "streamSettings": client_stream(inbound, client),
         "tag": "proxy",
     }
-    mux = mux_block(client.flow) if inbound.network == "raw" else {}
+    mux = mux_block(flow) if inbound.network == "raw" else {}
     if mux:
         outbound["mux"] = mux
     return {
@@ -1575,7 +1671,7 @@ def outbound_block() -> list[dict[str, Any]]:
     ]
 
 
-def log_block(log_level: str = "warning", access: str = DEFAULT_ACCESS_LOG, error: str = DEFAULT_ERROR_LOG, mask: str = "") -> dict[str, Any]:
+def log_block(log_level: str = "warning", access: str = DEFAULT_ACCESS_LOG, error: str = DEFAULT_ERROR_LOG, mask: str = "half") -> dict[str, Any]:
     return {
         "loglevel": str(log_level or "warning"),
         "access": access,
@@ -1599,11 +1695,12 @@ def config_json(
     metrics: str = DEFAULT_METRICS,
     dns_servers: list[str] | None = None,
     levels: tuple[int, ...] = (0,),
+    mask_address: str = "half",
 ) -> dict[str, Any]:
     active = [item for item in inbounds if item.enable]
     servers = [str(item).strip() for item in (dns_servers or []) if str(item).strip()]
     config: dict[str, Any] = {
-        "log": log_block(log_level, access_log, error_log),
+        "log": log_block(log_level, access_log, error_log, mask_address),
         "inbounds": [item.to_json() for item in active],
         "outbounds": outbound_block(),
         "routing": routing_block(API_TAG, DNS_TAG if servers else ""),
@@ -1631,9 +1728,10 @@ def config_text(
     metrics: str = DEFAULT_METRICS,
     dns_servers: list[str] | None = None,
     levels: tuple[int, ...] = (0,),
+    mask_address: str = "half",
 ) -> str:
     return json.dumps(
-        config_json(inbounds, log_level, access_log, error_log, api_enabled, api_port, metrics, dns_servers, levels),
+        config_json(inbounds, log_level, access_log, error_log, api_enabled, api_port, metrics, dns_servers, levels, mask_address),
         ensure_ascii=False,
         indent=2,
         sort_keys=False,
@@ -1651,6 +1749,8 @@ def inbound_daemon_config(
     api_port: int = 0,
     log_level: str = "warning",
     dns_servers: list[str] | None = None,
+    mask_address: str = "half",
+    access_log: str = DEFAULT_ACCESS_LOG,
 ) -> str:
     clean_dir = str(log_dir or "").strip().rstrip("/")
     access_path = f"{clean_dir}/access.log" if clean_dir else ""
@@ -1658,7 +1758,7 @@ def inbound_daemon_config(
     resolved_api = int(api_port) if int(api_port or 0) > 0 else inbound_api_port(inbound.id)
     servers = [str(item).strip() for item in (dns_servers or []) if str(item).strip()]
     config: dict[str, Any] = {
-        "log": log_block(log_level, access_path, error_path),
+        "log": log_block(log_level, access_log or access_path or DEFAULT_ACCESS_LOG, error_path, mask_address),
         "api": api_block(API_TAG),
         "inbounds": [api_inbound(API_TAG, resolved_api), inbound.to_json()],
         "outbounds": outbound_block(),
@@ -1705,15 +1805,16 @@ def _stream_params(inbound: XrayInbound, params: dict[str, str]) -> None:
             params["extra"] = json.dumps(extra, ensure_ascii=False, separators=(",", ":"))
 
 
-def _security_params(inbound: XrayInbound, params: dict[str, str]) -> None:
+def _security_params(inbound: XrayInbound, params: dict[str, str], client: XrayClient | None = None) -> None:
     if inbound.security == "reality":
         params["security"] = "reality"
-        params["sni"] = inbound.sni or DEFAULT_SNI
-        params["fp"] = inbound.fingerprint or DEFAULT_FINGERPRINT
+        params["sni"] = inbound.sni
+        params["fp"] = client_fingerprint(inbound, client)
         params["pbk"] = inbound.reality_public
-        params["sid"] = (inbound.short_ids or [""])[0]
-        if inbound.spider_x:
-            params["spx"] = inbound.spider_x
+        params["sid"] = client.short_id if client and client.short_id else (inbound.short_ids or [""])[0]
+        spider = (client.spider_x if client and client.spider_x else inbound.spider_x)
+        if spider:
+            params["spx"] = spider
         if inbound.mldsa65_verify:
             params["pqv"] = inbound.mldsa65_verify
         return
@@ -1739,14 +1840,16 @@ def _query(params: dict[str, str]) -> str:
 
 
 def vless_link(inbound: XrayInbound, client: XrayClient, address: str, port: int | None = None) -> str:
+    validate_reality_fields(inbound)
     if not inbound.post_quantum():
         raise XrayError("the inbound has no post quantum vless key pair")
     params: dict[str, str] = {}
     _stream_params(inbound, params)
-    _security_params(inbound, params)
-    params["encryption"] = inbound.encryption.encryption("0rtt")
-    if client.flow and inbound.network == "raw" and inbound.security in {"reality", "tls"}:
-        params["flow"] = client.flow
+    _security_params(inbound, params, client)
+    params["encryption"] = inbound.encryption.encryption()
+    flow = inbound.effective_flow(client)
+    if flow:
+        params["flow"] = flow
     host = join_authority(address, port or inbound.port)
     remark = _remark_suffix(inbound, client.email)
     return "vless://%s@%s?%s#%s" % (client.ident, host, _query(params), _remark_url(remark))
@@ -1942,6 +2045,7 @@ class XrayState:
     scan_xver: int = 0
     access_log: str = DEFAULT_ACCESS_LOG
     error_log: str = DEFAULT_ERROR_LOG
+    mask_address: str = "half"
     sub_refresh: int = 12
     traffic: dict[str, dict[str, int]] = field(default_factory=dict)
     sub_support_url: str = ""
@@ -1955,6 +2059,7 @@ class XrayState:
     tunnel_tags: str = ""
     tunnel_approval_url: str = ""
     tunnel_expiry_notified: str = ""
+    tunnel_address: str = ""
     tgcloud_app_id: str = ""
     api_enabled: bool = True
     api_port: int = API_PORT
@@ -1987,6 +2092,7 @@ class XrayState:
             "scan_xver": int(self.scan_xver),
             "access_log": self.access_log,
             "error_log": self.error_log,
+            "mask_address": self.mask_address,
             "sub_refresh": int(self.sub_refresh),
             "traffic": {str(key): {"up": int(value.get("up", 0) or 0), "down": int(value.get("down", 0) or 0)} for key, value in list(self.traffic.items())[:MAX_TRAFFIC]},
             "sub_support_url": self.sub_support_url,
@@ -2000,6 +2106,7 @@ class XrayState:
             "tunnel_tags": normalize_tailscale_tags(self.tunnel_tags),
             "tunnel_approval_url": self.tunnel_approval_url[:200],
             "tunnel_expiry_notified": self.tunnel_expiry_notified[:64],
+            "tunnel_address": str(self.tunnel_address or "")[:64],
             "tgcloud_app_id": str(self.tgcloud_app_id or "")[:20],
             "api_enabled": bool(self.api_enabled),
             "api_port": int(self.api_port),
@@ -2042,6 +2149,11 @@ class XrayState:
             scan_xver=int(data.get("scan_xver", 0) or 0),
             access_log=str(data.get("access_log", DEFAULT_ACCESS_LOG) or DEFAULT_ACCESS_LOG),
             error_log=str(data.get("error_log", DEFAULT_ERROR_LOG) or DEFAULT_ERROR_LOG),
+            mask_address=(
+                str(data.get("mask_address", "" if raw else "half") or "").lower()
+                if str(data.get("mask_address", "" if raw else "half") or "").lower() in MASK_ADDRESSES
+                else ("" if raw else "half")
+            ),
             sub_refresh=int(data.get("sub_refresh", 12) or 12),
             traffic=traffic_map(data.get("traffic")),
             sub_support_url=str(data.get("sub_support_url", "") or "")[:200],
@@ -2055,6 +2167,7 @@ class XrayState:
             tunnel_tags=normalize_tailscale_tags(data.get("tunnel_tags", "")),
             tunnel_approval_url=str(data.get("tunnel_approval_url", "") or "")[:200],
             tunnel_expiry_notified=str(data.get("tunnel_expiry_notified", "") or "")[:64],
+            tunnel_address=str(data.get("tunnel_address", "") or "")[:64],
             tgcloud_app_id=str(data.get("tgcloud_app_id", "") or "")[:20],
             api_enabled=bool(data.get("api_enabled", True)),
             api_port=int(data.get("api_port", API_PORT) or API_PORT),
@@ -2448,17 +2561,36 @@ class XrayState:
         bundle = self.aggregate_entry(address, extra_links, title=title)
         return {"port": safe_port(self.sub_port), "sub_id_len": SUB_SEGMENT_LEN, "entries": {bundle["path"].split("/")[1]: bundle}}
 
+    def effective_access_log(self) -> str:
+        if self.fail2ban_enabled and str(self.access_log or "").lower() == "none":
+            return DEFAULT_ACCESS_LOG
+        return self.access_log
+
+    def effective_mask_address(self) -> str:
+        if self.fail2ban_enabled:
+            return ""
+        return self.mask_address if self.mask_address in MASK_ADDRESSES else "half"
+
+    def fail2ban_logpath(self, *, per_inbound: bool = True) -> str:
+        access = self.effective_access_log()
+        if per_inbound and any(item.enable for item in self.inbounds):
+            if access not in {"", "none", DEFAULT_ACCESS_LOG}:
+                return access
+            return INBOUND_ACCESS_LOG_GLOB
+        return access if access not in {"", "none"} else DEFAULT_ACCESS_LOG
+
     def to_config(self) -> str:
         return config_text(
             self.inbounds,
             self.log_level,
-            self.access_log,
+            self.effective_access_log(),
             self.error_log,
             self.api_enabled,
             self.api_port,
             self.metrics,
             self.dns_servers,
             tuple(sorted({0})),
+            self.effective_mask_address(),
         )
 
 

@@ -97,6 +97,30 @@ def test_the_ports_are_unset_by_default(tmp_path: Path) -> None:
     assert cfg.api_port == 0
 
 
+def test_custom_mtproto_dc_requires_and_loads_host_and_port(tmp_path: Path) -> None:
+    path = tmp_path / "obhod.env"
+    path.write_text(
+        "BOT_TOKEN=123456:ABCDEF\nAPI_ID=12345678\nAPI_HASH=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+        "OBHOD_DC_HOST=149.154.167.50\nOBHOD_DC_PORT=80\n",
+        encoding="utf-8",
+    )
+    cfg = Config.load(path)
+    assert cfg.dc_host == "149.154.167.50"
+    assert cfg.dc_port == 80
+
+
+def test_custom_mtproto_dc_requires_both_values_and_valid_port(tmp_path: Path) -> None:
+    base = "BOT_TOKEN=123456:ABCDEF\nAPI_ID=12345678\nAPI_HASH=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+    path = tmp_path / "obhod.env"
+    for extra in ("OBHOD_DC_PORT=80\n", "OBHOD_DC_HOST=149.154.167.50\n"):
+        path.write_text(base + extra, encoding="utf-8")
+        with pytest.raises(ConfigError, match="must be set together"):
+            Config.load(path)
+    path.write_text(base + "OBHOD_DC_HOST=149.154.167.50\nOBHOD_DC_PORT=70000\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="OBHOD_DC_PORT"):
+        Config.load(path)
+
+
 def test_a_broken_port_stops_the_start(tmp_path: Path) -> None:
     path = tmp_path / "obhod.env"
     path.write_text("BOT_TOKEN=123456:ABCDEF\nAPI_ID=12345678\nAPI_HASH=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nOBHOD_SUB_PORT=70000\n", encoding="utf-8")

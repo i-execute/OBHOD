@@ -10,7 +10,7 @@ import urllib.parse
 import urllib.request
 
 API = "https://api.github.com/repos/%s/releases/latest"
-ALLOWED_HOSTS = ("api.github.com", "github.com")
+API_HOST = "api.github.com"
 TAG_RE = re.compile(r"^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$")
 ANY_TAG_RE = re.compile(r"^v?[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$")
 AGENT = "obhod-releases/1"
@@ -26,12 +26,30 @@ LOCK = threading.Lock()
 def allowed_url(url: str) -> bool:
     try:
         parts = urllib.parse.urlsplit(url)
+        port = parts.port
     except ValueError:
         return False
-    if parts.scheme != "https":
-        return False
-    host = (parts.hostname or "").lower()
-    return host in ALLOWED_HOSTS
+    return (
+        parts.scheme == "https"
+        and (parts.hostname or "").lower() == API_HOST
+        and not parts.username
+        and not parts.password
+        and port in (None, 443)
+    )
+
+
+class GuardedRedirect(urllib.request.HTTPRedirectHandler):
+    max_redirections = 3
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not allowed_url(newurl):
+            raise ValueError("the release metadata redirect is not allowed")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def open_url(request: urllib.request.Request, timeout: float):
+    opener = urllib.request.build_opener(GuardedRedirect)
+    return opener.open(request, timeout=timeout)
 
 
 def decode_payload(body: bytes, headers: object) -> bytes:
@@ -92,7 +110,7 @@ def fetch_raw(repo: str, timeout: float = TIMEOUT, etag: str = "", cached_body: 
         req_headers["If-None-Match"] = etag
     request = urllib.request.Request(url, headers=req_headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_url(request, timeout=timeout) as response:
             geturl = getattr(response, "geturl", None)
             if callable(geturl):
                 final_url = str(geturl() or "")

@@ -171,7 +171,7 @@ def test_custom_sources_require_valid_cidr_entries() -> None:
 def test_source_ui_actions_are_bound_to_url_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
     import hashlib
-    from tests.test_round31 import _make_bot
+    from tests.test_rkn_network_protection import _make_bot
 
     bot = _make_bot(tmp_path)
     sent = []
@@ -497,6 +497,19 @@ def test_log_views_show_latest_events_in_chronological_order(monkeypatch: pytest
     assert m.service_logs({"kind": "v4"})["text"] == "No journal entries"
 
 
+@pytest.mark.parametrize("kind", ["v4", "v6"])
+def test_rkn_logs_treat_journalctl_no_entries_as_empty_but_keep_real_errors(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    m = agent()
+    monkeypatch.setattr(m.shutil, "which", lambda name: "/bin/journalctl")
+    monkeypatch.setattr(m, "run", lambda argv, timeout=60: (1, "-- No entries --\n", ""))
+    assert m.service_logs({"kind": kind})["text"] == "No journal entries"
+
+    monkeypatch.setattr(m, "run", lambda argv, timeout=60: (1, "-- No entries --\n", "permission denied"))
+    with pytest.raises(m.DDosError) as exc:
+        m.service_logs({"kind": kind})
+    assert exc.value.code == "logs_failed"
+
+
 def test_firewall_diagnose_only_uses_read_commands(monkeypatch: pytest.MonkeyPatch) -> None:
     m = agent()
     monkeypatch.setattr(m, "binary", lambda flags, name, fallback: "/bin/" + fallback)
@@ -565,18 +578,19 @@ def test_no_nft_leaves_persisted_rules_unchanged(tmp_path: Path, monkeypatch: py
     assert path.read_text() == "old rules\n"
 
 
-def test_disable_refuses_to_report_success_when_table_might_remain(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_disable_refuses_to_report_success_when_table_might_remain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     m = agent()
+    flags = {"dir": str(tmp_path)}
     monkeypatch.setattr(m, "binary", lambda flags, name, fallback: "/bin/nft")
     monkeypatch.setattr(m, "run", lambda argv, timeout=60: (1, "", "permission denied"))
     with pytest.raises(m.DDosError) as error:
-        m.disable({})
-    assert error.value.code == "disable_failed"
+        m.disable(flags)
+    assert error.value.code == "backup_failed"
     monkeypatch.setattr(m, "run", lambda argv, timeout=60: ((1, "", "No such file") if argv[1] == "delete" else (0, "table ip unrelated\n", "")))
-    assert m.disable({}) == {"disabled": True}
+    assert m.disable(flags) == {"disabled": True}
     monkeypatch.setattr(m, "run", lambda argv, timeout=60: ((1, "", "denied") if argv[1] == "delete" else (0, "table inet obhod_ddos\n", "")))
     with pytest.raises(m.DDosError):
-        m.disable({})
+        m.disable(flags)
 
 
 def test_full_allowlist_fails_without_mutating_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1562,6 +1576,7 @@ def test_post_replace_write_error_restores_previous_file(tmp_path: Path, monkeyp
     elif target_type == "rules":
         monkeypatch.setattr(m, "ssh_safety_entries", lambda flags: [])
         monkeypatch.setattr(m, "nft_checkpoint", lambda *args: "")
+        monkeypatch.setattr(m, "persist_firewall_backup", lambda *args: str(tmp_path / "backup.nft"))
         monkeypatch.setattr(m, "run", lambda argv, timeout=60: ((0, "", "") if argv[1:2] == ["-c"] else pytest.fail("must not load rules")))
         operation = lambda: m.apply_rules(flags, m.policy_from({}, {}))
     else:
@@ -1611,6 +1626,7 @@ def test_sets_update_restores_saved_file_after_write_error(tmp_path: Path, monke
         return result
     monkeypatch.setattr(m, "write_atomic", fail_once)
     monkeypatch.setattr(m, "nft_checkpoint", lambda *args: "table inet obhod_ddos { set rkn_v4 { } }")
+    monkeypatch.setattr(m, "persist_firewall_backup", lambda *args: str(tmp_path / "backup.nft"))
     monkeypatch.setattr(m, "run", lambda argv, timeout=60: ((0, "", "") if argv[1:2] == ["-c"] else pytest.fail("must not load rules")))
     with pytest.raises(m.DDosError) as exc:
         m.update_rkn_sets(flags, m.policy_from({}, {}), ["5.143.224.0/24"], [])
@@ -1715,7 +1731,7 @@ def test_startup_never_overwrites_a_suspicious_firewall(kind: str, tmp_path: Pat
     import copy
     from types import SimpleNamespace
     import BOT.app as app_mod
-    from tests.test_round31 import _make_bot
+    from tests.test_rkn_network_protection import _make_bot
     bot = _make_bot(tmp_path)
     original = copy.deepcopy(bot.state.ddos)
     policy = antiddos.Policy.from_dict(original)
@@ -1814,7 +1830,7 @@ def test_adopt_policy_confirmation_has_warning_and_button(lang: str) -> None:
 @pytest.mark.parametrize("stale", ["none", "bot", "agent", "pending", "other_action"])
 def test_adopt_policy_checks_both_states_and_preserves_sources(stale: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
-    from tests.test_round31 import _make_bot
+    from tests.test_rkn_network_protection import _make_bot
     from BOT import dbg
     async def exercise() -> None:
         bot = _make_bot(tmp_path)

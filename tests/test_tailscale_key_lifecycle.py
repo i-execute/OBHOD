@@ -29,7 +29,7 @@ def run(coro):
 
 
 def load_agent():
-    spec = importlib.util.spec_from_file_location("xray_agent_r19", XRAY_AGENT_PATH)
+    spec = importlib.util.spec_from_file_location("xray_agent_tailscale", XRAY_AGENT_PATH)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -76,7 +76,7 @@ def test_post_update_notification_is_rich_and_localized_in_all_languages(tmp_pat
             "commit": "829752d",
             "state": "active",
             "branch": "main",
-            "subject": "round19 fix",
+            "subject": "Tailscale access fix",
             "repo": "https://github.com/i-execute/OBHOD",
         }
         bot.update_notice = dict(notice)

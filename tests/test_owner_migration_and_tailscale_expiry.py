@@ -8,7 +8,10 @@ from pathlib import Path
 import threading
 import urllib.request
 
+import pytest
+
 from BOT import ftscreens, screens, subs, xscreens
+from BOT.panel import PanelError
 from BOT.scan import ScanResult
 from BOT.xray import XrayState, new_inbound, tailnet_expiry_stage
 from tests.fakes import make_bot
@@ -59,19 +62,47 @@ def test_legacy_auto_raw_owner_inbound_migrated_once() -> None:
     assert len(reloaded.inbounds) == 2
 
 
-def test_xray_creates_inbounds_without_auto_owner_or_auto_raw(tmp_path: Path) -> None:
+def test_xray_creates_inbounds_without_auto_owner_or_auto_raw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bot = make_bot(tmp_path)
+    with pytest.raises(PanelError, match="select and successfully probe"):
+        asyncio.run(bot.xray.create_quick(1, 0, "reality", "xhttp"))
+    assert bot.state.xray.inbounds == []
+
+    async def fresh_probe(host: str, port: int = 443, sni: str = "", **kwargs: object) -> ScanResult:
+        return ScanResult(
+            target=f"{host}:{port}",
+            host=sni or host,
+            ip="93.184.216.34",
+            port=int(port),
+            feasible=True,
+            tls13=True,
+            h2=True,
+            x25519=True,
+            cert_valid=True,
+            cert_chain_valid=True,
+            days_left=90,
+            server_names=[sni or host],
+            cert_chain_bytes=4200,
+            pq_hybrid=True,
+            pq_group="X25519MLKEM768",
+        )
+
+    monkeypatch.setattr("BOT.panel.probe", fresh_probe)
+    bot.xray.picked_dest = "93.184.216.34:443"
+    bot.xray.picked_sni = "example.com"
     asyncio.run(bot.xray.create_quick(1, 0, "reality", "xhttp"))
     assert len(bot.state.xray.inbounds) == 1
     assert [c.email for c in bot.state.xray.inbounds[0].clients] == [""]
+    assert bot.state.xray.inbounds[0].enable is False
 
     bot.xray.draft = {"network": "grpc", "security": "reality", "port": "24443"}
     asyncio.run(bot.xray.create_custom(1, 0))
     assert len(bot.state.xray.inbounds) == 2
     assert [c.email for c in bot.state.xray.inbounds[1].clients] == [""]
+    assert bot.state.xray.inbounds[1].enable is False
 
     pick = ScanResult(
-        target="dl.google.com",
+        target="dl.google.com:443",
         host="dl.google.com",
         ip="142.250.74.142",
         port=443,
@@ -87,13 +118,17 @@ def test_xray_creates_inbounds_without_auto_owner_or_auto_raw(tmp_path: Path) ->
         server_names=["dl.google.com"],
         latency_ms=12,
     )
+    bot.xray.wiz_network = "xhttp"
     bot.xray.results = [pick]
-    asyncio.run(bot.xray.scan_action(1, 0, "create", "0"))
-    assert all(c.email == "" for c in bot.state.xray.inbounds[-1].clients)
+    asyncio.run(bot.xray.wizard_action(1, 0, "pick", "0"))
+    asyncio.run(bot.xray.wizard_action(1, 0, "make", "reality"))
+    assert len(bot.state.xray.inbounds) == 3
+    assert all([client.email for client in inbound.clients] == [""] for inbound in bot.state.xray.inbounds)
+    assert all(inbound.enable is False for inbound in bot.state.xray.inbounds)
 
 
 def test_freeturn_never_auto_creates_owner_but_keeps_existing_owner(tmp_path: Path, monkeypatch, capsys) -> None:
-    ft = load_agent("ft_agent_r27", "Storage/remote/freeturn_agent.py")
+    ft = load_agent("ft_agent_owner_migration", "Storage/remote/freeturn_agent.py")
     root = tmp_path / "ft_root"
     wg_conf = tmp_path / "ft-wg0.conf"
     root.mkdir(parents=True, exist_ok=True)
@@ -194,7 +229,7 @@ def test_subs_screen_blocks_dummy_links_and_uses_json_endpoint(tmp_path: Path, m
     reg_file = tmp_path / "registry.json"
     reg_file.write_text(json.dumps(registry), encoding="utf-8")
 
-    sub_mod = load_agent("sub_srv_r27", "Storage/remote/sub_server.py")
+    sub_mod = load_agent("subscription_server_routes", "Storage/remote/sub_server.py")
     monkeypatch.setattr(sub_mod, "REGISTRY", str(reg_file))
     sub_mod.CACHE["key"] = None
     sub_mod.CACHE["body"] = None
@@ -227,7 +262,7 @@ def test_update_messages_have_no_empty_paragraphs_and_clean_newlines(tmp_path: P
         view,
         info,
         ["fetch", "compare", "apply", "verify", "restarting"],
-        {"target": "abcdef123456", "subject": "round 27"},
+        {"target": "abcdef123456", "subject": "owner access migration"},
     )
     rich = screens.update_cumulative_screen(view, blocks)
     html = rich.to_html()
@@ -276,7 +311,7 @@ def test_funnel_port_preserved_on_key_rotation_and_switchable_manually(tmp_path:
 
 
 def test_xray_agent_force_reauth_and_turns_off_old_funnel_port(monkeypatch) -> None:
-    agent = load_agent("xr_agent_r27", "Storage/remote/xray_agent.py")
+    agent = load_agent("xray_agent_tailscale_reauth", "Storage/remote/xray_agent.py")
     cmds: list[list[str]] = []
     switched = {"done": False}
 

@@ -32,9 +32,15 @@ SET_RKN_V4 = "rkn_v4"
 SET_RKN_V6 = "rkn_v6"
 SET_ALLOW_V4 = "rkn_allow_v4"
 SET_ALLOW_V6 = "rkn_allow_v6"
+SET_TURN_ALLOW_V4 = "turn_allow_v4"
+SET_TURN_ALLOW_V6 = "turn_allow_v6"
 SET_BAN_V4 = "manual_ban_v4"
 SET_BAN_V6 = "manual_ban_v6"
 DEFAULT_PORTS = (22, 443)
+MODAT_NETWORKS = (
+    ipaddress.ip_network("85.217.140.0/24"),
+    ipaddress.ip_network("85.217.149.0/24"),
+)
 MAX_PORTS = 16
 MAX_SET_SIZE = 1 << 20
 MAX_WINDOW = 3600
@@ -244,8 +250,37 @@ def parse_entries(raw: Any, *, allow_private: bool = False) -> list[str]:
     return out
 
 
+def is_forbidden_exemption(value: object) -> bool:
+    try:
+        network = ipaddress.ip_network(str(value or ""), strict=False)
+    except ValueError:
+        return True
+    return isinstance(network, ipaddress.IPv4Network) and any(network.overlaps(blocked) for blocked in MODAT_NETWORKS)
+
+
+def exempt_entries(entries: Iterable[str] | object) -> list[str]:
+    if isinstance(entries, (list, tuple, set, frozenset)):
+        source: object = list(entries)
+    else:
+        source = entries
+    parsed = parse_entries(source, allow_private=True)
+    out: list[str] = []
+    for item in parsed:
+        if is_forbidden_exemption(item):
+            continue
+        if item not in out:
+            out.append(item)
+    return out[:MAX_CUSTOM_ENTRIES]
+
+
 def entries_csv(entries: Iterable[str], *, allow_private: bool = False) -> str:
-    return ",".join(parse_entries(list(entries), allow_private=allow_private))
+    values = exempt_entries(entries) if allow_private else parse_entries(list(entries), allow_private=False)
+    return ",".join(values)
+
+
+def udp_detector_ports(policy: "Policy") -> list[int]:
+    blocked = set(ports_of(policy.freeturn_ports))
+    return [port for port in policy.ports if int(port) not in blocked]
 
 
 def split_collapsed_entries(
@@ -271,7 +306,7 @@ def split_collapsed_entries(
                 continue
             v6.append(net)
     return (
-        [str(net) for net in ipaddress.collapse_addresses(v4)],
+        [str(net) for net in ipaddress.collapse_addresses(v4) if not is_forbidden_exemption(str(net))],
         [str(net) for net in ipaddress.collapse_addresses(v6)],
     )
 
@@ -303,7 +338,7 @@ def sanitize_rkn_networks(
                 continue
             v6.append(net)
     return (
-        [str(net) for net in ipaddress.collapse_addresses(v4)],
+        [str(net) for net in ipaddress.collapse_addresses(v4) if not is_forbidden_exemption(str(net))],
         [str(net) for net in ipaddress.collapse_addresses(v6)],
     )
 
@@ -522,8 +557,7 @@ def fetch_rkn_subnets(
                     with os.fdopen(fd, "w", encoding="utf-8") as stream:
                         json.dump(cache, stream, ensure_ascii=True, separators=(",", ":"))
                         stream.flush()
-                        os.fsync(stream.fileno())
-                    os.chmod(temp, 0o600)
+                        os.chmod(temp, 0o600)
                     os.replace(temp, cache_file)
                 finally:
                     if os.path.exists(temp):
@@ -565,6 +599,8 @@ class Policy:
     rkn_enabled: bool = True
     rkn_logging: bool = True
     rkn_allow: list[str] = field(default_factory=list)
+    turn_allow: list[str] = field(default_factory=list)
+    freeturn_ports: list[int] = field(default_factory=list)
     rkn_exceptions: list[str] = field(default_factory=list)
     manual_bans: list[str] = field(default_factory=list)
     unbanned: list[str] = field(default_factory=list)
@@ -585,10 +621,12 @@ class Policy:
         self.ports = ports_of(",".join(str(item) for item in self.ports)) or list(DEFAULT_PORTS)
         self.rkn_enabled = bool(self.rkn_enabled)
         self.rkn_logging = bool(self.rkn_logging)
-        self.rkn_allow = parse_entries(self.rkn_allow, allow_private=True)
+        self.rkn_allow = exempt_entries(self.rkn_allow)
+        self.freeturn_ports = ports_of(self.freeturn_ports)
+        self.turn_allow = exempt_entries(self.turn_allow) if self.freeturn_ports else []
         self.rkn_exceptions = parse_rkn_exceptions(self.rkn_exceptions)
         self.manual_bans = parse_entries(self.manual_bans, allow_private=False)
-        self.unbanned = parse_entries(self.unbanned, allow_private=True)[:64]
+        self.unbanned = exempt_entries(self.unbanned)[:64]
         self.custom_sources = parse_source_urls(self.custom_sources)
         known = {url for _, url in RKN_SOURCES} | set(self.custom_sources)
         self.disabled_sources = [url for url in parse_source_urls(self.disabled_sources, MAX_CUSTOM_SOURCES + len(RKN_SOURCES)) if url in known]
@@ -611,6 +649,8 @@ class Policy:
             "rkn_enabled": bool(self.rkn_enabled),
             "rkn_logging": bool(self.rkn_logging),
             "rkn_allow": list(self.rkn_allow),
+            "turn_allow": list(self.turn_allow),
+            "freeturn_ports": list(self.freeturn_ports),
             "rkn_exceptions": list(self.rkn_exceptions),
             "manual_bans": list(self.manual_bans),
             "unbanned": list(self.unbanned),
@@ -618,8 +658,14 @@ class Policy:
             "disabled_sources": list(self.disabled_sources),
         }
 
+    def allow_entries(self) -> list[str]:
+        return exempt_entries(self.rkn_allow)
+
+    def turn_entries(self) -> list[str]:
+        return exempt_entries(self.turn_allow) if self.freeturn_ports else []
+
     def allow_csv(self) -> str:
-        return entries_csv(self.rkn_allow, allow_private=True)
+        return entries_csv(self.allow_entries(), allow_private=True)
 
     def bans_csv(self) -> str:
         return entries_csv(self.manual_bans, allow_private=False)
@@ -649,6 +695,8 @@ class Policy:
             rkn_enabled=_parse_bool(data.get("rkn_enabled"), True),
             rkn_logging=_parse_bool(data.get("rkn_logging"), True),
             rkn_allow=parse_entries(data.get("rkn_allow"), allow_private=True),
+            turn_allow=parse_entries(data.get("turn_allow"), allow_private=True),
+            freeturn_ports=ports_of(data.get("freeturn_ports")),
             rkn_exceptions=parse_rkn_exceptions(data.get("rkn_exceptions")),
             manual_bans=parse_entries(data.get("manual_bans"), allow_private=False),
             unbanned=parse_entries(data.get("unbanned"), allow_private=True)[:64],
@@ -663,7 +711,7 @@ def firewall_policy_differs(left: Policy, right: Policy) -> bool:
     for key in ("custom_sources", "disabled_sources"):
         a.pop(key, None)
         b.pop(key, None)
-    for key in ("ports", "rkn_allow", "rkn_exceptions", "manual_bans", "unbanned"):
+    for key in ("ports", "rkn_allow", "turn_allow", "freeturn_ports", "rkn_exceptions", "manual_bans", "unbanned"):
         a[key] = sorted(a[key])
         b[key] = sorted(b[key])
     return a != b
@@ -682,7 +730,7 @@ def parse_rkn_exceptions(raw):
         except ValueError:
             continue
         proto = parts[1].lower()
-        if address.is_unspecified or address.is_multicast or proto not in ("tcp", "udp") or not 1 <= port <= 65535:
+        if address.is_unspecified or address.is_multicast or is_forbidden_exemption(str(address)) or proto not in ("tcp", "udp") or not 1 <= port <= 65535:
             continue
         entry = "%s %s %d" % (address, proto, port)
         if entry not in out:
@@ -692,9 +740,9 @@ def parse_rkn_exceptions(raw):
     return out
 
 
-def ports_set(policy: Policy) -> str:
-    ports = policy.ports or list(DEFAULT_PORTS)
-    return "{ " + ", ".join(str(item) for item in ports) + " }"
+def ports_set(policy: Policy, ports: Iterable[int] | None = None) -> str:
+    values = list(ports if ports is not None else (policy.ports or list(DEFAULT_PORTS)))
+    return "{ " + ", ".join(str(int(item)) for item in values) + " }"
 
 
 def _render_interval_set(name: str, family_type: str, elements: list[str]) -> list[str]:
@@ -722,8 +770,10 @@ def nft_table(
     rkn_v6: Iterable[str] | None = None,
 ) -> str:
     policy = policy.normalise()
-    allow_v4, allow_v6 = split_collapsed_entries(policy.rkn_allow, allow_private=True)
+    allow_v4, allow_v6 = split_collapsed_entries(policy.allow_entries(), allow_private=True)
+    turn_v4, turn_v6 = split_collapsed_entries(policy.turn_entries(), allow_private=True)
     ban_v4, ban_v6 = split_collapsed_entries(policy.manual_bans, allow_private=False)
+    freeturn_ports = ports_of(policy.freeturn_ports)
     active_rkn_v4: list[str] = []
     active_rkn_v6: list[str] = []
     if policy.rkn_enabled:
@@ -735,6 +785,8 @@ def nft_table(
     lines = ["table inet %s {" % TABLE]
     lines.extend(_render_interval_set(SET_ALLOW_V4, "ipv4_addr", allow_v4))
     lines.extend(_render_interval_set(SET_ALLOW_V6, "ipv6_addr", allow_v6))
+    lines.extend(_render_interval_set(SET_TURN_ALLOW_V4, "ipv4_addr", turn_v4))
+    lines.extend(_render_interval_set(SET_TURN_ALLOW_V6, "ipv6_addr", turn_v6))
     lines.extend(_render_interval_set(SET_BAN_V4, "ipv4_addr", ban_v4))
     lines.extend(_render_interval_set(SET_BAN_V6, "ipv6_addr", ban_v6))
     lines.extend(_render_interval_set(SET_RKN_V4, "ipv4_addr", active_rkn_v4))
@@ -764,19 +816,27 @@ def nft_table(
             "    type filter hook input priority -10; policy accept;",
             '    iifname "lo" accept',
             "    ip6 hoplimit 255 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept",
-            "    ct state invalid counter drop",
-            "    tcp flags & (fin|syn|rst|ack) == 0x0 counter drop",
-            "    tcp flags & (fin|syn|psh|rst|ack|urg) == (fin|syn|psh|urg) counter drop",
         ]
     )
     if allow_v4:
         lines.append("    ip saddr @%s accept" % SET_ALLOW_V4)
     if allow_v6:
         lines.append("    ip6 saddr @%s accept" % SET_ALLOW_V6)
+    lines.extend(
+        [
+            "    ct state invalid counter drop",
+            "    tcp flags & (fin|syn|rst|ack) == 0x0 counter drop",
+            "    tcp flags & (fin|syn|psh|rst|ack|urg) == (fin|syn|psh|urg) counter drop",
+        ]
+    )
     if ban_v4:
         lines.append("    ip saddr @%s counter drop" % SET_BAN_V4)
     if ban_v6:
         lines.append("    ip6 saddr @%s counter drop" % SET_BAN_V6)
+    if turn_v4 and freeturn_ports:
+        lines.append("    ip saddr @%s udp dport %s accept" % (SET_TURN_ALLOW_V4, ports_set(policy, freeturn_ports)))
+    if turn_v6 and freeturn_ports:
+        lines.append("    ip6 saddr @%s udp dport %s accept" % (SET_TURN_ALLOW_V6, ports_set(policy, freeturn_ports)))
     if exceptions and (active_rkn_v4 or active_rkn_v6):
         lines.append("    jump rkn_check")
     if active_rkn_v4 and not exceptions:
@@ -789,17 +849,28 @@ def nft_table(
         if policy.rkn_logging:
             lines.append('    ip6 saddr @%s limit rate 10/minute burst 5 packets log prefix "OBHOD-RKN-v6: " level warn' % SET_RKN_V6)
         lines.append("    ip6 saddr @%s counter drop" % SET_RKN_V6)
+    detector_ports = udp_detector_ports(policy)
+    udp_drop = "    ip saddr @%s counter drop" % SET_UDP
+    if freeturn_ports:
+        udp_drop = "    udp dport != %s ip saddr @%s counter drop" % (ports_set(policy, freeturn_ports), SET_UDP)
     lines.extend(
         [
             "    ip saddr @%s counter drop" % SET_SYN,
             "    ip saddr @%s counter drop" % SET_CONN,
-            "    ip saddr @%s counter drop" % SET_UDP,
+            udp_drop,
             "    ip saddr @%s counter drop" % SET_ICMP,
             "    ip saddr @%s counter drop" % SET_SCAN,
             "    ct state new tcp flags & (fin|syn|rst|ack) == syn update @%s { ip saddr limit rate over %d/second burst %d packets } counter accept"
             % (SET_SYN, policy.syn_rate, policy.syn_burst),
             "    ct state new update @%s { ip saddr limit rate over %d/second burst %d packets }" % (SET_CONN, policy.conn_rate, policy.conn_burst),
-            "    udp dport %s update @%s { ip saddr limit rate over %d/second burst %d packets }" % (ports_set(policy), SET_UDP, policy.udp_rate, policy.udp_burst),
+            *(
+                [
+                    "    udp dport %s update @%s { ip saddr limit rate over %d/second burst %d packets }"
+                    % (ports_set(policy, detector_ports), SET_UDP, policy.udp_rate, policy.udp_burst)
+                ]
+                if detector_ports
+                else []
+            ),
             "    icmp type echo-request update @%s { ip saddr limit rate over %d/second burst %d packets }" % (SET_ICMP, policy.icmp_rate, policy.icmp_burst),
             "    tcp dport != %s tcp flags & (fin|syn|rst|ack) == syn update @%s { ip saddr limit rate over %d/second burst %d packets }"
             % (ports_set(policy), SET_SCAN, SCAN_RATE, SCAN_RATE),
@@ -1015,11 +1086,16 @@ class Status:
                 if addr and addr not in seen:
                     seen.add(addr)
                     records.append(IpRecord(addr, reason, True))
-        for item in [*(self.policy.unbanned or []), *(self.policy.rkn_allow or [])]:
+        for item in [*(self.policy.unbanned or []), *self.policy.allow_entries()]:
             addr = str(item or "").strip()
             if addr and addr not in seen:
                 seen.add(addr)
                 records.append(IpRecord(addr, "unbanned", False))
+        for item in self.policy.turn_entries():
+            addr = str(item or "").strip()
+            if addr and addr not in seen:
+                seen.add(addr)
+                records.append(IpRecord(addr, "turn", False))
         return records
 
     def blocked_count(self) -> int:
@@ -1154,6 +1230,7 @@ class Finding:
 
 def socket_rows(raw: Any) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    seen: set[tuple[int, str, str, str]] = set()
     for item in raw if isinstance(raw, list) else []:
         if not isinstance(item, dict):
             continue
@@ -1161,16 +1238,16 @@ def socket_rows(raw: Any) -> list[dict[str, Any]]:
             port = int(item.get("port", 0) or 0)
         except (TypeError, ValueError):
             continue
-        if not 1 <= port <= 65535:
+        proto = str(item.get("proto", "tcp") or "tcp")[:4].lower()
+        if not 1 <= port <= 65535 or proto not in {"tcp", "udp"}:
             continue
-        rows.append(
-            {
-                "port": port,
-                "proto": str(item.get("proto", "tcp") or "tcp")[:4].lower(),
-                "process": str(item.get("process", "") or "")[:40].lower(),
-                "address": str(item.get("address", "") or "")[:45],
-            }
-        )
+        process = str(item.get("process", "") or "")[:40].lower()
+        address = str(item.get("address", "") or "")[:45]
+        key = (port, proto, process, address)
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append({"port": port, "proto": proto, "process": process, "address": address})
     return rows[:512]
 
 
@@ -1187,13 +1264,14 @@ def listening_from_proc(tcp_text: str, tcp6_text: str = "", owners: dict[int, st
                 continue
             try:
                 port = int(local[1], 16)
-                raw = bytes.fromhex(local[0])[::-1]
+                raw = bytes.fromhex(local[0])
             except ValueError:
                 continue
             if family == 4 and len(raw) == 4:
-                address = ".".join(str(item) for item in raw)
+                address = ".".join(str(item) for item in raw[::-1])
             elif family == 6 and len(raw) == 16:
-                address = ipaddress.IPv6Address(raw).compressed
+                network_order = b"".join(raw[index : index + 4][::-1] for index in range(0, 16, 4))
+                address = ipaddress.IPv6Address(network_order).compressed
             else:
                 continue
             inode = parts[9]
@@ -1219,8 +1297,9 @@ DECOYS = (21, 23, 2121, 2323, 2222, 3389)
 API_PORTS = (10085, 10086, 10087)
 
 
-def exposure(raw: Any, allow: list[int] | None = None) -> list[Finding]:
+def exposure(raw: Any, allow: list[int] | None = None, freeturn_ports: Iterable[int] | None = None) -> list[Finding]:
     permitted = set(allow or [])
+    peer_ports = set(ports_of(freeturn_ports or ()))
     findings: list[Finding] = []
     for row in socket_rows(raw):
         port = int(row["port"])
@@ -1237,6 +1316,9 @@ def exposure(raw: Any, allow: list[int] | None = None) -> list[Finding]:
             continue
         if port in DATASTORE_PORTS:
             findings.append(Finding("datastore", port, row["proto"], process, address, "bad"))
+            continue
+        if port in peer_ports and row["proto"] == "udp":
+            findings.append(Finding("freeturn_peer", port, row["proto"], process, address, "info"))
             continue
         if port in permitted:
             continue
@@ -1270,7 +1352,7 @@ def exposure_rows(findings: list[Finding]) -> list[tuple[str, str, str]]:
 
 def exposure_hint(findings: list[Finding]) -> str:
     codes = {item.code for item in findings}
-    for code in ("core_api", "datastore", "panel", "risky", "proxy", "unexpected"):
+    for code in ("core_api", "datastore", "panel", "risky", "proxy", "unexpected", "freeturn_peer"):
         if code in codes:
             return code
     return ""

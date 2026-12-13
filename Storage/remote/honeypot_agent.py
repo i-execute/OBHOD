@@ -1,7 +1,9 @@
+import base64
 import errno
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import random
 import re
@@ -14,18 +16,24 @@ import threading
 import time
 
 PROTO = 3
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 SERVE = "serve"
+SERVICE = "obhod-honeypot.service"
 DEFAULT_PORTS = (2222, 2323, 2121, 8081, 6379)
 DEFAULT_READ = 8192
 DEFAULT_MAX_CONN = 64
 DEFAULT_PER_IP = 2
 DEFAULT_IDLE = 20.0
 DEFAULT_GREET = 0.35
+MAX_PORTS = 12
+MAX_AGENT_BYTES = 512 * 1024
+MAX_TAIL_BYTES = 512 * 1024
 UNIT_DIR = "/etc/systemd/system"
-UNIT = os.path.join(UNIT_DIR, "obhod-honeypot.service")
+UNIT = os.path.join(UNIT_DIR, SERVICE)
 CONF_DIR = "/etc/obhod"
 CONF = os.path.join(CONF_DIR, "honeypot.json")
+LIB_DIR = "/usr/local/lib/obhod"
+AGENT_FILE = os.path.join(LIB_DIR, "honeypot_agent.py")
 STATE_DIR = "/var/lib/obhod-honeypot"
 LOG_PATH = "/var/log/obhod/honeypot.log"
 PROFILE_PORTS = {
@@ -42,8 +50,10 @@ PROFILE_PORTS = {
     8081: "http",
     6379: "redis",
 }
+PROFILE_NAMES = {"ssh", "ftp", "telnet", "http", "redis", "rdp", "raw"}
 SAFE_TEXT = re.compile(r"[^\x20-\x7e]")
-TOKEN = re.compile(r"^[A-Za-z0-9_.:@/+\[\]-]{0,120}$")
+EVENT_TOKEN = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+FIELD_KEY = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 MAX_LINE = 512
 
 
@@ -67,13 +77,43 @@ def safe_ip(value):
         raise HoneyError("bad_arg", "the address is not valid", "arg") from None
 
 
+def safe_path_under(value, root, label):
+    text = str(value or "")
+    if not text or "\x00" in text or not os.path.isabs(text):
+        raise HoneyError("bad_path", "%s must be an absolute path" % label, "path")
+    base = os.path.realpath(str(root))
+    target = os.path.realpath(os.path.abspath(text))
+    if target == base or not target.startswith(base + os.sep):
+        raise HoneyError("bad_path", "%s must stay below %s" % (label, base), "path")
+    return target
+
+
+def safe_log_path(value):
+    target = safe_path_under(value or LOG_PATH, os.path.dirname(LOG_PATH), "the log path")
+    if target != os.path.realpath(LOG_PATH):
+        raise HoneyError("bad_path", "the honeypot log path is fixed for fail2ban integration", "path")
+    return target
+
+
+def conf_path(override=""):
+    raw = override or os.environ.get("HONEYPOT_CONF", "") or CONF
+    return safe_path_under(raw, os.path.dirname(CONF), "the config path")
+
+
+def agent_file_path():
+    path = safe_path_under(AGENT_FILE, LIB_DIR, "the agent path")
+    if os.path.dirname(path) != os.path.realpath(LIB_DIR):
+        raise HoneyError("bad_path", "the agent path must be directly inside its private directory", "agent")
+    return path
+
+
 def ssh_banner():
     path = "/etc/ssh/sshd_config"
     version = ""
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            for line in handle.read().splitlines()[:200]:
-                token = line.strip()
+            for row in handle.read().splitlines()[:200]:
+                token = row.strip()
                 if token.lower().startswith("versionaddendum"):
                     parts = token.split(None, 1)
                     if len(parts) == 2:
@@ -143,17 +183,16 @@ def kexinit():
     pad = block - ((len(payload) + 5) % block)
     if pad < 4:
         pad += block
-    packet = struct.pack(">I", len(payload) + pad + 1) + bytes([pad]) + bytes(payload) + os.urandom(pad)
-    return packet
+    return struct.pack(">I", len(payload) + pad + 1) + bytes([pad]) + bytes(payload) + os.urandom(pad)
 
 
 def credentials(raw):
     text = raw.decode("utf-8", "replace")
     found = []
-    lines = re.split(r"[\r\n\x00]+", text)
+    rows = re.split(r"[\r\n\x00]+", text)
     user = ""
-    for line in lines[:60]:
-        token = line.strip()
+    for row in rows[:60]:
+        token = row.strip()
         if not token:
             continue
         upper = token.upper()
@@ -178,7 +217,7 @@ def digest(value):
 def profile(port, overrides=None):
     table = overrides if isinstance(overrides, dict) else {}
     chosen = str(table.get(str(int(port)), "") or "").lower()
-    if chosen in {"ssh", "ftp", "telnet", "http", "redis", "rdp", "raw"}:
+    if chosen in PROFILE_NAMES:
         return chosen
     return PROFILE_PORTS.get(int(port), "raw")
 
@@ -191,34 +230,72 @@ def log_ip(value):
 
 
 def line(ip, port, proto, event, **extra):
+    try:
+        number = int(port)
+    except (TypeError, ValueError):
+        number = 0
+    if not 0 <= number <= 65535:
+        number = 0
+    proto_text = str(proto or "").lower()
+    event_text = str(event or "").lower()
     parts = [
         "honeypot",
         "ip=" + log_ip(ip),
-        "port=%d" % int(port),
-        "proto=" + (proto if TOKEN.match(proto) else "raw"),
-        "event=" + (event if TOKEN.match(event) else "probe"),
+        "port=%d" % number,
+        "proto=" + (proto_text if proto_text in PROFILE_NAMES else "raw"),
+        "event=" + (event_text if EVENT_TOKEN.fullmatch(event_text) else "probe"),
     ]
     for key in sorted(extra):
+        name = str(key or "")
         value = extra[key]
-        if value in (None, ""):
+        if name in {"ip", "port", "proto", "event"} or not FIELD_KEY.fullmatch(name) or value in (None, ""):
             continue
-        parts.append("%s=%s" % (key, clean(value)))
+        parts.append("%s=%s" % (name, clean(value)))
     return " ".join(parts)
+
+
+def event_fields(row):
+    parts = str(row or "").split()
+    names = ("ip", "port", "proto", "event")
+    if len(parts) < 5 or parts[0] != "honeypot":
+        return {}
+    fields = {}
+    for index, name in enumerate(names, 1):
+        token = parts[index]
+        prefix = name + "="
+        if not token.startswith(prefix):
+            return {}
+        fields[name] = token[len(prefix) :]
+    for token in parts[5:]:
+        if "=" not in token:
+            return {}
+        key, value = token.split("=", 1)
+        if not FIELD_KEY.fullmatch(key) or key in fields:
+            return {}
+        fields[key] = value
+    try:
+        if log_ip(fields["ip"]) != fields["ip"]:
+            return {}
+        port = int(fields["port"])
+    except (TypeError, ValueError):
+        return {}
+    if not 0 <= port <= 65535 or fields["proto"] not in PROFILE_NAMES or not EVENT_TOKEN.fullmatch(fields["event"]):
+        return {}
+    return fields
 
 
 class Sink:
     def __init__(self, path=LOG_PATH, echo=False):
-        self.path = path
-        self.echo = echo
+        self.path = safe_log_path(path) if path else ""
+        self.echo = bool(echo)
         self.lock = threading.Lock()
         self.rows = []
         self.failed = 0
-        try:
-            folder = os.path.dirname(path)
-            if folder and not os.path.isdir(folder):
-                os.makedirs(folder, exist_ok=True)
-        except OSError:
-            pass
+        if self.path:
+            try:
+                os.makedirs(os.path.dirname(self.path), mode=0o750, exist_ok=True)
+            except OSError:
+                pass
 
     def write(self, row):
         with self.lock:
@@ -229,9 +306,21 @@ class Sink:
                 sys.stdout.write(row + "\n")
                 sys.stdout.flush()
                 return
+            if not self.path:
+                return
             try:
-                with open(self.path, "a", encoding="utf-8") as handle:
-                    handle.write(row + "\n")
+                flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                descriptor = os.open(self.path, flags, 0o600)
+                try:
+                    os.fchmod(descriptor, 0o600)
+                    with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
+                        descriptor = -1
+                        handle.write(row + "\n")
+                finally:
+                    if descriptor >= 0:
+                        os.close(descriptor)
             except OSError:
                 if self.failed < 3:
                     self.failed += 1
@@ -376,6 +465,31 @@ class Handler:
             time.sleep(0.05)
 
 
+def listener(host, port):
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((host, int(port)))
+        sock.listen(16)
+        sock.settimeout(0.5)
+        return sock
+    except OSError:
+        sock.close()
+        raise
+
+
+def port_available(host, port):
+    try:
+        sock = listener(host, port)
+    except OSError:
+        return False
+    try:
+        return True
+    finally:
+        sock.close()
+
+
 class Server:
     def __init__(self, config, sink=None):
         self.config = config
@@ -390,19 +504,23 @@ class Server:
     def bind(self):
         host = str(self.config.get("bind", "0.0.0.0"))
         ports = [int(item) for item in self.config.get("ports", DEFAULT_PORTS)]
+        opened = []
         for port in ports:
-            family = socket.AF_INET6 if ":" in host else socket.AF_INET
-            sock = socket.socket(family, socket.SOCK_STREAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                sock.bind((host, port))
-                sock.listen(16)
-                sock.settimeout(0.5)
+                sock = listener(host, port)
             except OSError as exc:
-                sock.close()
                 self.sink.write(line("127.0.0.1", port, profile(port), "bind_failed", reason=errno.errorcode.get(exc.errno, "error")))
-                continue
-            self.sockets.append((sock, port))
+                for item, _number in opened:
+                    try:
+                        item.close()
+                    except OSError:
+                        pass
+                self.sockets = []
+                raise HoneyError("bind_failed", "port %d could not be bound; refusing a partial decoy" % port, "serve") from None
+            opened.append((sock, int(sock.getsockname()[1])))
+        if not opened:
+            raise HoneyError("bind_failed", "no decoy port could be bound", "serve")
+        self.sockets = opened
 
     def start(self):
         self.bind()
@@ -410,13 +528,16 @@ class Server:
             thread = threading.Thread(target=self.accept, args=(sock, port), daemon=True)
             thread.start()
             self.threads.append(thread)
-        self.sink.write(line("127.0.0.1", self.sockets[0][1] if self.sockets else 0, "raw", "start", ports=len(self.sockets)))
+        self.sink.write(line("127.0.0.1", self.sockets[0][1], "raw", "start", ports=len(self.sockets)))
         return len(self.sockets)
 
     def run(self):
         self.start()
-        while not self.stop.is_set():
-            time.sleep(0.3)
+        try:
+            while not self.stop.is_set():
+                time.sleep(0.3)
+        finally:
+            self.close()
 
     def accept(self, sock, port):
         while not self.stop.is_set():
@@ -461,38 +582,13 @@ def read_text(path, limit=1 << 20):
         return ""
 
 
-def conf_path(override=""):
-    return str(override or os.environ.get("HONEYPOT_CONF", "") or CONF)
-
-
-def read_config(path=""):
-    body = read_text(conf_path(path))
-    if not body:
-        return {"ports": list(DEFAULT_PORTS), "bind": "0.0.0.0", "log": LOG_PATH}
-    try:
-        data = json.loads(body)
-    except json.JSONDecodeError:
-        return {"ports": list(DEFAULT_PORTS), "bind": "0.0.0.0", "log": LOG_PATH}
-    return data if isinstance(data, dict) else {"ports": list(DEFAULT_PORTS)}
-
-
-def write_config(data):
-    target = conf_path()
-    folder = os.path.dirname(target)
-    try:
-        if folder:
-            os.makedirs(folder, exist_ok=True)
-    except OSError:
-        pass
-    with open(target, "w", encoding="utf-8") as handle:
-        json.dump(data, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-    os.chmod(target, 0o600)
-
-
 def parse_ports(raw):
+    if isinstance(raw, (list, tuple)):
+        tokens = [str(item).strip() for item in raw]
+    else:
+        tokens = str(raw or "").replace(" ", "").split(",")
     out = []
-    for token in str(raw or "").replace(" ", "").split(","):
+    for token in tokens:
         if not token:
             continue
         if not token.isdigit():
@@ -500,42 +596,221 @@ def parse_ports(raw):
         port = int(token)
         if not 1 <= port <= 65535:
             raise HoneyError("bad_arg", "the port must be between 1 and 65535", "arg")
-        if port in out:
-            continue
-        out.append(port)
+        if port not in out:
+            out.append(port)
     if not out:
         return list(DEFAULT_PORTS)
-    if len(out) > 12:
+    if len(out) > MAX_PORTS:
         raise HoneyError("bad_arg", "twelve decoy ports are enough", "arg")
     return out
 
 
+def bounded_int(value, default, minimum, maximum, label):
+    if value in (None, ""):
+        return int(default)
+    if isinstance(value, bool) or not re.fullmatch(r"[0-9]+", str(value)):
+        raise HoneyError("bad_arg", "%s must be a whole number" % label, "config")
+    number = int(value)
+    if not minimum <= number <= maximum:
+        raise HoneyError("bad_arg", "%s must be between %d and %d" % (label, minimum, maximum), "config")
+    return number
+
+
+def bounded_float(value, default, minimum, maximum, label):
+    if value in (None, ""):
+        return float(default)
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise HoneyError("bad_arg", "%s must be a number" % label, "config") from None
+    if not math.isfinite(number) or not minimum <= number <= maximum:
+        raise HoneyError("bad_arg", "%s must be between %g and %g" % (label, minimum, maximum), "config")
+    return number
+
+
 def profiles_of(flags, ports):
     forced = str(flags.get("profile", "") or "").lower()
+    if not forced:
+        return {}
+    if forced not in PROFILE_NAMES:
+        raise HoneyError("bad_arg", "the decoy profile is not supported", "config")
+    return {str(int(port)): forced for port in ports}
+
+
+def normalise_profiles(raw, ports):
+    if raw in (None, ""):
+        return {}
+    if not isinstance(raw, dict):
+        raise HoneyError("bad_config", "the profile map is not an object", "config")
     table = {}
-    if forced in {"ssh", "ftp", "telnet", "http", "redis", "rdp", "raw"}:
-        for port in ports:
-            table[str(int(port))] = forced
+    wanted = {int(item) for item in ports}
+    for key, value in raw.items():
+        try:
+            port = int(key)
+        except (TypeError, ValueError):
+            raise HoneyError("bad_config", "the profile map has an invalid port", "config") from None
+        name = str(value or "").lower()
+        if port not in wanted or name not in PROFILE_NAMES:
+            raise HoneyError("bad_config", "the profile map has an invalid entry", "config")
+        table[str(port)] = name
     return table
 
 
-def unit_body(ports):
+def default_config():
+    return {
+        "ports": list(DEFAULT_PORTS),
+        "bind": "0.0.0.0",
+        "log": safe_log_path(LOG_PATH),
+        "max_conn": DEFAULT_MAX_CONN,
+        "per_ip": DEFAULT_PER_IP,
+        "profiles": {},
+        "idle": DEFAULT_IDLE,
+        "greet": DEFAULT_GREET,
+        "limit": DEFAULT_READ,
+    }
+
+
+def normalise_config(raw):
+    if not isinstance(raw, dict):
+        raise HoneyError("bad_config", "the honeypot config is not an object", "config")
+    ports = parse_ports(raw.get("ports", list(DEFAULT_PORTS)))
+    bind = safe_ip(raw.get("bind", "0.0.0.0"))
+    config = {
+        "ports": ports,
+        "bind": bind,
+        "log": safe_log_path(raw.get("log", LOG_PATH)),
+        "max_conn": bounded_int(raw.get("max_conn", DEFAULT_MAX_CONN), DEFAULT_MAX_CONN, 1, 256, "max connections"),
+        "per_ip": bounded_int(raw.get("per_ip", DEFAULT_PER_IP), DEFAULT_PER_IP, 1, 64, "per address connections"),
+        "profiles": normalise_profiles(raw.get("profiles", {}), ports),
+        "idle": bounded_float(raw.get("idle", DEFAULT_IDLE), DEFAULT_IDLE, 0.2, 120.0, "idle timeout"),
+        "greet": bounded_float(raw.get("greet", DEFAULT_GREET), DEFAULT_GREET, 0.0, 5.0, "greeting delay"),
+        "limit": bounded_int(raw.get("limit", DEFAULT_READ), DEFAULT_READ, 256, 65536, "read limit"),
+    }
+    if config["per_ip"] > config["max_conn"]:
+        raise HoneyError("bad_config", "per address connections cannot exceed total connections", "config")
+    return config
+
+
+def read_config(path="", required=False):
+    target = conf_path(path)
+    body = read_text(target)
+    if not body:
+        if required:
+            raise HoneyError("config_missing", "the honeypot config is missing", "config")
+        return default_config()
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        raise HoneyError("bad_config", "the honeypot config is not valid JSON", "config") from None
+    return normalise_config(data)
+
+
+def write_file(path, body, mode=0o600):
+    target = os.path.abspath(path)
+    folder = os.path.dirname(target)
+    if folder:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+    temp = "%s.tmp.%d.%s" % (target, os.getpid(), os.urandom(4).hex())
+    descriptor = -1
+    try:
+        descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            descriptor = -1
+            handle.write(str(body))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp, mode)
+        os.replace(temp, target)
+        os.chmod(target, mode)
+    except OSError as exc:
+        raise HoneyError("write_failed", "could not write %s: %s" % (target, str(exc)[:160]), "write") from None
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+
+
+def write_config(data):
+    target = conf_path()
+    write_file(target, json.dumps(normalise_config(data), indent=2, sort_keys=True) + "\n", 0o600)
+
+
+def agent_source(flags):
+    raw = str(flags.get("agent_b64", "") or "")
+    body = b""
+    if raw:
+        if len(raw) > MAX_AGENT_BYTES * 2:
+            raise HoneyError("bad_agent", "the install payload is too large", "install")
+        try:
+            body = base64.b64decode(raw.encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError):
+            raise HoneyError("bad_agent", "the install payload is not base64", "install") from None
+    else:
+        source = str(globals().get("__file__", "") or "")
+        try:
+            with open(source, "rb") as handle:
+                body = handle.read(MAX_AGENT_BYTES + 1)
+        except OSError:
+            raise HoneyError("agent_missing", "the install command needs the packaged agent payload", "install") from None
+    if not body or len(body) > MAX_AGENT_BYTES:
+        raise HoneyError("bad_agent", "the packaged agent is empty or too large", "install")
+    try:
+        text = body.decode("utf-8")
+        compile(text, AGENT_FILE, "exec")
+    except (UnicodeDecodeError, SyntaxError):
+        raise HoneyError("bad_agent", "the packaged agent is not valid Python", "install") from None
+    if "PROTO" not in text or "def main(" not in text:
+        raise HoneyError("bad_agent", "the packaged agent is incomplete", "install")
+    return text
+
+
+def ensure_agent_dir():
+    target = os.path.abspath(LIB_DIR)
+    try:
+        os.makedirs(target, mode=0o700, exist_ok=True)
+        if os.path.islink(target) or os.path.realpath(target) != target:
+            raise HoneyError("bad_path", "the agent directory is not a real directory", "agent")
+        info = os.stat(target)
+        if not os.path.isdir(target) or info.st_mode & 0o022:
+            raise HoneyError("bad_path", "the agent directory is writable by another account", "agent")
+        if hasattr(os, "geteuid") and os.geteuid() == 0 and info.st_uid != 0:
+            raise HoneyError("bad_path", "the agent directory is not owned by root", "agent")
+        os.chmod(target, 0o700)
+    except OSError as exc:
+        raise HoneyError("write_failed", "could not prepare the agent directory: " + str(exc)[:160], "agent") from None
+
+
+def write_agent(source):
+    ensure_agent_dir()
+    write_file(agent_file_path(), source, 0o700)
+
+
+def unit_body(_ports=None):
     return "\n".join(
         [
             "[Unit]",
             "Description=OBHOD honeypot",
-            "After=network.target",
+            "After=network-online.target",
+            "Wants=network-online.target",
             "",
             "[Service]",
             "Type=simple",
-            "ExecStart=/usr/bin/env python3 " + os.path.abspath(__file__) + " serve",
+            "ExecStart=/usr/bin/env python3 " + agent_file_path() + " serve --config=" + conf_path(),
             "Restart=always",
             "RestartSec=3",
             "User=root",
             "NoNewPrivileges=true",
             "PrivateTmp=true",
+            "PrivateDevices=true",
             "ProtectHome=true",
             "ProtectSystem=strict",
+            "ProtectKernelTunables=true",
+            "ProtectControlGroups=true",
+            "LockPersonality=true",
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
             "ReadWritePaths=" + os.path.dirname(LOG_PATH) + " " + STATE_DIR,
             "MemoryMax=256M",
             "LimitNOFILE=4096",
@@ -559,29 +834,42 @@ def have(tool):
     return False
 
 
-def write_file(path, body, mode=0o644):
-    folder = os.path.dirname(path)
-    if folder and not os.path.isdir(folder):
-        os.makedirs(folder, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(body)
-    os.chmod(path, mode)
+def systemctl(action, timeout=120):
+    argv = ["systemctl", action]
+    if action != "daemon-reload":
+        argv.append(SERVICE)
+    return run(argv, timeout=timeout)
 
 
-def port_open(port, host="127.0.0.1"):
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(0.4)
-    try:
-        return sock.connect_ex((host, int(port))) == 0
-    except OSError:
+def service_active():
+    if not have("systemctl"):
         return False
-    finally:
-        sock.close()
+    try:
+        code, _text = run(["systemctl", "is-active", "--quiet", SERVICE], timeout=30)
+    except subprocess.SubprocessError:
+        return False
+    return code == 0
 
 
 def tail(path, limit=200):
-    text = read_text(path)
-    return [row for row in text.splitlines() if row.strip()][-limit:]
+    target = safe_log_path(path)
+    try:
+        with open(target, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            start = max(0, size - MAX_TAIL_BYTES)
+            handle.seek(start)
+            body = handle.read(MAX_TAIL_BYTES)
+    except OSError:
+        return []
+    if start and b"\n" in body:
+        body = body.split(b"\n", 1)[1]
+    rows = body.decode("utf-8", "replace").splitlines()
+    return [row for row in rows if row.strip()][-max(1, int(limit)) :]
+
+
+def own_rows(path, limit=200):
+    return [row for row in tail(path, limit) if event_fields(row)]
 
 
 def local_address(value):
@@ -596,170 +884,291 @@ def summarise(rows):
     counts = {}
     ips = {}
     for row in rows:
-        parts = row.split()
-        if len(parts) < 4 or parts[0] != "honeypot":
+        fields = event_fields(row)
+        if not fields:
             continue
-        fields = {}
-        for part in parts[1:]:
-            if "=" in part:
-                key, value = part.split("=", 1)
-                fields[key] = value
-        event = fields.get("event", "probe")
+        event = fields["event"]
         counts[event] = counts.get(event, 0) + 1
-        ip = fields.get("ip", "")
-        if ip and not local_address(ip) and event not in {"start", "bind_failed"}:
+        ip = fields["ip"]
+        if not local_address(ip) and event not in {"start", "bind_failed"}:
             ips[ip] = ips.get(ip, 0) + 1
     top = sorted(ips.items(), key=lambda item: (-item[1], item[0]))[:8]
     return {"events": counts, "top": top, "total": sum(counts.values())}
 
 
+def installed_files():
+    try:
+        return os.path.isfile(UNIT) and os.path.isfile(agent_file_path()) and os.path.isfile(conf_path())
+    except HoneyError:
+        return False
+
+
 def status():
-    config = read_config()
-    ports = [int(item) for item in config.get("ports", DEFAULT_PORTS)]
-    rows = tail(config.get("log", LOG_PATH))
+    config_error = ""
+    try:
+        config = read_config()
+    except HoneyError as exc:
+        config = default_config()
+        config_error = exc.message
+    rows = own_rows(config["log"])
+    installed = bool(not config_error and installed_files())
     return {
-        "installed": os.path.isfile(UNIT),
-        "running": any(port_open(port) for port in ports),
-        "ports": ports,
-        "profiles": {str(port): profile(port, config.get("profiles")) for port in ports},
+        "installed": installed,
+        "running": bool(installed and service_active()),
+        "ports": list(config["ports"]),
+        "profiles": {str(port): profile(port, config.get("profiles")) for port in config["ports"]},
         "unit": UNIT,
+        "agent": AGENT_FILE,
         "config": conf_path(),
-        "log": config.get("log", LOG_PATH),
+        "log": config["log"],
         "summary": summarise(rows),
         "recent": rows[-12:],
         "version": VERSION,
+        "config_error": config_error,
     }
+
+
+def install_config(flags):
+    ports = parse_ports(flags.get("ports", ""))
+    raw = {
+        "ports": ports,
+        "bind": flags.get("bind", "0.0.0.0"),
+        "log": LOG_PATH,
+        "max_conn": flags.get("max_conn", DEFAULT_MAX_CONN),
+        "per_ip": flags.get("per_ip", DEFAULT_PER_IP),
+        "profiles": profiles_of(flags, ports),
+        "idle": flags.get("idle", DEFAULT_IDLE),
+        "greet": flags.get("greet", DEFAULT_GREET),
+        "limit": flags.get("limit", DEFAULT_READ),
+    }
+    return normalise_config(raw)
+
+
+def systemctl_ok(action, timeout, stage):
+    code, text = systemctl(action, timeout)
+    if code != 0:
+        message = text[:300] or "systemctl %s failed" % action
+        raise HoneyError("control_failed", message, stage)
 
 
 def install(flags):
-    ports = parse_ports(flags.get("ports", ""))
-    config = {
-        "ports": ports,
-        "bind": str(flags.get("bind", "0.0.0.0")),
-        "log": str(flags.get("log", LOG_PATH)),
-        "max_conn": int(flags.get("max_conn", DEFAULT_MAX_CONN) or DEFAULT_MAX_CONN),
-        "per_ip": int(flags.get("per_ip", DEFAULT_PER_IP) or DEFAULT_PER_IP),
-        "profiles": profiles_of(flags, ports),
-        "idle": float(flags.get("idle", DEFAULT_IDLE) or DEFAULT_IDLE),
-        "greet": float(flags.get("greet", DEFAULT_GREET) or DEFAULT_GREET),
-    }
-    busy = [port for port in ports if port_open(port)]
+    if not have("systemctl"):
+        raise HoneyError("no_systemd", "systemd is required to install the honeypot", "install")
+    config = install_config(flags)
+    source = agent_source(flags)
+    busy = [port for port in config["ports"] if not port_available(config["bind"], port)]
     if busy:
         raise HoneyError("port_busy", "port %d is already in use, refusing to shadow a real service" % busy[0], "install")
-    write_config(config)
     try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-    except OSError:
-        pass
-    write_file(UNIT, unit_body(ports))
-    if have("systemctl"):
-        run(["systemctl", "daemon-reload"], timeout=60)
-        run(["systemctl", "enable", "obhod-honeypot.service"], timeout=60)
-        code, text = run(["systemctl", "restart", "obhod-honeypot.service"], timeout=120)
-        if code != 0:
-            raise HoneyError("start_failed", "the honeypot did not start: " + text[:300], "install")
-    return status()
+        os.makedirs(os.path.dirname(config["log"]), mode=0o750, exist_ok=True)
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise HoneyError("write_failed", "could not prepare the honeypot directories: " + str(exc)[:160], "install") from None
+    write_agent(source)
+    write_config(config)
+    write_file(UNIT, unit_body(config["ports"]), 0o644)
+    systemctl_ok("daemon-reload", 60, "install")
+    systemctl_ok("enable", 60, "install")
+    systemctl_ok("restart", 120, "install")
+    state = status()
+    if not state["running"]:
+        raise HoneyError("start_failed", "the honeypot service is not active after restart", "install")
+    return state
 
 
 def control(action):
+    if action not in {"start", "stop", "restart"}:
+        raise HoneyError("bad_command", "unknown control command", "arg")
     if not have("systemctl"):
         raise HoneyError("no_systemd", "systemd is required to control the honeypot", action)
-    code, text = run(["systemctl", action, "obhod-honeypot.service"], timeout=120)
-    if code != 0 and action != "stop":
-        raise HoneyError("control_failed", text[:300], action)
-    return status()
+    if action != "stop" and not status()["installed"]:
+        raise HoneyError("not_installed", "the honeypot is not installed", action)
+    code, text = systemctl(action, 120)
+    if code != 0 and not (action == "stop" and not os.path.isfile(UNIT)):
+        raise HoneyError("control_failed", text[:300] or "systemctl %s failed" % action, action)
+    state = status()
+    if action != "stop" and not state["running"]:
+        raise HoneyError("start_failed", "the honeypot service is not active after %s" % action, action)
+    return state
 
 
 def remove(_flags=None):
     if have("systemctl"):
-        run(["systemctl", "disable", "obhod-honeypot.service"], timeout=60)
-        run(["systemctl", "stop", "obhod-honeypot.service"], timeout=60)
-    for path in (UNIT, conf_path()):
+        try:
+            systemctl("disable", 60)
+            systemctl("stop", 60)
+        except subprocess.SubprocessError:
+            pass
+    targets = [UNIT]
+    try:
+        targets.extend([agent_file_path(), conf_path()])
+    except HoneyError:
+        pass
+    for path in targets:
         try:
             os.unlink(path)
         except OSError:
             pass
     if have("systemctl"):
-        run(["systemctl", "daemon-reload"], timeout=60)
+        try:
+            systemctl("daemon-reload", 60)
+        except subprocess.SubprocessError:
+            pass
     return status()
 
 
 def events(flags):
-    path = str(flags.get("log", "") or read_config().get("log", LOG_PATH))
-    limit = int(flags.get("limit", 100) or 100)
-    limit = max(1, min(limit, 500))
-    rows = tail(path, limit)
+    raw_limit = flags.get("limit", 100)
+    limit = bounded_int(raw_limit, 100, 1, 500, "event limit")
+    if flags.get("log", ""):
+        path = safe_log_path(flags["log"])
+    else:
+        try:
+            path = read_config().get("log", LOG_PATH)
+        except HoneyError:
+            path = safe_log_path(LOG_PATH)
+    rows = own_rows(path, limit)
     return {"rows": rows, "summary": summarise(rows), "log": path}
 
 
+def selfcheck_profile(flags):
+    forced = str(flags.get("profile", "ssh") or "ssh").lower()
+    if forced not in PROFILE_NAMES:
+        raise HoneyError("bad_arg", "the decoy profile is not supported", "selfcheck")
+    return forced
+
+
 def selfcheck(flags):
-    ports = parse_ports(flags.get("ports", "") or "2222")
-    sink = Sink(echo=True)
-    forced = profiles_of(flags, ports)
-    server = Server({"ports": ports[:1], "bind": "127.0.0.1", "log": "", "greet": 0.0, "idle": 2.0, "profiles": forced}, sink)
-    started = server.start()
-    if not started:
-        raise HoneyError("bind_failed", "no decoy port could be bound", "selfcheck")
-    port = server.sockets[0][1]
-    result = {"port": port, "banner": "", "proto": profile(port, forced), "rows": [], "banned_line": ""}
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    probe.settimeout(3.0)
+    raw_ports = flags.get("ports", "")
+    ports = parse_ports(raw_ports) if raw_ports else [0]
+    chosen = selfcheck_profile(flags)
+    config = {
+        "ports": ports[:1],
+        "bind": "127.0.0.1",
+        "log": "",
+        "greet": 0.0,
+        "idle": 2.0,
+        "limit": DEFAULT_READ,
+        "profiles": {},
+        "max_conn": DEFAULT_MAX_CONN,
+        "per_ip": DEFAULT_PER_IP,
+    }
+    sink = Sink(path="", echo=False)
+    server = Server(config, sink)
     try:
-        probe.connect(("127.0.0.1", port))
-        result["banner"] = probe.recv(200)[:90].decode("ascii", "replace")
-        probe.sendall(b"USER root\r\nPASS hunter2\r\n\r\n")
+        server.start()
+        port = server.sockets[0][1]
+        config["profiles"][str(port)] = chosen
+        result = {"port": port, "banner": "", "proto": chosen, "rows": [], "banned_line": ""}
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.settimeout(3.0)
         try:
-            probe.recv(200)
-        except OSError:
-            pass
-    except OSError as exc:
-        raise HoneyError("selfcheck_failed", str(exc)[:200], "selfcheck") from None
-    finally:
-        probe.close()
+            probe.connect(("127.0.0.1", port))
+            result["banner"] = probe.recv(200)[:90].decode("ascii", "replace")
+            probe.sendall(b"USER root\r\nPASS hunter2\r\n\r\n")
+            try:
+                probe.recv(200)
+            except OSError:
+                pass
+        except OSError as exc:
+            raise HoneyError("selfcheck_failed", str(exc)[:200], "selfcheck") from None
+        finally:
+            probe.close()
         time.sleep(0.3)
+        rows = list(sink.rows)
+        result["rows"] = rows[:6]
+        for row in rows:
+            if " event=auth " in row or " event=probe " in row:
+                result["banned_line"] = row
+                break
+        return result
+    finally:
         server.close()
-    rows = list(sink.rows)
-    result["rows"] = rows[:6]
-    for row in rows:
-        if " event=auth " in row or " event=probe " in row:
-            result["banned_line"] = row
-            break
-    return result
 
 
 def parse_flags(tokens):
     flags = {}
     for token in tokens:
-        if not token.startswith("--"):
-            continue
-        body = token[2:]
-        if "=" in body:
-            key, value = body.split("=", 1)
-            flags[key.replace("-", "_")] = value
-        else:
-            flags[body.replace("-", "_")] = True
+        text = str(token or "")
+        if not text.startswith("--") or "=" not in text:
+            raise HoneyError("bad_arg", "arguments must use --name=value", "arg")
+        key, value = text[2:].split("=", 1)
+        key = key.replace("-", "_")
+        if not FIELD_KEY.fullmatch(key) or key in flags:
+            raise HoneyError("bad_arg", "the argument name is not valid", "arg")
+        flags[key] = value
     return flags
+
+
+COMMAND_FLAGS = {
+    "status": set(),
+    "install": {"ports", "bind", "max_conn", "per_ip", "profile", "idle", "greet", "limit", "agent_b64"},
+    "start": set(),
+    "stop": set(),
+    "restart": set(),
+    "remove": set(),
+    "uninstall": set(),
+    "events": {"limit"},
+    "selfcheck": {"ports", "profile"},
+    SERVE: {"config"},
+}
+
+
+def check_flags(command, flags):
+    unknown = sorted(set(flags) - COMMAND_FLAGS[command])
+    if unknown:
+        raise HoneyError("bad_arg", "the argument is not valid for %s: %s" % (command, unknown[0]), "arg")
 
 
 def emit(payload):
     sys.stdout.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+    sys.stdout.flush()
+
+
+def error_payload(code, message, stage):
+    return {"proto": PROTO, "result": "err", "code": code, "msg": str(message or "")[:600], "stage": stage, "logs": []}
+
+
+def serve(flags):
+    config = read_config(str(flags.get("config", "") or ""), required=True)
+    server = Server(config)
+
+    def stop(_signum, _frame):
+        server.close()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    server.run()
+    return 0
 
 
 def main(argv):
-    flags = parse_flags(argv[1:])
-    command = argv[0] if argv else "status"
+    command = str(argv[0] if argv else "status")
+    if command not in COMMAND_FLAGS:
+        emit(error_payload("bad_command", "unknown command: " + command, "arg"))
+        return 2
+    try:
+        flags = parse_flags(argv[1:])
+        check_flags(command, flags)
+    except HoneyError as exc:
+        if command == SERVE:
+            sys.stderr.write("honeypot %s: %s\n" % (exc.code, exc.message))
+            sys.stderr.flush()
+            return 2
+        emit(error_payload(exc.code, exc.message, exc.stage))
+        return 2
     if command == SERVE:
-        config = read_config(str(flags.get("config", "") or ""))
-        server = Server(config)
-
-        def stop(_signum, _frame):
-            server.close()
-            raise SystemExit(0)
-
-        signal.signal(signal.SIGTERM, stop)
-        signal.signal(signal.SIGINT, stop)
-        server.run()
-        return 0
+        try:
+            return serve(flags)
+        except HoneyError as exc:
+            sys.stderr.write("honeypot %s: %s\n" % (exc.code, exc.message))
+            sys.stderr.flush()
+            return 2
+        except Exception as exc:
+            sys.stderr.write("honeypot internal: %s\n" % str(exc)[:300])
+            sys.stderr.flush()
+            return 2
     try:
         if command == "status":
             payload = status()
@@ -771,17 +1180,15 @@ def main(argv):
             payload = remove(flags)
         elif command == "events":
             payload = events(flags)
-        elif command == "selfcheck":
-            payload = selfcheck(flags)
         else:
-            raise HoneyError("bad_command", "unknown command: " + command, "arg")
-        emit({"ok": True, "data": payload, "log": payload.get("log", "") if isinstance(payload, dict) else ""})
+            payload = selfcheck(flags)
+        emit({"proto": PROTO, "result": "ok", "data": payload, "logs": []})
         return 0
     except HoneyError as exc:
-        emit({"ok": False, "code": exc.code, "message": exc.message, "stage": exc.stage})
+        emit(error_payload(exc.code, exc.message, exc.stage))
         return 2
-    except subprocess.SubprocessError as exc:
-        emit({"ok": False, "code": "internal", "message": str(exc)[:200], "stage": command})
+    except Exception as exc:
+        emit(error_payload("internal", str(exc)[:300], command))
         return 2
 
 

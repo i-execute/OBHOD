@@ -17,7 +17,47 @@ def run(coro: Any) -> Any:
     return asyncio.run(coro)
 
 
-def test_round22_real_goygram_instance_never_triggers_dynamic_method_crash(
+def test_cymru_lookup_parses_the_same_asn_data_as_the_manual_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[bytes] = []
+
+    class Connection:
+        def __init__(self) -> None:
+            self.chunks = [
+                b"AS | IP | BGP Prefix | CC | Registry | Allocated | AS Name\n",
+                b"47890 | 2.57.122.234 | 2.57.122.0/24 | RO | ripencc | 2019-03-19 | UNMANAGED-DEDICATED-SERVERS\n",
+                b"",
+            ]
+
+        def __enter__(self) -> "Connection":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def settimeout(self, _value: float) -> None:
+            return None
+
+        def sendall(self, value: bytes) -> None:
+            sent.append(value)
+
+        def recv(self, _size: int) -> bytes:
+            return self.chunks.pop(0)
+
+    monkeypatch.setattr(ipscan.socket, "create_connection", lambda *_args, **_kwargs: Connection())
+    data = ipscan.fetch_cymru("2.57.122.234")
+    assert sent == [b"-v 2.57.122.234\n"]
+    assert data == {
+        "asn": "47890",
+        "ip": "2.57.122.234",
+        "prefix": "2.57.122.0/24",
+        "country": "RO",
+        "registry": "ripencc",
+        "allocated": "2019-03-19",
+        "name": "UNMANAGED-DEDICATED-SERVERS",
+    }
+
+
+def test_real_goygram_instance_never_triggers_dynamic_method_crash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bot = Bot(make_config(tmp_path), control=FakeControl(), guard=FakeGuard())
@@ -101,7 +141,7 @@ def test_round22_real_goygram_instance_never_triggers_dynamic_method_crash(
     assert only_btn["type"] == {"_": "inlineButtonTypeSwitchInline", "query": "", "same_peer": True}
 
 
-def test_round22_inline_card_is_rich_with_zero_hosting_info_and_single_start_button(
+def test_inline_card_is_rich_with_zero_hosting_info_and_single_start_button(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     net_calls: list[str] = []
@@ -148,7 +188,7 @@ def test_round22_inline_card_is_rich_with_zero_hosting_info_and_single_start_but
                 assert ik[0][0]["callback_data"].startswith("ipscan:run:")
 
 
-def test_round22_no_ip_caching_across_inline_queries_or_changing_server_ip(
+def test_no_ip_caching_across_inline_queries_or_changing_server_ip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bot = Bot(make_config(tmp_path), control=FakeControl(), guard=FakeGuard())
@@ -185,7 +225,7 @@ def test_round22_no_ip_caching_across_inline_queries_or_changing_server_ip(
     assert rep2["ip"] == "203.0.113.77"
 
 
-def test_round22_hybrid_mt_failure_falls_back_to_bot_api_packed_inline_id(
+def test_hybrid_mt_failure_falls_back_to_bot_api_packed_inline_id(
     tmp_path: Path,
 ) -> None:
     bot = Bot(make_config(tmp_path), control=FakeControl(), guard=FakeGuard())

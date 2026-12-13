@@ -21,9 +21,9 @@ OBHOD asks the GitHub releases API for the latest stable component release. If t
 | Component | Recommended fallback | Minimum |
 | --- | --- | --- |
 | Xray | `v26.11.9` | `v26.10.31` |
-| FreeTurn | `v4.2.1` | `v4.1.2` |
+| FreeTurn | `v5.1.0` | `v4.1.2` |
 
-Pins live in the bot and remote agents. Updating FreeTurn pins also requires updating its bundled installer artifact. No GitHub token is used.
+Release versions and checksums are maintained centrally in `BOT/release_versions.py`; standalone remote agents receive the same configuration when generated. Updating FreeTurn pins also requires updating its bundled installer artifact. No GitHub token is used.
 ## RKN / Anti-DDoS
 
 The native `nftables` Anti-DDoS and optional RKN scanner-subnet filter operate in `table inet obhod_ddos`. A system install attempts activation, but verify live state in **Tools -> Anti-DDoS** and keep an out-of-band server console before changing firewall policy.

@@ -34,6 +34,9 @@ from tests.fakes import make_bot
 
 def make_xhttp_inbound(port: int = 443) -> XrayInbound:
     inbound = new_inbound("vless", port, "xhttp", "reality")
+    inbound.dest = "www.example.com:443"
+    inbound.sni = "www.example.com"
+    inbound.enable = True
     inbound.make_client("owner")
     return inbound
 

@@ -11,6 +11,7 @@ from .ui import (
     bold_html,
     bullet_list,
     button,
+    button_cell,
     code,
     copy_row,
     details,
@@ -196,11 +197,7 @@ def core_line(view: XrayView, t: i18n.Translator) -> str:
 
 
 def back_row(target: str = "nav:home", lang: str = i18n.DEFAULT_LANGUAGE) -> str:
-    if target == "nav:home":
-        return row(button(i18n.t("UI_HOME", lang), "nav:home", icon="home"))
-    if target == "xr:home":
-        return row(button(i18n.t("NAV_XRAY", lang), "xr:home", icon="xray"), button(i18n.t("UI_HOME", lang), "nav:home", icon="home"))
-    return row(button(i18n.t("UI_BACK", lang), target, icon="back"), button(i18n.t("NAV_XRAY", lang), "xr:home", icon="xray"))
+    return row(button(i18n.t("UI_BACK", lang), target, icon="back"))
 
 
 def home(view: XrayView) -> Any:
@@ -219,8 +216,9 @@ def home(view: XrayView) -> Any:
         blocks.append(quote(muted(t("XR_HOME_EMPTY"))))
     buttons = [
         row(button(t("XR_BTN_NEW"), "xr:new", icon="add"), button(t("XR_BTN_INBOUNDS_LIST"), "xr:list", icon="folder")),
-        row(button(t("NAV_SUBS"), "xr:subs", icon="link"), button(t("NAV_LOGS"), "xr:logs", icon="logs")),
-        row(button(t("NAV_CORE"), "xr:core", icon="xray"), button(t("UI_HOME"), "nav:home", icon="home")),
+        row(button(t("NAV_SUBS"), "xr:subs", icon="link"), button(t("CLOUDFLARED_NAV"), "xr:cf:status", icon="tunnel")),
+        row(button(t("NAV_CORE"), "xr:core", icon="xray"), button(t("NAV_LOGS"), "xr:logs", icon="logs")),
+        back_row("nav:home", view.lang),
     ]
     return screen(t("XR_TITLE"), t("XR_SUBTITLE"), blocks, buttons, icon="xray")
 
@@ -244,23 +242,16 @@ def inbounds_list_screen(view: XrayView, page: int = 0) -> Any:
     rows = []
     for item in chunk:
         icon_name = "ok" if item.enable else "stop"
-        rows.append((icon_name, str(item.port), f"{item.remark} ({transport_title(item.network)})"))
-    blocks.append(table(rows, (t("SUM_PORT"), t("SUM_NETWORK"))))
-    buttons: list[str] = []
-    for idx in range(0, len(chunk), 2):
-        pair = chunk[idx : idx + 2]
-        buttons.append(
-            row(
-                *[
-                    button(
-                        item.remark or f"#{item.id}",
-                        f"xr:in:{item.id}",
-                        icon="ok" if item.enable else "stop",
-                    )
-                    for item in pair
-                ]
+        rows.append(
+            (
+                icon_name,
+                str(item.port),
+                f"{item.remark} ({transport_title(item.network)})",
+                button_cell(button(t("UI_OPEN"), f"xr:in:{item.id}", icon=icon_name)),
             )
         )
+    blocks.append(table(rows, (t("SUM_PORT"), t("SUM_NETWORK"), t("UI_ACTION"))))
+    buttons: list[str] = []
     if total_pages > 1:
         nav_btns = []
         if cur_page > 0:
@@ -922,15 +913,19 @@ def links_screen(view: XrayView, inbound: XrayInbound, address: str, links: list
     if not links:
         blocks.append(quote(bold(t("XR_LINKS_EMPTY"))))
     copyable = []
-    for name, link in links[:MAX_LINKS]:
+    qr_actions = []
+    for index, (name, link) in enumerate(links[:MAX_LINKS]):
         button_html = copy_row(t("XR_LINKS_COPY", name=name), link)
         if button_html:
             copyable.append(button_html)
+        if link:
+            qr_actions.append(row(button(t("XR_LINKS_QR", name=name), f"xr:qr:{inbound.id}:{index}", icon="scan")))
         blocks.append(long_block(name, link))
     buttons = [
         *copyable,
-        row(button(t("UI_REFRESH"), f"xr:link:{inbound.id}", icon="refresh"), button(t("XR_BTN_INBOUND"), f"xr:in:{inbound.id}", icon="xray")),
-        back_row("xr:home", view.lang),
+        *qr_actions,
+        row(button(t("UI_REFRESH"), f"xr:link:{inbound.id}", icon="refresh")),
+        back_row(f"xr:in:{inbound.id}", view.lang),
     ]
     return screen(t("XR_LINKS_TITLE"), inbound.remark, blocks, buttons, icon="link")
 
@@ -981,6 +976,27 @@ def tailscale_guide_block(t: i18n.Translator, open_: bool = False) -> str:
     return details(t("TS_GUIDE_TITLE"), body, open_=open_)
 
 
+def subscription_endpoint_alert(view: XrayView, before: tuple[str, ...], after: tuple[str, ...], reason: str = "") -> Any:
+    t = view.tr()
+    old_public, old_host, old_tailnet, _old_tag = tuple(list(before) + [""] * 4)[:4]
+    new_public, new_host, new_tailnet, new_tag = tuple(list(after) + [""] * 4)[:4]
+    title = t("SUB_ENDPOINT_CHANGED_TITLE")
+    rows = [
+        ("world", t("SUB_ENDPOINT_PUBLIC"), code(new_public or t("UI_NOT_SET"))),
+        ("link", t("SUB_ENDPOINT_HOST"), code(new_host or t("UI_NOT_SET"))),
+        ("world", t("SUB_ENDPOINT_TAILSCALE"), code(new_tailnet or t("UI_NOT_SET"))),
+        ("tag", t("SUB_ENDPOINT_TAG"), code(new_tag or t("UI_NOT_SET"))),
+    ]
+    changed_from = ", ".join(item for item in (old_public, old_host, old_tailnet) if item) or t("UI_NOT_SET")
+    blocks = [
+        quote(bold(title)),
+        quote(muted(t("SUB_ENDPOINT_CHANGED_BODY", previous=changed_from, reason=reason or "restart"))),
+        table(rows, (t("UI_PARAM"), t("UI_VALUE"))),
+    ]
+    buttons = [row(button(t("NAV_SUBS"), "xr:subs", icon="link")), back_row("nav:home", view.lang)]
+    return screen(title, "", blocks, buttons, icon="link")
+
+
 def tailscale_expiry_alert(view: XrayView, stage: str, days: int) -> Any:
     t = view.tr()
     state = view.state
@@ -997,7 +1013,8 @@ def tailscale_expiry_alert(view: XrayView, stage: str, days: int) -> Any:
     buttons = [
         row(link_button(t("TS_MACHINES_BTN"), TAILSCALE_MACHINES_URL, icon="shield")),
         row(link_button(t("TS_ROTATE_KEY_BTN"), TAILSCALE_NEW_LINUX_URL, icon="key")),
-        row(button(t("NAV_SUBS"), "xr:subs", icon="link"), button(t("UI_HOME"), "nav:home", icon="home")),
+        row(button(t("NAV_SUBS"), "xr:subs", icon="link")),
+        back_row("nav:home", view.lang),
     ]
     return screen(title, "", blocks, buttons, icon="clock")
 
@@ -1079,6 +1096,8 @@ def subs_screen(view: XrayView, rows_data: list[tuple[str, str, str]]) -> Any:
         pairs.append(("clock", t("TAILNET_EXPIRY"), code(tailnet_expiry_label(state.tunnel_key_expiry, state.tunnel_expired, view.lang))))
     if getattr(state, "tunnel_tags", ""):
         pairs.append(("tag", t("TAILSCALE_TAGS_ROW"), code(state.tunnel_tags)))
+    if getattr(state, "tunnel_address", ""):
+        pairs.append(("world", t("SUB_ENDPOINT_TAILSCALE"), code(state.tunnel_address)))
     pairs.append(("info", t("XR_HOME_INBOUNDS"), code(len(enabled_inbounds))))
     blocks.append(table(pairs, (t("UI_PARAM"), t("UI_VALUE"))))
     if not state.tgcloud_app_id and view.serverless_status == "missing":
@@ -1151,6 +1170,35 @@ def subs_screen(view: XrayView, rows_data: list[tuple[str, str, str]]) -> Any:
     buttons.append(row(button("Skip", "xr:subs:skip_tag", icon="ok")))
     buttons.append(back_row("xr:home", view.lang))
     return screen(t("XR_SUBS_TITLE"), t("XR_SUBS_SUBTITLE"), blocks, buttons, icon="link")
+
+
+def cloudflared_screen(view: XrayView, state: Any) -> Any:
+    t = view.tr()
+    blocks = banner(view, t)
+    installed = bool(getattr(state, "installed", False))
+    active = bool(getattr(state, "active", False))
+    rows = [
+        ("ok" if installed else "stop", t("CLOUDFLARED_STATUS"), code(t("UI_ON") if installed else t("UI_OFF"))),
+        ("box", t("CLOUDFLARED_VERSION"), code(str(getattr(state, "version", "") or t("UI_NOT_SET")))),
+        ("shield", t("CLOUDFLARED_FALLBACK"), code(t("CLOUDFLARED_FALLBACK_USED", version=getattr(state, "fallback_version", "") or "2026.11.1") if getattr(state, "fallback", False) else t("CLOUDFLARED_FALLBACK_READY", version=getattr(state, "pinned", "2026.11.1")))),
+        ("speed", t("CLOUDFLARED_SERVICE"), code(t("STATUS_RUNNING") if active else t("STATUS_STOPPED"))),
+        ("link", t("CLOUDFLARED_URL"), code(str(getattr(state, "url", "") or t("UI_NOT_SET")))),
+    ]
+    blocks.append(table(rows, (t("UI_PARAM"), t("UI_VALUE"))))
+    blocks.append(quote(muted(t("CLOUDFLARED_NOTE"))))
+    if view.error:
+        blocks.append(quote(bold(view.error)))
+    buttons = []
+    if not installed:
+        buttons.append(row(button(t("CLOUDFLARED_INSTALL"), "xr:cf:install", icon="box")))
+    elif active:
+        buttons.append(row(button(t("CLOUDFLARED_REFRESH"), "xr:cf:logs", icon="refresh"), button(t("CLOUDFLARED_STOP"), "xr:cf:down", icon="stop")))
+    else:
+        buttons.append(row(button(t("CLOUDFLARED_START"), "xr:cf:up", icon="tunnel"), button(t("CLOUDFLARED_REFRESH"), "xr:cf:status", icon="refresh")))
+    if installed:
+        buttons.append(row(button(t("CLOUDFLARED_REMOVE"), "xr:cf:remove", icon="delete")))
+    buttons.append(back_row("xr:home", view.lang))
+    return screen(t("CLOUDFLARED_TITLE"), t("CLOUDFLARED_SUBTITLE"), blocks, buttons, icon="tunnel")
 
 
 def core_screen(view: XrayView) -> Any:
@@ -1322,7 +1370,7 @@ def scan_mismatch_screen(view: XrayView, result: ScanResult, inbound: XrayInboun
             )
     else:
         blocks.append(quote(muted(t("XR_SCAN_SEC_NOTHING"))))
-    buttons.append(row(button(t("XR_SCAN_KEEP"), "xr:scan", icon="back"), button(t("UI_HOME"), "nav:home", icon="home")))
+    buttons.append(back_row("xr:scan", view.lang))
     return screen(t("XR_SCAN_MISMATCH_TITLE"), t("XR_SCAN_MISMATCH_SUBTITLE"), blocks, buttons, icon="warn")
 
 
@@ -1466,7 +1514,7 @@ def input_screen(view: XrayView, ident: str, ctx: str = "", back: str = "xr:home
     blocks.append(quote(muted(t("XR_INPUT_NOTE"))))
     buttons = [
         input_row(t("PROMPT_INPUT"), ident, ctx or "-", view.lang),
-        row(button(t("UI_BACK"), back, icon="back"), button(t("NAV_XRAY"), "xr:home", icon="xray")),
+        back_row(back, view.lang),
     ]
     return screen(t("PROMPT_TITLE"), item.label(view.lang), blocks, buttons, icon="file")
 
@@ -1475,7 +1523,7 @@ def confirm_screen(view: XrayView, title: str, body: str, action: str, back: str
     t = view.tr()
     blocks = banner(view, t)
     blocks.append(quote(bold(body)))
-    buttons = [row(button(t("UI_CONFIRM"), action, icon="ok"), button(t("UI_CANCEL"), back, icon="back"))]
+    buttons = [row(button(t("UI_CONFIRM"), action, icon="ok"), button(t("UI_BACK"), back, icon="back"))]
     return screen(title, t("UI_ACTION_IRREVERSIBLE"), blocks, buttons, icon="warn")
 
 

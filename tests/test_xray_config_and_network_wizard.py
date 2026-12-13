@@ -50,6 +50,7 @@ def make_scan_result(host: str, latency_ms: int, cert_chain_bytes: int) -> scan.
     return scan.ScanResult(
         target=f"{host}:443",
         host=host,
+        ip="93.184.216.34",
         port=443,
         feasible=True,
         tls13=True,
@@ -68,10 +69,15 @@ def make_scan_result(host: str, latency_ms: int, cert_chain_bytes: int) -> scan.
 
 
 def test_xray_vless_settings_omit_fallbacks_and_parse_real_mlkem768_output(tmp_path: Path) -> None:
-    assert DEFAULT_DEST == "dl.google.com:443"
-    assert DEFAULT_SNI == "dl.google.com"
+    assert DEFAULT_DEST == ""
+    assert DEFAULT_SNI == ""
 
     inb = new_inbound("vless", 443, "raw", "reality")
+    assert inb.enable is False
+    assert inb.dest == inb.sni == ""
+    inb.enable = True
+    inb.dest = "www.example.com:443"
+    inb.sni = "www.example.com"
     cfg = json.loads(XrayState(inbounds=[inb]).to_config())
     vless_inbounds = [item for item in cfg["inbounds"] if item.get("protocol") == "vless"]
     assert len(vless_inbounds) == 1
@@ -93,7 +99,7 @@ def test_xray_vless_settings_omit_fallbacks_and_parse_real_mlkem768_output(tmp_p
     )
     assert ve.auth_kind() == "mlkem768"
 
-    xr_agent = load_module("xr_agent_r29_vless", "Storage/remote/xray_agent.py")
+    xr_agent = load_module("xray_agent_vless_config", "Storage/remote/xray_agent.py")
     sample_stdout = (
         "Authentication: X25519, not Post-Quantum\n"
         f'"decryption": "mlkem768x25519plus.native.600s.{x25519_priv_43}",\n'
@@ -127,7 +133,7 @@ def test_antiddos_port_scan_excludes_vpn_ports_and_ufw_opens_inbound_ports(monke
     assert antiddos.SYN_RATE >= 150
     assert antiddos.SCAN_RATE >= 50
 
-    xr_agent = load_module("xr_agent_r29_ufw", "Storage/remote/xray_agent.py")
+    xr_agent = load_module("xray_agent_firewall_rules", "Storage/remote/xray_agent.py")
     seen_cmds: list[list[str]] = []
 
     def fake_run(argv: list[str], timeout: int = 30, check: bool = False):
@@ -170,8 +176,20 @@ def test_single_subscription_url_has_no_json_suffix_and_serves_incy_base64(tmp_p
     bot.state.xray.tunnel_enabled = True
     bot.state.xray.sub_enabled = True
     bot.xray.core = {"installed": True, "running": True, "inbounds": 1}
+    bot.xray.picked_dest = "93.184.216.34:443"
+    bot.xray.picked_sni = "example.com"
 
+    async def fake_probe(host: str, port: int = 443, sni: str = "", **kwargs: Any) -> scan.ScanResult:
+        result = make_scan_result(host, 8, 4200)
+        result.target = f"{host}:{port}"
+        result.host = sni or host
+        result.port = int(port)
+        return result
+
+    monkeypatch.setattr("BOT.panel.probe", fake_probe)
     asyncio.run(bot.xray.create_quick(1, 0, "reality", "raw", "443"))
+    assert bot.state.xray.inbounds[0].enable is False
+    bot.state.xray.inbounds[0].enable = True
     rows = bot.xray.sub_rows()
     assert len(rows) == 1
     _, sub_path, sub_url = rows[0]
@@ -194,7 +212,7 @@ def test_single_subscription_url_has_no_json_suffix_and_serves_incy_base64(tmp_p
     reg = bot.state.xray.sub_registry("203.0.113.10", [])
     reg_path = tmp_path / "subs.json"
     reg_path.write_text(json.dumps(reg), encoding="utf-8")
-    sub_srv = load_module("sub_srv_r29", "Storage/remote/sub_server.py")
+    sub_srv = load_module("subscription_server_wizard", "Storage/remote/sub_server.py")
     monkeypatch.setattr(sub_srv, "REGISTRY", str(reg_path))
     sub_srv.CACHE["key"] = None
     sub_srv.CACHE["body"] = None
@@ -208,7 +226,7 @@ def test_single_subscription_url_has_no_json_suffix_and_serves_incy_base64(tmp_p
             decoded = base64.b64decode(resp.read()).decode("utf-8").strip().splitlines()
             assert len(decoded) == 1
             assert decoded[0].startswith("vless://")
-            assert "sni=dl.google.com" in decoded[0]
+            assert "sni=example.com" in decoded[0]
     finally:
         srv.shutdown()
         srv.server_close()
@@ -216,7 +234,7 @@ def test_single_subscription_url_has_no_json_suffix_and_serves_incy_base64(tmp_p
 
 def test_three_step_wizard_grid_2x5_and_cert_chain_mldsa_filter(tmp_path: Path, monkeypatch) -> None:
     bot, sent, ctl = make_bot(tmp_path)
-    bot.xray.auto_scan_on_open = True
+    bot.state.xray.scan_targets = [f"edge-{idx}.example.com:443" for idx in range(12)]
 
     scanned_batch = [
         make_scan_result(
@@ -234,6 +252,15 @@ def test_three_step_wizard_grid_2x5_and_cert_chain_mldsa_filter(tmp_path: Path, 
 
     monkeypatch.setattr("BOT.panel.scan_targets", fake_scan_targets)
 
+    async def fake_probe(host: str, port: int = 443, sni: str = "", **kwargs: Any) -> scan.ScanResult:
+        chain_bytes = 3400 if host == "edge-0.example.com" else 4300
+        result = make_scan_result(host, 9, chain_bytes)
+        result.target = f"{host}:{port}"
+        result.host = sni or host
+        result.port = int(port)
+        return result
+
+    monkeypatch.setattr("BOT.panel.probe", fake_probe)
     asyncio.run(bot.xray.route(1, 10, "xr:new"))
     step1_html = sent[-1].to_html()
     assert "xr:wiz:net:raw" in step1_html
@@ -242,6 +269,8 @@ def test_three_step_wizard_grid_2x5_and_cert_chain_mldsa_filter(tmp_path: Path, 
     assert step1_html.count("<tg-button ") <= ui.MAX_BUTTONS
 
     asyncio.run(bot.xray.route(1, 10, "xr:wiz:net:xhttp"))
+    assert "xr:wiz:scan:fast" in sent[-1].to_html()
+    asyncio.run(bot.xray.route(1, 10, "xr:wiz:scan:fast"))
     step2_html = sent[-1].to_html()
     for idx in range(10):
         assert f'data="xr:wiz:pick:{idx}"' in step2_html

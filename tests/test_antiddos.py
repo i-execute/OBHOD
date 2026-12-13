@@ -225,6 +225,47 @@ def test_an_allowed_port_cannot_hide_a_panel() -> None:
     assert antiddos.exposure(rows, allow=[54321])[0].code == "panel"
 
 
+def test_turn_scan_allow_entries_are_rendered_only_for_a_live_freeturn_port_and_modat_is_filtered() -> None:
+    inactive = antiddos.Policy(turn_allow=["5.143.224.2"]).normalise()
+    assert inactive.turn_allow == []
+    policy = antiddos.Policy(turn_allow=["5.143.224.2", "85.217.140.0/24"], freeturn_ports=[56123]).normalise()
+    assert policy.turn_allow == ["5.143.224.2"]
+    table = antiddos.nft_table(policy, rkn_v4=["5.143.224.0/24"], rkn_v6=[])
+    assert "5.143.224.2" in table
+    assert "5.143.224.0/24" in table
+    assert "85.217.140.0/24" not in table
+    assert "ip saddr @turn_allow_v4 udp dport { 56123 } accept" in table
+    assert "ip saddr @turn_allow_v4 accept" not in table
+    assert "ip saddr @rkn_allow_v4 accept" not in table
+    blocked_peer = antiddos.Policy(turn_allow=["5.143.224.2"], freeturn_ports=[56123], manual_bans=["5.143.224.2"]).normalise()
+    blocked_table = antiddos.nft_table(blocked_peer, rkn_v4=[], rkn_v6=[])
+    assert blocked_table.index("ip saddr @manual_ban_v4 counter drop") < blocked_table.index("ip saddr @turn_allow_v4 udp dport { 56123 } accept")
+
+
+def test_modat_is_rejected_from_every_rkn_exemption_form() -> None:
+    policy = antiddos.Policy(
+        rkn_allow=["85.217.140.2", "85.217.149.0/23"],
+        turn_allow=["85.217.149.2"],
+        unbanned=["85.217.140.0/24"],
+        rkn_exceptions=["85.217.140.2 udp 443"],
+    ).normalise()
+    assert policy.rkn_allow == []
+    assert policy.turn_allow == []
+    assert policy.unbanned == []
+    assert policy.rkn_exceptions == []
+
+
+def test_live_random_freeturn_port_is_excluded_from_udp_detector() -> None:
+    from BOT.freeturn import FtConfig, FtState, random_listen_port
+
+    port = random_listen_port()
+    state = FtState(installed=True, running=True, listening=True, listen_ports=[port], config=FtConfig(listen_port=port))
+    policy = antiddos.Policy(ports=[443, port], freeturn_ports=state.active_listen_ports()).normalise()
+    table = antiddos.nft_table(policy, rkn_v4=[], rkn_v6=[])
+    assert "udp dport != { %d } ip saddr @udp_flood counter drop" % port in table
+    assert "udp dport { 443 } update @udp_flood" in table
+
+
 def test_exposure_hint_names_the_worst_thing_first() -> None:
     rows = [
         {"port": 8080, "proto": "tcp", "process": "", "address": "0.0.0.0"},
@@ -263,6 +304,27 @@ def test_proc_listening_parsing() -> None:
 def test_proc_listening_survives_garbage() -> None:
     assert antiddos.listening_from_proc("nonsense\n\x00\x01", "") == []
     assert antiddos.listening_from_proc("", "") == []
+
+
+def test_proc_tcp6_decodes_loopback_and_wildcard_addresses() -> None:
+    body = (
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 00000000000000000000000001000000:01BB 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 123 1\n"
+        "   1: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 124 1\n"
+    )
+    rows = antiddos.listening_from_proc("", body)
+    assert [(row["address"], row["port"]) for row in rows] == [("::1", 443), ("::", 8080)]
+
+
+def test_socket_rows_deduplicate_without_reordering_exposure() -> None:
+    rows = antiddos.socket_rows(
+        [
+            {"port": 443, "proto": "tcp", "process": "xray", "address": "0.0.0.0"},
+            {"port": 22, "proto": "tcp", "process": "sshd", "address": "0.0.0.0"},
+            {"port": 443, "proto": "tcp", "process": "xray", "address": "0.0.0.0"},
+        ]
+    )
+    assert [(row["port"], row["process"]) for row in rows] == [(443, "xray"), (22, "sshd")]
 
 
 def test_the_ddos_kind_is_switchable_and_delivered() -> None:

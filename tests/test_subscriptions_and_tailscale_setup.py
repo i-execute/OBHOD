@@ -11,7 +11,7 @@ import pytest
 
 from BOT import dscreens, ftscreens, i18n, ui, xscreens
 from BOT.xray import SUB_SEGMENT_LEN, TUNNEL_HOST_RE, new_inbound
-from tests.fakes import make_bot
+from tests.fakes import make_bot, make_inbound
 from tests.test_screens import render_all
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,8 +30,7 @@ def load_module(name: str, path: Path):
 def test_subscription_endpoint_and_bundle_never_expose_freeturn(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     bot.state.xray.sub_address = "203.0.113.10"
-    inbound = new_inbound("vless", 34567, "raw", "reality")
-    inbound.make_client("owner")
+    inbound = make_inbound("reality", "raw", 34567)
     bot.state.xray.add(inbound)
     bot.freeturn.state.remember("owner", "freeturn://secret-ft-peer")
     bot.freeturn.state.remember("phone", "freeturn://second-ft-peer")
@@ -47,7 +46,7 @@ def test_subscription_endpoint_and_bundle_never_expose_freeturn(tmp_path: Path) 
     assert "freeturn://" not in dumped
     assert "vless://" in dumped
 
-    sub_mod = load_module("round18_sub_server", SUB_SERVER_PATH)
+    sub_mod = load_module("subscription_server_agent", SUB_SERVER_PATH)
     mixed_entry = {
         "links": [
             "vless://uuid@203.0.113.10:34567?security=reality#sub",
@@ -110,8 +109,7 @@ def test_no_tunnel_ui_shown_until_tailnet_key_is_inserted(tmp_path: Path) -> Non
 def test_pasting_tailnet_key_raises_random_port_inbound_and_permanent_domain_without_443(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     bot.state.xray.sub_address = "203.0.113.10"
-    existing_443 = new_inbound("vless", 443, "raw", "reality")
-    existing_443.make_client("owner")
+    existing_443 = make_inbound("reality", "raw", 443)
     bot.state.xray.add(existing_443)
     bot.freeturn.state.remember("owner", "freeturn://never-in-sub")
 
@@ -144,7 +142,7 @@ def test_pasting_tailnet_key_raises_random_port_inbound_and_permanent_domain_wit
 
 
 def test_xray_agent_never_touches_port_443_for_tunnel(monkeypatch) -> None:
-    agent = load_module("round18_xray_agent", XRAY_AGENT_PATH)
+    agent = load_module("xray_agent_tunnel", XRAY_AGENT_PATH)
     seen = []
 
     def fake_run(argv, timeout=180, check=False):

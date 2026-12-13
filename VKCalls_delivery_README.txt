@@ -10,7 +10,7 @@ Validation performed in the source workspace:
 
 python -m py_compile BOT/vkcalls.py BOT/vkscreens.py BOT/app.py BOT/commands.py BOT/strings.py BOT/dscreens.py BOT/ftscreens.py BOT/ftpanel.py tests/test_vkcalls.py
 python -m pyflakes BOT/vkcalls.py BOT/vkscreens.py BOT/app.py BOT/commands.py BOT/strings.py BOT/dscreens.py BOT/ftscreens.py BOT/ftpanel.py tests/test_vkcalls.py tests/test_source.py
-pytest -q tests/test_vkcalls.py tests/test_ftpanel.py tests/test_round24.py
+pytest -q tests/test_vkcalls.py tests/test_ftpanel.py tests/test_tailscale_funnel_and_subscriber.py
 pytest -q
 python tools/obhod_watchdog.py verify
 

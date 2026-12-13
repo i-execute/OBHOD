@@ -15,7 +15,7 @@ from tests.fakes import FakeControl
 
 
 def test_scripts_live_in_the_repository() -> None:
-    for path in (guard.FAIL2BAN_SCRIPT, guard.SSH_SCRIPT):
+    for path in (guard.FAIL2BAN_SCRIPT, guard.SSH_SCRIPT, guard.HONEYPOT_SCRIPT):
         assert path.is_file()
         assert path.suffix == ".py"
         source = path.read_text(encoding="utf-8")
@@ -107,6 +107,30 @@ def test_guard_status_and_ssh_calls() -> None:
     assert seen[2] == ["apply", "--port=2200", "--password=no", "--root=no"]
     assert seen[3][0] == "key"
     assert seen[4] == ["remove"]
+
+
+def test_honeypot_install_carries_the_durable_agent_payload() -> None:
+    import base64
+
+    control = FakeControl()
+    client = guard.GuardClient(control)
+    cfg = SshSettings()
+    seen: list[tuple[list[str], str]] = []
+
+    async def fake_call(cfg_in: object, argv: list[str], timeout: float | None = None, source: str = "") -> object:
+        from BOT.xrayrpc import XrayResponse
+
+        seen.append((list(argv), source))
+        return XrayResponse(result="ok", data={"installed": True, "running": True, "ports": [2222], "summary": {}})
+
+    control.call = fake_call
+    state = asyncio.run(guard.honey_call(client, cfg, guard.honey_argv("install")))
+    assert state.active is True
+    args, source = seen[0]
+    payload = next(item for item in args if item.startswith("--agent-b64="))
+    assert base64.b64decode(payload.split("=", 1)[1]) == guard.HONEYPOT_SCRIPT.read_bytes()
+    assert source == guard.HONEYPOT_SCRIPT.read_text(encoding="utf-8")
+    assert guard.honey_install_argv(["status"]) == ["status"]
 
 
 def test_fail2ban_agent_writes_expected_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

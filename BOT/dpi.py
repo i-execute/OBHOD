@@ -8,11 +8,13 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import release_versions
+
 PROC_MPTCP = "/proc/sys/net/mptcp/enabled"
 PROC_MIGRATE = "/proc/sys/net/ipv4/tcp_migrate_req"
 PROC_RELEASE = "/proc/sys/kernel/osrelease"
-MIN_CORE = (26, 10, 31)
-MIN_CORE_TAG = "v26.10.31"
+MIN_CORE = release_versions.XRAY_MIN_CORE
+MIN_CORE_TAG = release_versions.XRAY_MINIMUM_VERSION
 ADVISORY = "CVE-2026-98432"
 FIXED_KERNELS = {
     (6, 1): 190,

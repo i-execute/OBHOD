@@ -20,6 +20,7 @@ from typing import Any
 from goygram import GoyGram
 
 from . import antiddos, commands, cores, dscreens, ftscreens, i18n, inline, ipscan, notify, screens, serverless, subs, ui, vkscreens, xscreens
+from .cloudflared import CloudflaredError
 from .version import VERSION
 from .config import Config, ConfigError
 from .dbg import DebugPanel
@@ -31,6 +32,7 @@ from .panel import PanelError, XrayPanel, state_report
 from .audit import Audit
 from .seclog import SecurityLog
 from .ratelimit import CALLBACK_LIMIT, CLAIM_LIMIT, EXPENSIVE_LIMIT, INLINE_LIMIT, MESSAGE_LIMIT, Limiter
+from .runtime import literal_hostname
 from .shell import LocalShell, ShellError
 from .store import State, Store
 from .update import UpdateError, Updater
@@ -53,6 +55,9 @@ LOADING_SKIP = (
     "lang:",
     "set:",
     "dbg:home",
+    "dbg:network",
+    "dbg:diagnostics",
+    "dbg:protect",
     "vk:home",
     "vk:active",
     "vk:auth",
@@ -78,14 +83,26 @@ HOME_QUIET = 3.0
 RATE_QUIET = 10.0
 UPDATE_QUIET = 10.0
 UPDATE_STEP_DELAY = 0.5
+NOTIFY_IPSCAN_TIMEOUT = 8.0
 TOAST_TIMEOUT = 6.0
 ACTION_TIMEOUT = 240.0
 JOB_CACHE = 64
+TERMINAL_ALERT_TONES = {
+    "warn": "124;146;224",
+    "bad": "88;98;196",
+}
+
+
+def terminal_alert(message: object, tone: str) -> str:
+    text = str(message)
+    enabled = os.environ.get("OBHOD_FORCE_COLOR") == "1" or (sys.stderr.isatty() and not os.environ.get("NO_COLOR"))
+    rgb = TERMINAL_ALERT_TONES.get(tone, TERMINAL_ALERT_TONES["warn"])
+    return "\033[1;38;2;%sm%s\033[0m" % (rgb, text) if enabled else text
 CLICK_QUIET = 2.0
 ACTION_LOCK_QUIET = 5.0
 
 NAV_PREFIXES = ("nav:", "lang:", "set:", "dbg:dd:ips")
-NAV_ROUTES = ("dbg:home", "dbg:scan", "dbg:trace", "dbg:vk", "dbg:scr", "dbg:ports", "dbg:dpi", "dbg:ntf", "dbg:hp", "dbg:dd", "dbg:dd:ntf", "dbg:dd:refresh", "dbg:info", "vk:home", "vk:active", "vk:auth", "core:show", "ft:home", "xr:home", "xr:new", "xr:custom:open", "xr:subscan:new", "xr:subscan:custom", "xr:scan", "xr:subs", "xr:core")
+NAV_ROUTES = ("dbg:home", "dbg:network", "dbg:diagnostics", "dbg:protect", "dbg:scan", "dbg:trace", "dbg:vk", "dbg:scr", "dbg:ports", "dbg:dpi", "dbg:ntf", "dbg:hp", "dbg:dd", "dbg:dd:ntf", "dbg:dd:refresh", "dbg:info", "vk:home", "vk:active", "vk:auth", "core:show", "ft:home", "xr:home", "xr:new", "xr:custom:open", "xr:subscan:new", "xr:subscan:custom", "xr:scan", "xr:subs", "xr:core")
 
 def is_navigation(data: str) -> bool:
     if data.startswith(NAV_PREFIXES):
@@ -260,6 +277,7 @@ class Bot:
         self.subs_failed = 0.0
         self.notify = notify.Centre(notify.Settings.from_dict(self.state.notify))
         self.notify_task: Any = None
+        self.turn_scan_task: Any = None
         self.notify_seen_bans: set[str] = set()
         self.notify_seen_ssh: set[str] = set()
         self.notify_seen_ddos: set[str] = set()
@@ -273,6 +291,8 @@ class Bot:
         self.update_step_delay = UPDATE_STEP_DELAY
         ui.use_icons(self.emoji_enabled)
         self.seed_ports()
+        if self.sync_turn_runtime_policy():
+            self.save()
 
     def seed_ports(self) -> None:
         sub = int(getattr(self.cfg, "sub_port", 0) or 0)
@@ -287,6 +307,96 @@ class Bot:
             changed = True
         if changed:
             self.save()
+
+    def turn_policy(self) -> antiddos.Policy:
+        policy = antiddos.Policy.from_dict(self.state.ddos)
+        ports = self.state.freeturn.active_listen_ports()
+        policy.freeturn_ports = ports
+        policy.turn_allow = list(self.state.turn_scan.cidrs) if ports else []
+        return policy.normalise()
+
+    def sync_turn_runtime_policy(self) -> bool:
+        desired = self.turn_policy().to_dict()
+        current = self.state.ddos if isinstance(self.state.ddos, dict) else {}
+        if current == desired:
+            return False
+        self.state.ddos = desired
+        return True
+
+    async def sync_freeturn_ddos(self, force: bool = False) -> bool:
+        changed = self.sync_turn_runtime_policy()
+        if changed:
+            self.save()
+        policy = self.turn_policy()
+        if not policy.enabled:
+            return changed
+        try:
+            status = self.ddos_state
+            if status is None:
+                status = await ddos_call(self.guard, self.state.ssh, ddos_argv("status"), 60)
+            if status.installed and status.enabled and (force or antiddos.firewall_policy_differs(policy, status.policy)):
+                status = await ddos_call(self.guard, self.state.ssh, ddos_argv("install", policy), 180)
+            self.ddos_state = status
+            self.debug.ddos = status
+        except Exception as exc:
+            log.debug("freeturn ddos sync skipped: %s", type(exc).__name__)
+        return changed
+
+    async def turn_scan_once(self) -> bool:
+        scan = self.state.turn_scan
+        if not self.state.freeturn.active_listen_ports():
+            scan.cidrs = []
+            scan.error = ""
+            scan.schedule()
+            self.sync_turn_runtime_policy()
+            self.save()
+            return False
+        control = getattr(self.freeturn, "control", None)
+        peers = getattr(control, "relay_peers", None)
+        if not callable(peers):
+            scan.failed("relay_peers_unavailable")
+            self.save()
+            return False
+        try:
+            addresses, hosts = await peers()
+            scan.record(addresses, hosts)
+        except Exception as exc:
+            scan.failed(type(exc).__name__)
+            self.save()
+            log.debug("turn relay scan skipped: %s", type(exc).__name__)
+            return False
+        await self.sync_freeturn_ddos()
+        self.save()
+        return True
+
+    async def turn_scan_start(self) -> None:
+        if self.turn_scan_task is not None and not self.turn_scan_task.done():
+            return
+        self.turn_scan_task = asyncio.create_task(self.turn_scan_loop())
+
+    async def turn_scan_loop(self) -> None:
+        while True:
+            try:
+                scan = self.state.turn_scan
+                if scan.due():
+                    await self.turn_scan_once()
+                delay = max(1, int(self.state.turn_scan.next_scan_at - time.time()))
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                self.state.turn_scan.failed(type(exc).__name__)
+                self.save()
+                log.debug("turn relay loop skipped: %s", type(exc).__name__)
+
+    async def stop_background_tasks(self) -> None:
+        tasks = [task for task in (self.notify_task, self.turn_scan_task) if task is not None and not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.notify_task = None
+        self.turn_scan_task = None
 
     def is_busy(self) -> bool:
         if not self.busy:
@@ -363,6 +473,67 @@ class Bot:
 
     def address(self) -> str:
         return self.state.xray.sub_address or public_address() or ""
+
+    def subscription_endpoint_signature(self) -> tuple[str, str, str, str]:
+        xr = self.state.xray
+        return (
+            str(xr.sub_address or ""),
+            str(xr.tunnel_host or ""),
+            str(getattr(xr, "tunnel_address", "") or ""),
+            str(self.xray.subscription_tag or ""),
+        )
+
+    async def refresh_runtime_identity(self, reason: str = "startup") -> dict[str, str]:
+        before = self.subscription_endpoint_signature()
+        old_hostname = str(getattr(self.state, "hostname", "") or "")
+        fresh_hostname = await asyncio.to_thread(literal_hostname)
+        hostname_changed = bool(fresh_hostname and fresh_hostname != old_hostname)
+        tag_changed = False
+        if fresh_hostname:
+            self.state.hostname = fresh_hostname
+            tag_changed = self.xray.refresh_hostname_tag(fresh_hostname)
+        detected_ip = public_address()
+        address_changed = self.xray.adopt_public_ip(detected_ip) if detected_ip else False
+        try:
+            tunnel_changed = await self.xray.refresh_tunnel_meta()
+        except Exception as exc:
+            log.debug("runtime tunnel identity refresh skipped: %s", type(exc).__name__)
+            tunnel_changed = False
+        cloudflared_changed = False
+        try:
+            cloudflared_state = await self.xray.cloudflared.status(self.state.ssh)
+            if cloudflared_state.to_dict() != self.state.cloudflared.to_dict():
+                self.state.cloudflared = cloudflared_state
+                cloudflared_changed = True
+        except CloudflaredError as exc:
+            log.debug("Cloudflared status refresh skipped: %s", exc.code)
+        except Exception as exc:
+            log.debug("Cloudflared status refresh skipped: %s", type(exc).__name__)
+        after = self.subscription_endpoint_signature()
+        endpoint_changed = before[:3] != after[:3]
+        publication_changed = before != after
+        if hostname_changed or tag_changed or address_changed or tunnel_changed or cloudflared_changed:
+            self.save()
+        if publication_changed:
+            try:
+                await self.subs_sync(force=True)
+            except Exception as exc:
+                log.debug("subscription endpoint refresh skipped: %s", type(exc).__name__)
+        should_alert = endpoint_changed and any(before[:3])
+        if should_alert:
+            target = notify.delivery_target(self) or int(self.admin_id or 0)
+            if target:
+                try:
+                    await self.send(target, xscreens.subscription_endpoint_alert(self.xray.view(), before, after, reason=reason))
+                except Exception as exc:
+                    log.debug("subscription endpoint alert skipped: %s", type(exc).__name__)
+        return {
+            "hostname": fresh_hostname,
+            "hostname_changed": "yes" if hostname_changed else "no",
+            "endpoint_changed": "yes" if endpoint_changed else "no",
+            "tailscale_address": after[2],
+            "address": after[0],
+        }
 
     def save(self) -> None:
         self.store.save(self.state)
@@ -494,7 +665,33 @@ class Bot:
             t = self.tr()
             payload = dscreens.notify_message(notify.Event(notify.KIND_CORE, address="0.0.0.0", detail=t("NTF_TEST_TITLE")), t)
         else:
-            payload = dscreens.notify_message(event, self.tr())
+            scan_data: dict[str, Any] | None = None
+            scan_target = ipscan.scan_ip(getattr(event, "address", ""))
+            if scan_target:
+                try:
+                    scan_data = await asyncio.wait_for(ipscan.full_scan_async(scan_target), NOTIFY_IPSCAN_TIMEOUT)
+                except (asyncio.TimeoutError, OSError, ValueError):
+                    scan_data = {
+                        "target": scan_target,
+                        "kind": "ip",
+                        "ip": scan_target,
+                        "meta": {},
+                        "cymru": {},
+                        "ports": {"open": [], "best_ms": 0},
+                        "error": "network",
+                    }
+                except Exception as exc:
+                    log.debug("automatic IP scan skipped: %s", type(exc).__name__)
+                    scan_data = {
+                        "target": scan_target,
+                        "kind": "ip",
+                        "ip": scan_target,
+                        "meta": {},
+                        "cymru": {},
+                        "ports": {"open": [], "best_ms": 0},
+                        "error": "network",
+                    }
+            payload = dscreens.notify_message(event, self.tr(), scan_data)
         try:
             await self.send(target, payload)
         except Exception as exc:
@@ -569,8 +766,11 @@ class Bot:
                 )
                 raised.extend(self.notify.deliver(scan_evt, now_ts))
         self.notify_poll_at = time.time()
-        for event in raised:
-            await self.notify_send(event)
+        if raised:
+            outcomes = await asyncio.gather(*(self.notify_send(event) for event in raised), return_exceptions=True)
+            for outcome in outcomes:
+                if isinstance(outcome, Exception):
+                    log.debug("notification delivery skipped: %s", type(outcome).__name__)
         self.notify.drain()
         await self.check_tailscale_expiry_notify()
         return raised
@@ -627,9 +827,8 @@ class Bot:
             self.freeturn.name = "owner"
         if state.installed and (not isinstance(self.freeturn.control, FtControl) or os.path.isfile("/opt/free-turn-proxy/clients.list")):
             self.freeturn.clients, self.freeturn.share = await self.freeturn._safe_list()
-        if state.installed and state.running:
-            await self.freeturn._auto_guard_vk(int(state.config.listen_port or 0))
         self.freeturn.save()
+        await self.sync_freeturn_ddos()
 
     def expected_ddos_ports(self) -> list[int]:
         raw: list[int] = list(antiddos.DEFAULT_PORTS)
@@ -646,10 +845,8 @@ class Bot:
                 if 1 <= port <= 65535:
                     raw.append(port)
         ft_state = getattr(self.freeturn, "state", None)
-        if ft_state is not None and getattr(ft_state, "installed", False):
-            ft_port = int(getattr(getattr(ft_state, "config", None), "listen_port", 0) or 0)
-            if 1 <= ft_port <= 65535:
-                raw.append(ft_port)
+        if ft_state is not None:
+            raw.extend(ft_state.active_listen_ports())
         return antiddos.ports_of(raw)
 
     async def auto_protect(self) -> dict[str, str]:
@@ -666,18 +863,20 @@ class Bot:
                 changed_addr = True
             if changed_addr:
                 self.save()
-        ft_state = getattr(self.freeturn, "state", None)
-        if ft_state is not None and ft_state.installed and ft_state.running:
-            await self.freeturn._auto_guard_vk(int(ft_state.config.listen_port or 0))
-            outcomes["vk_fw"] = str(self.freeturn.guard.get("mode") or "skip")
         try:
-            policy = antiddos.Policy.from_dict(self.state.ddos)
+            policy = self.turn_policy()
+            merged_ports = antiddos.ports_of([*policy.ports, *self.expected_ddos_ports()])
+            if set(merged_ports) != set(policy.ports):
+                policy.ports = merged_ports
+            policy = policy.normalise()
+            policy_changed = policy.to_dict() != self.state.ddos
             status = await ddos_call(self.guard, self.state.ssh, ddos_argv("status"), 60)
+            policy_mismatch = status.installed and antiddos.firewall_policy_differs(policy, status.policy)
             suspicious = (
                 status.transaction_state != "none"
                 or status.table_inspection == "unknown"
                 or (status.table and not status.installed)
-                or (status.installed and antiddos.firewall_policy_differs(policy, status.policy))
+                or policy_mismatch
                 or status.saved_policy_consistency in ("mismatch", "unknown")
                 or status.live_rate_consistency in ("mismatch", "unknown")
             )
@@ -686,13 +885,10 @@ class Bot:
             if suspicious:
                 outcomes["ddos"] = "review"
             else:
-                merged_ports = antiddos.ports_of([*policy.ports, *self.expected_ddos_ports()])
-                ports_changed = set(merged_ports) != set(policy.ports)
-                if ports_changed:
-                    policy.ports = merged_ports
+                if policy_changed:
                     self.state.ddos = policy.to_dict()
                     self.save()
-                if policy.enabled and (not status.installed or not status.table or not status.enabled or set(status.policy.ports) != set(policy.ports)):
+                if policy.enabled and (not status.installed or not status.table or not status.enabled or policy_mismatch):
                     status = await ddos_call(self.guard, self.state.ssh, ddos_argv("install", policy), 180)
                 self.ddos_state = status
                 self.debug.ddos = status
@@ -702,10 +898,13 @@ class Bot:
         except Exception as exc:
             log.debug("auto ddos skipped: %s", exc)
             outcomes["ddos"] = "skip"
+        previous_fail2ban = bool(self.state.xray.fail2ban_enabled)
         try:
             sub_port = int(getattr(self.state.xray, "sub_port", 0) or 0)
             ban = await self.guard.status(self.state.ssh, port=sub_port)
-            if not ban.active:
+            await self.xray.configure_fail2ban_logs(True)
+            has_active_inbounds = any(inbound.enable for inbound in self.state.xray.inbounds)
+            if not ban.active or has_active_inbounds:
                 ban = await self.guard.install(
                     self.state.ssh,
                     port=sub_port,
@@ -713,12 +912,20 @@ class Bot:
                     ssh_bantime=self.state.xray.fail2ban_ssh_bantime,
                     ssh_maxretry=int(self.state.xray.fail2ban_ssh_maxretry),
                     ignoreip=self.state.xray.fail2ban_ignoreip,
+                    logpath=self.xray.fail2ban_logpath(),
                 )
             self.ban = ban
+            if not ban.active:
+                await self.xray.configure_fail2ban_logs(False)
             self.state.xray.fail2ban_enabled = bool(ban.active)
             self.save()
             outcomes["fail2ban"] = "on" if ban.active else "off"
         except Exception as exc:
+            self.state.xray.fail2ban_enabled = previous_fail2ban
+            try:
+                await self.xray.configure_fail2ban_logs(previous_fail2ban, force=True)
+            except Exception as rollback_error:
+                log.warning("automatic Fail2Ban log-policy rollback failed: %s", type(rollback_error).__name__)
             log.debug("auto fail2ban skipped: %s", exc)
             outcomes["fail2ban"] = "skip"
         return outcomes
@@ -745,14 +952,14 @@ class Bot:
             self.serverless_status = await asyncio.to_thread(serverless.check_app, bot_id)
             if self.serverless_status.get("status") == "missing":
                 banner = i18n.t("TUI_SERVERLESS_WARN", "en", app_id=bot_id)
-                print("\033[1;33m%s\033[0m" % banner, file=sys.stderr, flush=True)
+                print(terminal_alert(banner, "warn"), file=sys.stderr, flush=True)
                 log.warning("%s", banner)
         supports = me.get("supports_inline_queries")
         if supports is None and "bot_inline_placeholder" in me:
             supports = me.get("bot_inline_placeholder") is not None
         if supports is False:
             banner = i18n.t("TUI_INLINE_WARN", "en")
-            print("\033[1;31m%s\033[0m" % banner, file=sys.stderr, flush=True)
+            print(terminal_alert(banner, "bad"), file=sys.stderr, flush=True)
             log.warning("%s", banner)
             self.inline_enabled = False
             return False
@@ -802,6 +1009,10 @@ class Bot:
 
     async def run(self) -> None:
         app = await self.boot()
+        try:
+            await self.refresh_runtime_identity("startup")
+        except Exception as exc:
+            log.debug("startup runtime identity refresh skipped: %s", type(exc).__name__)
         await self.check_inline_mode()
         if self.xray.tgcloud_token and not self.serverless_digest:
             try:
@@ -817,13 +1028,20 @@ class Bot:
             await self.notify_start()
         except Exception as exc:
             log.warning("the notification poller was skipped: %s", exc)
+        try:
+            await self.turn_scan_start()
+        except Exception as exc:
+            log.warning("the turn relay scanner was skipped: %s", exc)
         if os.geteuid() == 0:
             try:
                 await self.track(self.ensure_cores_warm(), "cores_warmup")
                 await self.track(self.auto_protect(), "auto_protect")
             except Exception as exc:
                 log.debug("cores warmup not scheduled: %s", exc)
-        await app.run()
+        try:
+            await app.run()
+        finally:
+            await self.stop_background_tasks()
 
     async def verify_update(self) -> None:
         if getattr(self.state.xray, "purged_auto_raw", False):
@@ -1037,6 +1255,12 @@ class Bot:
             return int(res.get("id") or res.get("msg_id") or 0)
         return int(getattr(res, "id", 0) or getattr(res, "msg_id", 0) or 0)
 
+    async def reply(self, chat_id: int, msg_id: int, rich: object) -> int:
+        if msg_id:
+            await self.render(chat_id, msg_id, rich)
+            return 0
+        return await self.send(chat_id, rich)
+
     async def send_progress(self, chat_id: int, rich: object) -> int:
         if "send" in self.__dict__:
             return 0
@@ -1054,6 +1278,9 @@ class Bot:
     async def render(self, chat_id: int, msg_id: int, rich: object) -> None:
         if self.app is None:
             return
+        if not chat_id:
+            log.warning("render skipped without a chat target")
+            return
         key = (int(chat_id or 0), int(msg_id or 0))
         digest = self.render_digest(rich)
         now = time.monotonic()
@@ -1064,10 +1291,13 @@ class Bot:
             try:
                 await self.app.edit_rich(chat_id, msg_id, rich, via="mt")
                 self.remember_render(key, digest, now)
-                return
             except Exception as exc:
-                log.warning("edit failed: %s", exc)
-        if not msg_id or self.quiet("send:%d" % key[0], RENDER_QUIET):
+                if "message is not modified" in str(exc).lower():
+                    self.remember_render(key, digest, now)
+                else:
+                    log.warning("edit failed for callback message %s/%s: %s", chat_id, msg_id, exc)
+            return
+        if self.quiet("send:%d" % key[0], RENDER_QUIET):
             try:
                 await self.send(chat_id, rich)
                 self.remember_render(key, digest, now)
@@ -1214,6 +1444,7 @@ class Bot:
             "xr_dns_servers": xr.dns_csv(),
             "xr_api_port": str(xr.api_port),
             "xr_access_log": xr.access_log,
+            "xr_mask_address": xr.mask_address or "off",
             "xr_tunnel_host": xr.tunnel_host,
             "xr_tunnel_key": "",
             "xr_tgcloud_key": "",
@@ -1299,6 +1530,73 @@ class Bot:
         except Exception:
             return ""
         return ""
+
+    @staticmethod
+    def _callback_int(value: object, positive: bool = False) -> int:
+        if isinstance(value, bool):
+            return 0
+        if isinstance(value, int):
+            number = value
+        elif isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value.strip()):
+            try:
+                number = int(value.strip())
+            except ValueError:
+                return 0
+        else:
+            return 0
+        if not number or (positive and number < 0):
+            return 0
+        return number
+
+    @classmethod
+    def _callback_peer_chat(cls, peer: object) -> int:
+        if not isinstance(peer, dict):
+            return 0
+        kind = str(peer.get("_") or "")
+        if kind == "peerUser":
+            return cls._callback_int(peer.get("user_id"), positive=True)
+        if kind == "peerChat":
+            ident = cls._callback_int(peer.get("chat_id"), positive=True)
+            return -ident if ident else 0
+        if kind == "peerChannel":
+            ident = cls._callback_int(peer.get("channel_id"), positive=True)
+            return -1000000000000 - ident if ident else 0
+        return 0
+
+    @classmethod
+    def _callback_target_from_raw(cls, raw: object, chat_id: int = 0, msg_id: int = 0) -> tuple[int, int]:
+        if not isinstance(raw, dict):
+            return chat_id, msg_id
+        sources = [raw]
+        for key in ("callback_query", "raw_update", "message"):
+            value = raw.get(key)
+            if isinstance(value, dict):
+                sources.append(value)
+        for source in sources:
+            message = source.get("message")
+            message = message if isinstance(message, dict) else {}
+            chat = source.get("chat")
+            chat = chat if isinstance(chat, dict) else {}
+            message_chat = message.get("chat")
+            message_chat = message_chat if isinstance(message_chat, dict) else {}
+            raw_chat = cls._callback_int(source.get("chat_id"))
+            raw_chat = raw_chat or cls._callback_int(chat.get("id"))
+            raw_chat = raw_chat or cls._callback_int(message_chat.get("id"))
+            raw_chat = raw_chat or cls._callback_peer_chat(source.get("peer"))
+            raw_msg = cls._callback_int(source.get("msg_id"), positive=True)
+            raw_msg = raw_msg or cls._callback_int(source.get("message_id"), positive=True)
+            raw_msg = raw_msg or cls._callback_int(message.get("message_id"), positive=True)
+            raw_msg = raw_msg or cls._callback_int(message.get("id"), positive=True)
+            target_chat = chat_id or raw_chat
+            target_msg = msg_id or raw_msg
+            if target_chat and target_msg:
+                return target_chat, target_msg
+        return chat_id, msg_id
+
+    def callback_target(self, evt: object) -> tuple[int, int]:
+        chat_id = self._callback_int(getattr(evt, "chat_id", 0))
+        msg_id = self._callback_int(getattr(evt, "msg_id", 0), positive=True)
+        return self._callback_target_from_raw(getattr(evt, "raw", None), chat_id, msg_id)
 
     def extract_inline_id(self, evt: object) -> Any:
         direct = getattr(evt, "inline_message_id", None)
@@ -1399,14 +1697,23 @@ class Bot:
                 log.warning("mt inline fallback edit failed: %s", exc2)
         return False
 
-    async def run_callback_ipscan(self, inline_id: Any, chat_id: int, msg_id: int, raw_target: str) -> None:
+    async def run_callback_ipscan(
+        self,
+        inline_id: Any,
+        chat_id: int,
+        msg_id: int,
+        raw_target: str,
+        back: str = "",
+        retry: str = "",
+    ) -> None:
         loading = ipscan.scanning_screen(raw_target, self.language)
         if inline_id is not None:
             await self.edit_inline_rich(inline_id, loading)
         elif chat_id and msg_id:
             await self.render(chat_id, msg_id, loading)
         report = await ipscan.full_scan_async(raw_target, default_target=self.default_scan_target())
-        card, kbd = ipscan.rich_report(report, self.language)
+        buttons = ipscan.report_buttons(self.language, retry=retry, back=back) if (retry or back) else None
+        card, kbd = ipscan.rich_report(report, self.language, buttons)
         if inline_id is not None:
             await self.edit_inline_rich(inline_id, card, reply_markup=kbd)
         elif chat_id and msg_id:
@@ -1705,16 +2012,18 @@ class Bot:
                 await self.toast(evt, self.tr()("TOAST_RATE"), alert=True)
             return
         data = str(getattr(evt, "data", "") or "")
-        raw_chat = getattr(evt, "chat_id", 0)
-        raw_msg = getattr(evt, "msg_id", 0)
-        chat_id = int(raw_chat or 0) if isinstance(raw_chat, (int, str)) and str(raw_chat).lstrip("-").isdigit() else 0
-        msg_id = int(raw_msg or 0) if isinstance(raw_msg, (int, str)) and str(raw_msg).lstrip("-").isdigit() else 0
+        chat_id, msg_id = self.callback_target(evt)
         who = int(getattr(evt, "from_id", 0) or 0)
         if data.startswith("ipscan:"):
             inline_id = self.extract_inline_id(evt)
             target = data.split(":", 2)[2] if data.count(":") >= 2 else "self"
             await self.toast(evt, self.tr()("IPSCAN_TOAST_START"))
-            await self.run_callback_ipscan(inline_id, chat_id, msg_id, target)
+            back = "nav:protect" if inline_id is None and chat_id and msg_id else ""
+            await self.run_callback_ipscan(inline_id, chat_id, msg_id, target, back=back, retry=data if back else "")
+            return
+        if data.startswith("ft:") and not (chat_id and msg_id):
+            log.warning("FreeTurn callback ignored without an editable source message: %s", data[:48])
+            await self.toast(evt, self.tr()("UI_ACTION_FAILED"), alert=True)
             return
         if self.is_busy() and not is_navigation(data) and not CONFIRM_STEPS.match(data):
             if self.quiet("busy", BUSY_QUIET):
@@ -1745,7 +2054,7 @@ class Bot:
                 if self.quiet("busy", BUSY_QUIET):
                     await self.toast(evt, self.tr()("TOAST_BUSY"), alert=True)
                 return
-        if self.slow_action(data):
+        if msg_id and self.slow_action(data):
             try:
                 await self.render(chat_id, msg_id, screens.busy_screen("", self.language))
             except Exception as exc:
@@ -1815,7 +2124,7 @@ class Bot:
             log.exception("callback failed: %s", data)
             await self.render(chat_id, msg_id, screens.error_screen(self.view(), self.tr()("ERR_CRASH_TITLE"), f"{type(exc).__name__}: {exc}"))
             return
-        if data.startswith("xr:") and not data.startswith(("xr:home", "xr:in:nav")):
+        if data.startswith("xr:") and not data.startswith(("xr:home", "xr:in:nav", "xr:qr:")):
             try:
                 await self.subs_sync()
             except Exception as exc:
@@ -1831,7 +2140,7 @@ class Bot:
 
     def slow_action(self, data: str) -> bool:
         text = str(data or "")
-        if not text.startswith(LOADING_MARKS):
+        if not text.startswith(LOADING_MARKS) or text.startswith("xr:qr:"):
             return False
         return text not in LOADING_SKIP
 
@@ -1967,6 +2276,9 @@ class Bot:
             return
         if page == "tools":
             await self.debug.route(chat_id, msg_id, "dbg:home")
+            return
+        if page == "protect":
+            await self.debug.route(chat_id, msg_id, "dbg:protect")
             return
         if page == "update":
             await self.update_action(chat_id, msg_id, "show", "")
@@ -2249,7 +2561,9 @@ class Bot:
                 msg_id,
                 screens.busy_screen(t("BUSY_FB_ENABLE"), self.language, [t("BUSY_STEP_JAIL"), t("BUSY_STEP_CHECK"), t("BUSY_STEP_RESTART")]),
             )
+            previous_fail2ban = bool(self.state.xray.fail2ban_enabled)
             try:
+                await self.xray.configure_fail2ban_logs(True)
                 self.ban = await self.guard.install(
                     self.state.ssh,
                     port=port,
@@ -2257,11 +2571,21 @@ class Bot:
                     ssh_bantime=self.state.xray.fail2ban_ssh_bantime,
                     ssh_maxretry=int(self.state.xray.fail2ban_ssh_maxretry),
                     ignoreip=self.state.xray.fail2ban_ignoreip,
+                    logpath=self.xray.fail2ban_logpath(),
                 )
-            except RpcError as exc:
-                await self.render(chat_id, msg_id, screens.ban_screen(self.view(error=exc.message)))
+            except (RpcError, PanelError) as exc:
+                try:
+                    await self.xray.configure_fail2ban_logs(previous_fail2ban)
+                except Exception as rollback_error:
+                    log.warning("Fail2Ban install log-policy rollback failed: %s", type(rollback_error).__name__)
+                self.state.xray.fail2ban_enabled = previous_fail2ban
+                self.save()
+                await self.render(chat_id, msg_id, screens.ban_screen(self.view(error=exc.message if hasattr(exc, "message") else str(exc))))
                 return
-            self.state.xray.fail2ban_enabled = True
+            active = bool(getattr(self.ban, "active", False))
+            if not active:
+                await self.xray.configure_fail2ban_logs(False)
+            self.state.xray.fail2ban_enabled = active
             self.save()
             await self.render(chat_id, msg_id, screens.ban_screen(self.view(notice=t("FB_NOTICE_ON"))))
             return
@@ -2271,12 +2595,17 @@ class Bot:
             except RpcError as exc:
                 await self.render(chat_id, msg_id, screens.ban_screen(self.view(error=exc.message)))
                 return
+            try:
+                await self.xray.configure_fail2ban_logs(False)
+            except Exception as exc:
+                log.warning("could not restore private Xray log masking after Fail2Ban removal: %s", type(exc).__name__)
             self.state.xray.fail2ban_enabled = False
             self.save()
             await self.render(chat_id, msg_id, screens.ban_screen(self.view(notice=t("FB_NOTICE_OFF"))))
             return
         if action == "reset":
             try:
+                await self.xray.configure_fail2ban_logs(True)
                 self.ban = await self.guard.remove(self.state.ssh, port=port)
                 self.ban = await self.guard.install(
                     self.state.ssh,
@@ -2285,10 +2614,13 @@ class Bot:
                     ssh_bantime=self.state.xray.fail2ban_ssh_bantime,
                     ssh_maxretry=int(self.state.xray.fail2ban_ssh_maxretry),
                     ignoreip=self.state.xray.fail2ban_ignoreip,
+                    logpath=self.xray.fail2ban_logpath(),
                 )
-            except RpcError as exc:
-                await self.render(chat_id, msg_id, screens.ban_screen(self.view(error=exc.message)))
+            except (RpcError, PanelError) as exc:
+                await self.render(chat_id, msg_id, screens.ban_screen(self.view(error=exc.message if hasattr(exc, "message") else str(exc))))
                 return
+            self.state.xray.fail2ban_enabled = bool(getattr(self.ban, "active", False))
+            self.save()
             await self.render(chat_id, msg_id, screens.ban_screen(self.view(notice=t("FB_NOTICE_RESET"))))
             return
         if action == "status":
@@ -2297,7 +2629,21 @@ class Bot:
             except RpcError as exc:
                 await self.render(chat_id, msg_id, screens.ban_screen(self.view(error=exc.message)))
                 return
-            self.state.xray.fail2ban_enabled = self.ban.active
+            try:
+                await self.xray.configure_fail2ban_logs(self.ban.active)
+                if self.ban.active and any(inbound.enable for inbound in self.state.xray.inbounds):
+                    await self.guard.install(
+                        self.state.ssh,
+                        port=port,
+                        bantime=int(self.state.xray.fail2ban_bantime or DEFAULT_BANTIME),
+                        ssh_bantime=self.state.xray.fail2ban_ssh_bantime,
+                        ssh_maxretry=int(self.state.xray.fail2ban_ssh_maxretry),
+                        ignoreip=self.state.xray.fail2ban_ignoreip,
+                        logpath=self.xray.fail2ban_logpath(),
+                    )
+            except Exception as exc:
+                log.warning("could not align Fail2Ban with the current Xray logging policy: %s", type(exc).__name__)
+            self.state.xray.fail2ban_enabled = bool(self.ban.active)
             self.save()
             await self.render(chat_id, msg_id, screens.ban_screen(self.view(notice=t("FB_NOTICE_STATUS"))))
             return
@@ -2322,10 +2668,10 @@ class Bot:
             await self.render(chat_id, msg_id, screens.sshd_screen(self.view(notice=t("SSHD_NOTICE_REMOVE"))))
             return
         if action == "auth":
-            await self.harden(chat_id, password=value)
+            await self.harden(chat_id, msg_id=msg_id, password=value)
             return
         if action == "root":
-            await self.harden(chat_id, root=value)
+            await self.harden(chat_id, msg_id=msg_id, root=value)
             return
         await self.render(chat_id, msg_id, screens.sshd_screen(self.view()))
 
@@ -2333,6 +2679,15 @@ class Bot:
         parts = data.split(":")
         action = parts[1] if len(parts) > 1 else "home"
         sub = parts[2] if len(parts) > 2 else ""
+        if action == "network":
+            await self.debug.route(chat_id, msg_id, "dbg:network")
+            return
+        if action == "diagnostics":
+            await self.debug.route(chat_id, msg_id, "dbg:diagnostics")
+            return
+        if action == "protect":
+            await self.debug.route(chat_id, msg_id, "dbg:protect")
+            return
         if action == "scan":
             await self.debug.route(chat_id, msg_id, "dbg:scan:go" if sub == "go" else "dbg:scan")
             return
@@ -2347,7 +2702,7 @@ class Bot:
             return
         await self.debug.route(chat_id, msg_id, "dbg:home")
 
-    async def harden(self, chat_id: int, port: int = 0, password: str = "", root: str = "") -> None:
+    async def harden(self, chat_id: int, msg_id: int = 0, port: int = 0, password: str = "", root: str = "") -> None:
         actor = self.admin_id
         detail = "port=%d password=%s root=%s" % (int(port or 0), "set" if password else "-", "set" if root else "-")
         if password == "no":
@@ -2355,13 +2710,14 @@ class Bot:
                 self.sshd = await self.guard.ssh_status(self.state.ssh)
             except RpcError as exc:
                 self.audit.note(actor, "sshd:harden", "failed", detail)
-                await self.send(chat_id, screens.sshd_screen(self.view(error=exc.message)))
+                await self.reply(chat_id, msg_id, screens.sshd_screen(self.view(error=exc.message)))
                 return
             keys = self.sshd.key_list
             if not keys and not self.sshd.keys:
                 self.audit.note(actor, "sshd:harden", "blocked", "no public key in %s" % (self.sshd.key_path or "authorized_keys"))
-                await self.send(
+                await self.reply(
                     chat_id,
+                    msg_id,
                     screens.sshd_screen(
                         self.view(
                             error=self.tr()("SSHD_PW_BLOCKED", user=self.sshd.key_user or "root", path=self.sshd.key_path or "~/.ssh/authorized_keys"),
@@ -2374,20 +2730,20 @@ class Bot:
             self.sshd = await self.guard.ssh_apply(self.state.ssh, port=port, password=password, root=root)
         except RpcError as exc:
             self.audit.note(actor, "sshd:harden", "failed", detail)
-            await self.send(chat_id, screens.sshd_screen(self.view(error=exc.message)))
+            await self.reply(chat_id, msg_id, screens.sshd_screen(self.view(error=exc.message)))
             return
         self.audit.note(actor, "sshd:harden", "ok", detail)
         if port:
             self.save()
-        await self.send(chat_id, screens.sshd_screen(self.view(notice=self.tr()("SSHD_NOTICE_APPLIED"))))
+        await self.reply(chat_id, msg_id, screens.sshd_screen(self.view(notice=self.tr()("SSHD_NOTICE_APPLIED"))))
 
-    async def add_key(self, chat_id: int, public_key: str) -> None:
+    async def add_key(self, chat_id: int, public_key: str, msg_id: int = 0) -> None:
         actor = self.admin_id
         try:
             self.sshd = await self.guard.ssh_add_key(self.state.ssh, public_key)
         except RpcError as exc:
             self.audit.note(actor, "sshd:add-key", "failed")
-            await self.send(chat_id, screens.sshd_screen(self.view(error=exc.message)))
+            await self.reply(chat_id, msg_id, screens.sshd_screen(self.view(error=exc.message)))
             return
         self.audit.note(actor, "sshd:add-key", "ok")
-        await self.send(chat_id, screens.sshd_screen(self.view(notice=self.tr()("SSHD_NOTICE_KEY"))))
+        await self.reply(chat_id, msg_id, screens.sshd_screen(self.view(notice=self.tr()("SSHD_NOTICE_KEY"))))

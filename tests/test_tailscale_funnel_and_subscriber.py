@@ -38,7 +38,7 @@ def run(coro):
 
 
 def load_agent():
-    spec = importlib.util.spec_from_file_location("xray_agent_r24", XRAY_AGENT_PATH)
+    spec = importlib.util.spec_from_file_location("xray_agent_tailscale_funnel", XRAY_AGENT_PATH)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

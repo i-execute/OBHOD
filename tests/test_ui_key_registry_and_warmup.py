@@ -179,10 +179,12 @@ def test_string_catalog_keys_and_placeholders_match_across_languages_and_ast(lan
                         assert literal in i18n.RESERVED or i18n.has_key(literal, lang), f"{py_file.name}:{literal}"
 
 
-def test_simplified_navigation_eliminates_duplicate_hub_and_unknown_routes(tmp_path: Path) -> None:
+def test_category_navigation_eliminates_duplicate_hubs_and_unknown_routes(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     home_html = screens.home(bot.view()).to_html()
-    assert 'data="dbg:home"' in home_html
+    assert 'data="nav:tools"' in home_html
+    assert 'data="nav:protect"' in home_html
+    assert 'data="dbg:home"' not in home_html
     assert 'data="tools:home"' not in home_html
 
     settings_html = screens.settings(bot.view()).to_html()
@@ -192,22 +194,22 @@ def test_simplified_navigation_eliminates_duplicate_hub_and_unknown_routes(tmp_p
     assert 'data="nav:ban"' not in settings_html
 
     tools_html = dscreens.home(bot.debug.view()).to_html()
-    for tool_cb in (
-        "ft:fw",
-        "dbg:dd",
-        "nav:ban",
-        "nav:sshd",
-        "dbg:hp",
-        "dbg:ntf",
-        "dbg:dpi",
-        "dbg:vk",
-        "dbg:scan",
-        "dbg:trace",
-        "dbg:ports",
-        "dbg:scr",
-        "dbg:info",
-    ):
+    for tool_cb in ("dbg:network", "dbg:diagnostics", "vk:home", "nav:home"):
         assert f'data="{tool_cb}"' in tools_html, tool_cb
+    for hidden_cb in ("dbg:dd", "ft:fw", "dbg:scan", "dbg:dpi", "dbg:hp"):
+        assert f'data="{hidden_cb}"' not in tools_html, hidden_cb
+
+    network_html = dscreens.network_screen(bot.debug.view()).to_html()
+    for tool_cb in ("dbg:scan", "dbg:trace", "dbg:ports", "dbg:home"):
+        assert f'data="{tool_cb}"' in network_html, tool_cb
+
+    diagnostics_html = dscreens.diagnostics_screen(bot.debug.view()).to_html()
+    for tool_cb in ("dbg:dpi", "dbg:vk", "dbg:scr", "dbg:info", "dbg:home"):
+        assert f'data="{tool_cb}"' in diagnostics_html, tool_cb
+
+    protection_html = dscreens.protection_screen(bot.debug.view()).to_html()
+    for tool_cb in ("dbg:dd", "ft:fw", "nav:ban", "nav:sshd", "dbg:hp", "dbg:ntf", "nav:home"):
+        assert f'data="{tool_cb}"' in protection_html, tool_cb
 
     fw_html = ftscreens.fw_screen(bot.freeturn.view()).to_html()
     assert 'data="ft:fw"' in fw_html
@@ -222,6 +224,9 @@ def test_simplified_navigation_eliminates_duplicate_hub_and_unknown_routes(tmp_p
         ftscreens.home(bot.freeturn.view()),
         ftscreens.plan_screen(bot.freeturn.view()),
         dscreens.home(bot.debug.view()),
+        dscreens.network_screen(bot.debug.view()),
+        dscreens.diagnostics_screen(bot.debug.view()),
+        dscreens.protection_screen(bot.debug.view()),
         xscreens.home(bot.xray.view()),
     ]
     unknown_notice = i18n.t("HOME_NOTICE_UNKNOWN", bot.language)
@@ -339,7 +344,8 @@ def test_xscreens_back_rows_and_scan_buttons_stay_in_footer_and_localized() -> N
     )
     view_ru = xscreens.XrayView(state=state, lang="ru")
     home_ru = xscreens.home(view_ru).to_html()
-    assert i18n.t("UI_HOME", "ru") in home_ru
+    assert i18n.t("UI_BACK", "ru") in home_ru
+    assert 'data="nav:home"' in home_ru
     assert 'data="xr:home"' not in home_ru
 
     scan_ru = xscreens.scan_screen(view_ru, [short]).to_html()
@@ -357,7 +363,7 @@ def test_freeturn_agent_locale_env_nft_accept_policy_drop_and_iptables_order(
     import subprocess as sp
 
     spec = importlib.util.spec_from_file_location(
-        "freeturn_agent_r15",
+        "freeturn_agent_locale",
         Path(__file__).resolve().parent.parent / "Storage" / "remote" / "freeturn_agent.py",
     )
     assert spec and spec.loader
@@ -381,48 +387,9 @@ def test_freeturn_agent_locale_env_nft_accept_policy_drop_and_iptables_order(
     assert captured_env.get("LANG") == "C.UTF-8"
     assert captured_env.get("LC_ALL") == "C.UTF-8"
 
-    nft_ruleset = (
-        "table inet hostfw {\n"
-        "\tchain input {\n"
-        "\t\ttype filter hook input priority filter; policy accept;\n"
-        "\t\tct state established,related accept\n"
-        "\t\tcounter drop\n"
-        "\t}\n"
-        "}\n"
-    )
-    nft_cmds: list[list[str]] = []
-
-    def _fake_nft_run(argv: list[str], timeout: float = 15.0) -> tuple[int, str]:
-        nft_cmds.append(list(argv))
-        if argv[:3] == ["nft", "list", "ruleset"]:
-            return 0, nft_ruleset
-        return 0, ""
-
-    monkeypatch.setattr(agent.shutil, "which", lambda name: f"/usr/sbin/{name}")
-    monkeypatch.setattr(agent, "run_tool", _fake_nft_run)
-    monkeypatch.setattr(agent, "tool_text", lambda argv, timeout=15.0: nft_ruleset if argv[:3] == ["nft", "list", "ruleset"] else "")
-    agent.nft_open_port(56432, ["udp"])
-    assert ["nft", "insert", "rule", "inet", "hostfw", "input", "udp", "dport", "56432", "accept"] in nft_cmds
-
-    ipt_cmds: list[list[str]] = []
-    ipt_listing = (
-        "-P INPUT ACCEPT\n"
-        "-A INPUT -j DROP\n"
-        "-A INPUT -p udp -m udp --dport 56432 -j ACCEPT\n"
-    )
-    checks_left = [0, 1]
-
-    def _fake_ipt_run(argv: list[str], timeout: float = 15.0) -> tuple[int, str]:
-        ipt_cmds.append(list(argv))
-        if "-C" in argv:
-            return (checks_left.pop(0) if checks_left else 1), ""
-        return 0, ""
-
-    monkeypatch.setattr(agent, "run_tool", _fake_ipt_run)
-    monkeypatch.setattr(agent, "tool_text", lambda argv, timeout=15.0: ipt_listing)
-    agent._iptables_accept_above_drop("iptables", "udp", 56432)
-    assert ["iptables", "-D", "INPUT", "-p", "udp", "--dport", "56432", "-j", "ACCEPT"] in ipt_cmds
-    assert ["iptables", "-I", "INPUT", "1", "-p", "udp", "--dport", "56432", "-j", "ACCEPT"] in ipt_cmds
+    agent_body = (Path(__file__).resolve().parent.parent / "Storage" / "remote" / "freeturn_agent.py").read_text(encoding="utf-8")
+    assert "def nft_open_port" not in agent_body
+    assert "def ensure_apply_port_open" not in agent_body
 
     real_service = (Path(__file__).resolve().parent.parent / "Storage" / "obhod.service").read_text(encoding="utf-8")
     assert "ProtectSystem=strict" in real_service

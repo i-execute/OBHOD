@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import pytest
 
-from BOT import i18n, screens, subs, xscreens
+from BOT import i18n, release_versions, screens, subs, ui, xscreens
 from BOT.store import State
 from BOT.scan import ScanResult, security_fits
 from BOT.ui import MAX_BUTTONS, count_buttons
 from BOT.xray import NETWORKS, SECURITIES, XrayState, new_inbound
+from tests.fakes import make_inbound
 
 
 def view(security: str = "reality", network: str = "raw") -> xscreens.XrayView:
@@ -14,14 +15,17 @@ def view(security: str = "reality", network: str = "raw") -> xscreens.XrayView:
 
     state = XrayState()
     state.inbounds.append(new_inbound("vless", 443, network, security))
-    return xscreens.XrayView(state=state, core={"installed": True, "service": "active", "version": "26.10.31"})
+    return xscreens.XrayView(
+        state=state,
+        core={"installed": True, "service": "active", "version": release_versions.XRAY_MINIMUM_VERSION.removeprefix("v")},
+    )
 
 
 def test_home_and_core_line() -> None:
     item = view()
     html = xscreens.home(item).to_html()
     assert "Xray" in html
-    assert "26.10.31" in html
+    assert release_versions.XRAY_MINIMUM_VERSION.removeprefix("v") in html
     assert count_buttons(html) <= MAX_BUTTONS
     assert i18n.t("HOME_CORE_MISSING") in xscreens.core_line(xscreens.XrayView(state=item.state, core={"installed": False}), i18n.translator())
     assert i18n.t("HOME_CORE_MISSING", "zh") in xscreens.core_line(xscreens.XrayView(state=item.state, core={"installed": False}, lang="zh"), i18n.translator("zh"))
@@ -73,6 +77,32 @@ def test_links_screen_renders_links() -> None:
     html = xscreens.links_screen(view(), inbound, "host", links).to_html()
     assert "vless://uuid" in html
     assert "copy_text" in html
+    assert f'data="xr:qr:{inbound.id}:0"' in html
+    assert i18n.t("XR_LINKS_QR", name="owner") in html
+
+
+def test_links_qr_label_is_localized_and_icon_is_optional() -> None:
+    inbound = new_inbound("vless", 443, "raw", "reality")
+    links = [("owner", "vless://uuid@host:443?security=reality")]
+    original = ui.icons_on()
+    try:
+        for language in i18n.LANGUAGES:
+            item = view()
+            item.lang = language
+            html = xscreens.links_screen(item, inbound, "host", links).to_html()
+            assert i18n.t("XR_LINKS_QR", language, name="owner") in html
+
+        ui.use_icons(True)
+        with_icons = xscreens.links_screen(view(), inbound, "host", links).to_html()
+        assert "<tg-emoji" in with_icons
+        assert i18n.t("XR_LINKS_QR", name="owner") in with_icons
+
+        ui.use_icons(False)
+        without_icons = xscreens.links_screen(view(), inbound, "host", links).to_html()
+        assert "<tg-emoji" not in without_icons
+        assert i18n.t("XR_LINKS_QR", name="owner") in without_icons
+    finally:
+        ui.use_icons(original)
 
 
 def test_links_screen_moves_a_long_link_into_the_summary() -> None:
@@ -83,6 +113,7 @@ def test_links_screen_moves_a_long_link_into_the_summary() -> None:
     assert "<details>" in html
     assert long_link in html
     assert "copy_text" not in html
+    assert f'data="xr:qr:{inbound.id}:0"' in html
 
 
 def test_inbound_screen_offers_a_list_for_fixed_choices() -> None:
@@ -97,6 +128,9 @@ def test_inbound_screen_offers_a_list_for_fixed_choices() -> None:
 
 def test_inbound_screen_direct_link_without_clients() -> None:
     inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound.dest = "93.184.216.34:443"
+    inbound.sni = "example.com"
+    inbound.enable = True
     item = view()
     item.address = "203.0.113.10"
     html = xscreens.inbound_screen(item, inbound).to_html()
@@ -168,8 +202,7 @@ def test_subs_screen_keeps_one_link_in_a_collapsed_block() -> None:
     state.tunnel_host = "obhod-test.tail1234.ts.net:8443"
     state.tunnel_enabled = True
     state.sub_enabled = True
-    inbound = new_inbound("vless", 28443, "raw", "reality")
-    inbound.make_client("owner")
+    inbound = make_inbound("reality", "raw", 28443)
     state.add(inbound)
     bundle = subs.aggregate(state, [], "203.0.113.10", 30960)
     html = xscreens.subs_screen(xscreens.XrayView(state=state, lang="en", bundle=bundle, address="203.0.113.10"), []).to_html()
@@ -182,7 +215,7 @@ def test_subs_screen_keeps_one_link_in_a_collapsed_block() -> None:
 def test_core_screen_with_and_without_state() -> None:
     item = view()
     html = xscreens.core_screen(item).to_html()
-    assert "26.10.31" in html
+    assert release_versions.XRAY_MINIMUM_VERSION.removeprefix("v") in html
     empty = xscreens.XrayView(state=item.state)
     assert i18n.t("XR_CORE_UNKNOWN") in xscreens.core_screen(empty).to_html()
 
@@ -236,8 +269,8 @@ def test_confirm_logs_busy() -> None:
 
 
 def test_version_row_and_defaults() -> None:
-    assert "xr:core:ver:latest" in xscreens.version_row("v26.10.31")
-    assert len(xscreens.default_targets()) >= 100
+    assert "xr:core:ver:latest" in xscreens.version_row(release_versions.XRAY_MINIMUM_VERSION)
+    assert xscreens.default_targets() == []
     assert xscreens.stat_line(new_inbound("vless", 443, "raw", "reality")) == "vless 443 raw reality"
 
 

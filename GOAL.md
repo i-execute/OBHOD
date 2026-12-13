@@ -1,17 +1,14 @@
 # GOAL
+Цель: Xray subscriptions remain disabled until a user-supplied server tag is persisted (Skip stores the hostname); tagged subscription titles are used for Tailscale and Telegram Serverless only; every subscription-screen display validates links and attempts safe repair with diagnostics, without touching FreeTurn.
 
-Подготовить текущую рабочую ветку OBHOD к немедленному review и push в GitHub: дать пользователю работающие и безопасно объяснённые инструменты RKN/Anti-DDoS, завершённую навигацию экранов и согласованный интерфейс на английском, русском и китайском.
-
-## Release scope
-
-- Native `nftables` Anti-DDoS/RKN protection is installable, observable and manageable from **Tools → Anti-DDoS**: source lists and last-good cache, allowlists/exceptions/manual bans, safe diagnostics, bounded logs/statistics, an explicit rule reapply/recovery flow, and scheduled source updates.
-- The installer copies every required agent and updater, reports an activation failure instead of claiming protection is active, and creates and removes its RKN update/statistics units together with the installation.
-- Every related bot route has a usable screen, bounded Telegram callback/UI output, safe confirmation for disruptive recovery/download actions, and matching `en`, `ru`, and `zh` catalog keys/placeholders.
-- The RKN-Guard v3 binary download remains an explicitly separate, pinned and verified diagnostic tool; it does not silently switch the active firewall backend or alter rules.
-- Release documentation, GitHub Actions and local commands describe the code that is actually shipped. The push gate is the full test suite, i18n audit, watchdog policy/baseline verification, lint, whitespace check, and a credential review.
+## Критерии готовности
+- [ ] Tag prompt supports manual value and Skip→hostname; safely persists OBHOD_TAG in env and survives update/bootstrap — check: config/bootstrap/installer tests
+- [ ] Missing tag blocks Xray subscription display, sync and remote access; FreeTurn remains unchanged — check: regression tests
+- [ ] `OBHOD <tag>` is the profile title on Tailscale and Serverless; VLESS link names and FreeTurn unchanged — check: registry/header/static-config tests
+- [ ] Every subscription-screen render validates status and exact full Xray list; failures trigger repair and visible secret-safe diagnostics — check: unit/integration/error-path tests
+- [ ] Final full test, watchdog and lint run succeeds — check: recorded command outputs
+- [ ] Complete changed files are packaged and delivered in Telegram — check: Telegram API success plus archive contents
 
 ## Boundaries
-
-- Preserve accumulated working-tree changes; do not reset, discard, live-deploy, or expose credentials, URLs, keys, or user state.
-- The audit-only lifecycle/RKN candidate outside this repository is not a production integration. Do not claim power-loss or host-wide transactional guarantees that the shipped implementation has not established.
-- Keep the project reviewable: document limitations and operational recovery steps instead of hiding failed checks or unsafe actions.
+- Do not live-deploy or expose credentials/URLs/keys. Do not modify FreeTurn behavior.
+- Preserve pre-existing uncommitted work; only add task-related changes.

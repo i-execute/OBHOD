@@ -12,7 +12,7 @@ from BOT.config import ConfigError
 from BOT.guard import SshState
 from BOT.models import ModelError
 from BOT.xray import API_PORT, SUB_PORT, new_inbound
-from tests.fakes import FakeEvent, FakeFtControl, make_bot, make_config
+from tests.fakes import FakeEvent, FakeFtControl, make_bot, make_config, make_inbound
 
 
 def run(coro: object) -> None:
@@ -58,6 +58,46 @@ def test_outgoing_or_unknown_sender_is_ignored(tmp_path: Path, event: dict) -> N
     assert not bot.sent
 
 
+def test_literal_hostname_uses_the_hostname_executable(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from BOT import runtime
+
+    seen = []
+
+    def run(argv, **kwargs):
+        seen.append((argv, kwargs))
+        return SimpleNamespace(returncode=0, stdout="node-a\n")
+
+    monkeypatch.setattr(runtime.subprocess, "run", run)
+    assert runtime.literal_hostname() == "node-a"
+    assert seen[0][0] == ["hostname"]
+
+
+def test_runtime_identity_persists_cloudflared_refresh(tmp_path: Path, monkeypatch) -> None:
+    from BOT.cloudflared import CloudflaredState
+
+    bot = make_bot(tmp_path)
+
+    class Cloudflared:
+        async def status(self, cfg: object) -> CloudflaredState:
+            return CloudflaredState(installed=True, version="2026.11.1", service="active", url="https://short.trycloudflare.com")
+
+    async def tunnel_meta() -> bool:
+        return False
+
+    async def sync(force: bool = False) -> bool:
+        return False
+
+    bot.xray.cloudflared = Cloudflared()
+    monkeypatch.setattr(appmod, "literal_hostname", lambda: "node-a")
+    monkeypatch.setattr(appmod, "public_address", lambda: "")
+    monkeypatch.setattr(bot.xray, "refresh_tunnel_meta", tunnel_meta)
+    monkeypatch.setattr(bot, "subs_sync", sync)
+    result = asyncio.run(bot.refresh_runtime_identity("test"))
+    assert result["hostname"] == "node-a"
+    assert bot.store.load().cloudflared.url == "https://short.trycloudflare.com"
+
+
 def test_product_version_is_single_sourced_into_telegram_client(tmp_path: Path, monkeypatch) -> None:
     captured = {}
 
@@ -84,6 +124,36 @@ def test_product_version_is_single_sourced_into_telegram_client(tmp_path: Path, 
     assert captured["app_version"] == version.VERSION
 
 
+def test_boot_forwards_custom_mtproto_dc_host_and_port(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = {}
+
+    class FakeGoyGram:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def on_msg(self, **kwargs):
+            pass
+
+        def on_cb(self, **kwargs):
+            pass
+
+        def on_inline(self, **kwargs):
+            pass
+
+        def on_update(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(appmod, "GoyGram", FakeGoyGram)
+    bot = make_bot(tmp_path)
+    bot.cfg.dc_host = "149.154.167.50"
+    bot.cfg.dc_port = 80
+    asyncio.run(bot.boot())
+    assert captured["mt_host"] == "149.154.167.50"
+    assert captured["mt_port"] == 80
+    assert captured["default_transport"] == "mtproto"
+    assert captured["intake"] == "mtproto"
+
+
 def test_start_is_registered_once(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     app = asyncio.run(bot.boot())
@@ -99,9 +169,9 @@ def test_start_is_registered_once(tmp_path: Path) -> None:
 
 def test_navigation_renders_every_page(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
-    for page in ("home", "server", "ssh", "settings", "ban", "sshd", "help", "xray", "other"):
+    for page in ("home", "server", "ssh", "settings", "ban", "sshd", "help", "tools", "protect", "xray", "other"):
         run(bot.route(1, 0, f"nav:{page}"))
-    assert len(bot.rendered) == 9
+    assert len(bot.rendered) == 11
 
 
 def test_unknown_callback_falls_back(tmp_path: Path) -> None:
@@ -323,6 +393,35 @@ def test_callback_pipeline_registers_admin(tmp_path: Path) -> None:
     assert bot.rendered
 
 
+def test_qr_callback_sends_a_local_photo_only_for_the_admin(tmp_path: Path) -> None:
+    bot = make_bot(tmp_path)
+    inbound = make_inbound()
+    bot.state.xray.add(inbound)
+    bot.state.xray.sub_address = "203.0.113.10"
+    data = f"xr:qr:{inbound.id}:0"
+
+    admin_event = FakeEvent(chat_id=7, msg_id=41, from_id=7, data=data)
+
+    async def finish_admin_callback() -> None:
+        await bot.on_callback(admin_event)
+        await bot.idle()
+
+    run(finish_admin_callback())
+    assert len(bot.app.photos) == 1
+    sent = bot.app.photos[0]
+    assert sent["chat_id"] == 7
+    assert sent["photo"].startswith(b"\x89PNG\r\n\x1a\n")
+    assert sent["caption"] == i18n.t("XR_LINKS_QR", name="owner")
+    assert sent["via"] == "mt"
+    assert sent["file_name"] == "vless-qr.png"
+    assert sent["reply_to"] == 41
+    assert bot.rendered == []
+
+    outsider_event = FakeEvent(chat_id=99, msg_id=42, from_id=99, data=data)
+    run(bot.on_callback(outsider_event))
+    assert len(bot.app.photos) == 1
+
+
 def test_ban_and_sshd_callbacks(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     for data in ("fb:install", "fb:status", "fb:reset", "fb:remove", "sshd:status", "sshd:auth:no", "sshd:root:no", "sshd:remove"):
@@ -480,6 +579,23 @@ def test_freeturm_is_reachable_from_the_router(tmp_path: Path) -> None:
     assert bot.state.freeturn.installed is True
 
 
+def test_turn_scan_updates_the_existing_ddos_allow_policy(tmp_path: Path) -> None:
+    from BOT import antiddos
+
+    bot = make_bot(tmp_path)
+    control = FakeFtControl()
+    control.relay_addresses = ["8.8.8.8", "85.217.140.2"]
+    bot.freeturn.control = control
+    state = asyncio.run(control.probe())
+    bot.freeturn.state = state
+    bot.state.freeturn = state
+    assert asyncio.run(bot.turn_scan_once()) is True
+    policy = antiddos.Policy.from_dict(bot.state.ddos)
+    assert policy.freeturn_ports == [56123]
+    assert policy.turn_allow == ["8.8.8.8"]
+    assert bot.store.load().turn_scan.cidrs == ["8.8.8.8"]
+
+
 def test_core_switch_between_the_two_engines(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     run(bot.route(1, 0, "core:show"))
@@ -501,8 +617,7 @@ def test_freeturm_inline_inputs_are_routed(tmp_path: Path) -> None:
 
 def test_a_new_inbound_is_pushed_to_the_live_subscription(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
-    inbound = new_inbound("vless", 443, "raw", "reality")
-    inbound.make_client("owner")
+    inbound = make_inbound()
     bot.state.xray.add(inbound)
     bot.state.xray.sub_address = "203.0.113.10"
     bot.state.xray.sub_enabled = True
@@ -515,6 +630,7 @@ def test_a_new_inbound_is_pushed_to_the_live_subscription(tmp_path: Path) -> Non
     again = asyncio.run(bot.subs_sync())
     assert again is False
     extra = new_inbound("vless", 8443, "grpc", "tls")
+    extra.enable = True
     extra.make_client("owner")
     bot.state.xray.add(extra)
     assert asyncio.run(bot.subs_sync()) is True
@@ -528,8 +644,7 @@ def test_telegram_serverless_subscription_refreshes_for_new_inbounds(tmp_path: P
     bot.xray.tgcloud_token = "app" + "123456" + ":" + "A" * 32
     pushes = []
     monkeypatch.setattr(serverless, "publish_static", lambda token, files: pushes.append((token, dict(files))) or {})
-    first = new_inbound("vless", 443, "raw", "reality")
-    first.make_client("owner")
+    first = make_inbound()
     bot.state.xray.add(first)
     assert asyncio.run(bot.subs_sync(force=True)) is True
     first_files = pushes[-1][1]
@@ -537,6 +652,7 @@ def test_telegram_serverless_subscription_refreshes_for_new_inbounds(tmp_path: P
     first_payload = next(iter(first_files.values())).strip()
     assert len(base64.b64decode(first_payload, validate=True).decode().splitlines()) == 1
     second = new_inbound("vless", 8443, "grpc", "tls")
+    second.enable = True
     second.make_client("owner")
     bot.state.xray.add(second)
     assert asyncio.run(bot.subs_sync()) is True
@@ -568,8 +684,7 @@ def test_serverless_input_shows_progress_then_both_subscription_links(tmp_path: 
     bot.state.xray.sub_address = "203.0.113.10"
     bot.state.xray.tunnel_host = "obhod.tail1234.ts.net"
     bot.state.xray.tunnel_enabled = True
-    inbound = new_inbound("vless", 443, "raw", "reality")
-    inbound.make_client("owner")
+    inbound = make_inbound()
     bot.state.xray.add(inbound)
     uploaded = []
     monkeypatch.setattr(serverless, "verify_token", lambda value: {"app_id": "123456", "revision": 7})

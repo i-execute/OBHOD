@@ -1,9 +1,11 @@
 import errno
+import glob
 import json
 import ipaddress
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,6 +26,7 @@ ACTION_FILE = os.path.join(ACTION_DIR, JAIL + ".conf")
 SSHD_CONFIG = "/etc/ssh/sshd_config"
 SSHD_DROPIN = "/etc/ssh/sshd_config.d"
 XRAY_LOG = "/var/log/xray/access.log"
+INBOUND_ACCESS_LOG_GLOB = "/var/log/obhod/xray/inbound-*/access.log"
 SUB_LOG = "/var/log/xray/sub.log"
 JAIL_SUB = "obhod-subs"
 JAIL_SEC = "obhod-security"
@@ -42,6 +45,7 @@ DEFAULT_SSH_BANTIME = "7d"
 DEFAULT_SSH_FINDTIME = 3600
 DEFAULT_SSH_MAXRETRY = 3
 DEFAULT_IGNORE = "127.0.0.1/8 ::1"
+MODAT_CIDRS = ("85.217.140.0/24", "85.217.149.0/24")
 DURATION = re.compile(r"^[1-9][0-9]{0,4}[smhdw]$")
 
 LIMIT_FILTER = "\n".join(
@@ -74,7 +78,7 @@ SUB_FILTER = "\n".join(
 HONEY_FILTER = "\n".join(
     [
         "[Definition]",
-        "failregex = ^honeypot ip=<HOST> port=\\d+ proto=\\w+ event=\\w+ ",
+        "failregex = ^honeypot ip=<HOST> port=\\d+ proto=\\w+ event=\\w+(?:\\s|$)",
         "ignoreregex =",
         "",
     ]
@@ -297,12 +301,26 @@ def safe_address(value, label="the ip address"):
     return text
 
 
+def _forbidden_exception(value):
+    try:
+        network = ipaddress.ip_network(str(value or ""), strict=False)
+    except ValueError:
+        return True
+    return isinstance(network, ipaddress.IPv4Network) and any(network.overlaps(ipaddress.ip_network(item)) for item in MODAT_CIDRS)
+
+
 def safe_ignore(value):
     text = str(value or "").strip() or DEFAULT_IGNORE
     items = [item for item in text.replace(",", " ").split() if item]
     if len(items) > 16:
         raise ScriptError("bad_arg", "the ignore list is too long", "args")
-    checked = [safe_address(item, "the ignore list entry") for item in items]
+    checked = []
+    for item in items:
+        address = safe_address(item, "the ignore list entry")
+        if _forbidden_exception(address):
+            raise ScriptError("blocked_exemption", "Modat networks cannot be ignored or unbanned", "args")
+        if address not in checked:
+            checked.append(address)
     return " ".join(checked) or DEFAULT_IGNORE
 
 
@@ -311,6 +329,34 @@ def safe_path(value, label="the log path"):
     if not SAFE_PATH.match(text) or ".." in text.split("/"):
         raise ScriptError("bad_arg", "%s must be a simple absolute path" % label, "args")
     return text
+
+
+def validate_xray_logpath(value):
+    text = str(value or "").strip()
+    if text != INBOUND_ACCESS_LOG_GLOB:
+        return safe_path(text, "the access log path")
+    matches = []
+    for item in glob.glob(text):
+        try:
+            if stat.S_ISREG(os.lstat(item).st_mode):
+                matches.append(item)
+        except OSError:
+            continue
+    if not matches:
+        raise ScriptError("log_missing", "the per-inbound Xray access-log pattern has no matching files", "logs")
+    return text
+
+
+def prepare_log_targets(targets):
+    for target in targets:
+        if glob.has_magic(target):
+            continue
+        folder = os.path.dirname(target)
+        if folder and not os.path.isdir(folder):
+            os.makedirs(folder, exist_ok=True)
+        if folder and not os.path.isfile(target):
+            with open(target, "a", encoding="utf-8"):
+                pass
 
 
 def safe_port_list(values):
@@ -550,7 +596,7 @@ def install(flags):
     ssh_findtime = seconds_of(flags.get("ssh_findtime", DEFAULT_SSH_FINDTIME), DEFAULT_SSH_FINDTIME)
     ssh_maxretry = minutes_of(flags.get("ssh_maxretry", DEFAULT_SSH_MAXRETRY), DEFAULT_SSH_MAXRETRY)
     ignore = safe_ignore(flags.get("ignoreip", DEFAULT_IGNORE))
-    logpath = safe_path(flags.get("logpath", XRAY_LOG), "the access log path")
+    logpath = validate_xray_logpath(flags.get("logpath", XRAY_LOG))
     sub_log = safe_path(flags.get("sublog", SUB_LOG), "the subscription log path")
     sec_log = safe_path(flags.get("seclog", SECLOG), "the security log path")
     security = flag_on(flags.get("security"), True)
@@ -622,13 +668,7 @@ def install(flags):
         )
 
     write_jails(backend)
-    for target in (logpath, sub_log, sec_log, honey_log):
-        folder = os.path.dirname(target)
-        if folder and not os.path.isdir(folder):
-            os.makedirs(folder, exist_ok=True)
-        if folder and not os.path.isfile(target):
-            with open(target, "a", encoding="utf-8"):
-                pass
+    prepare_log_targets((logpath, sub_log, sec_log, honey_log))
     note("jail files are written")
     code, text = run(["fail2ban-client", "-t"], timeout=120)
     if code != 0 and "log file" in text.lower() and backend != "systemd" and systemd_backend_ready():
@@ -680,6 +720,8 @@ def uninstall(flags):
 
 def set_ban(flags, ban):
     address = safe_address(flags.get("ip", ""))
+    if not ban and _forbidden_exception(address):
+        raise ScriptError("blocked_exemption", "Modat networks cannot be ignored or unbanned", "unban")
     if not have("fail2ban-client"):
         raise ScriptError("not_installed", "fail2ban is not installed on the server", "ban")
     action = "banip" if ban else "unbanip"

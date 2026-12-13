@@ -490,7 +490,7 @@ class VKCallsPanel:
             await self.bot.send(chat_id, vkscreens.home_screen(self.tr().language, notice=self.tr()("VKCALLS_AUTH_OK", user_id=user_id), authorized=True))
             return True
         if token:
-            await self.schedule_token_delete(chat_id, msg_id)
+            await self.schedule_token_delete(chat_id, msg_id, immediate=chat_id != int(self.bot.admin_id or 0))
             await self.bot.send(chat_id, vkscreens.home_screen(self.tr().language, error=self.tr()("VKCALLS_AUTH_REQUIRED")))
             return True
         return False

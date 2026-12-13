@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from BOT import release_versions
 from BOT.app import Bot
 from BOT.guard import BanState, SshState
 from BOT.store import State
@@ -44,6 +45,7 @@ class FakeApp:
     def __init__(self) -> None:
         self.deleted: list[tuple[int, int]] = []
         self.messages: list[dict[str, Any]] = []
+        self.photos: list[dict[str, Any]] = []
         self.sent_rich: list[dict[str, Any]] = []
         self.edited_rich: list[dict[str, Any]] = []
         self.inline_edits: list[dict[str, Any]] = []
@@ -57,6 +59,10 @@ class FakeApp:
 
     async def send_msg(self, chat_id: int, text: str, **kw: Any) -> None:
         self.messages.append({"chat_id": int(chat_id), "text": text, **kw})
+
+    async def send_photo(self, chat_id: int, photo: Any, caption: str = "", **kw: Any) -> None:
+        content = photo.getvalue() if hasattr(photo, "getvalue") else bytes(photo)
+        self.photos.append({"chat_id": int(chat_id), "photo": content, "caption": caption, **kw})
 
     async def send_rich(self, chat_id: int, rich: Any, **kw: Any) -> None:
         self.sent_rich.append({"chat_id": int(chat_id), "rich": rich, **kw})
@@ -405,10 +411,12 @@ class FakeFtControl:
             {
                 "installed": True,
                 "running": True,
+                "listening": True,
+                "listen_ports": [56123],
                 "euid": 0,
                 "arch": "x86_64",
                 "method": "systemd",
-                "version": "v4.1.2",
+                "version": release_versions.FREETURN_MIN_VERSION,
                 "config": {
                     "method": "systemd",
                     "backend": "new",
@@ -429,10 +437,12 @@ class FakeFtControl:
             {
                 "installed": True,
                 "running": True,
+                "listening": True,
+                "listen_ports": [int(config.listen_port)] if config.mode == "udp" else [],
                 "euid": 0,
                 "arch": "x86_64",
                 "method": config.method,
-                "version": "v4.1.2",
+                "version": release_versions.FREETURN_MIN_VERSION,
                 "config": dict(config.to_dict(), obf_key=self.key),
             }
         )
@@ -490,6 +500,10 @@ class FakeFtControl:
         self.calls.append(["wg-peers", iface])
         return list(getattr(self, "peers", [])), ["freeturn"]
 
+    async def relay_peers(self, tail: int = 512) -> Any:
+        self.calls.append(["relay-peers", str(tail)])
+        return list(getattr(self, "relay_addresses", [])), list(getattr(self, "relay_hosts", []))
+
     async def uninstall(self, target: str = "all", purge: bool = True) -> Any:
         from BOT.freeturn import FtResponse
 
@@ -539,5 +553,9 @@ def make_state() -> State:
 def make_inbound(security: str = "reality", network: str = "raw", port: int = 443) -> Any:
     inbound = new_inbound("vless", port, network, security)
     inbound.remark = f"{security}-{port}"
+    if security == "reality":
+        inbound.dest = "93.184.216.34:443"
+        inbound.sni = "example.com"
+    inbound.enable = True
     inbound.make_client("owner")
     return inbound

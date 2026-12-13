@@ -19,6 +19,29 @@ import urllib.request
 
 SBIN_DIRS = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
 BUNDLED_INSTALL_B64 = ""
+BUNDLED_INSTALL_SHA256 = "c9e3b4acf25a718502025d5403d08bf8a01b36e9f342eed11625b551a6f88b02"
+MODAT_NETWORKS = (
+    ipaddress.ip_network("85.217.140.0/24"),
+    ipaddress.ip_network("85.217.149.0/24"),
+)
+AUTOMATIC_PORT_OPEN_MARKERS = (
+    "ufw allow ",
+    "ufw insert ",
+    "--add-port=",
+    "--add-rich-rule=",
+    "iptables -I INPUT ",
+    "iptables -A INPUT ",
+    "nft add rule",
+    "nft insert rule",
+)
+AUTOMATIC_PORT_CLOSE_MARKERS = (
+    "ufw delete allow ",
+    "ufw --force delete ",
+    "--remove-port=",
+    "--remove-rich-rule=",
+    "iptables -D INPUT ",
+    "nft delete rule",
+)
 
 
 def ensure_sbin_path():
@@ -39,18 +62,36 @@ ensure_sbin_path()
 PROTO = 3
 SCRIPT_REPO = "hackdiaz-dev/free-turn-proxy"
 SCRIPT_URL = "https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/%s/install.sh"
-MIN_VERSION = "v4.1.2"
-FALLBACK_VERSION = "v4.2.1"
-SCRIPT_SHA256 = {
-    "v4.1.2": "91fcea2aa5558d019431da31aa1f32baa0ffb943600529810e073ffa22f83100",
-    "v4.2.1": "e17725c29237d344c1607d1391c91d977521834508640dc158f9b21c06414916",
-}
+def _central_release_config():
+    config = globals().get("_OBHOD_RELEASE_CONFIG")
+    if isinstance(config, dict):
+        return config
+    try:
+        from BOT import release_versions
+    except ImportError:
+        import importlib.util
+
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        path = os.path.join(root, "BOT", "release_versions.py")
+        spec = importlib.util.spec_from_file_location("obh_release_versions", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("the central release registry is not available")
+        release_versions = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release_versions)
+    return release_versions.agent_config("freeturn")
+
+
+_RELEASE_CONFIG = _central_release_config()
+MIN_VERSION = _RELEASE_CONFIG["min_version"]
+FALLBACK_VERSION = _RELEASE_CONFIG["fallback_version"]
+SCRIPT_SHA256 = dict(_RELEASE_CONFIG["script_sha256"])
 RECOMMENDED_VERSION = FALLBACK_VERSION
 API_URL = "https://api.github.com/repos/%s/releases/latest"
 API_TIMEOUT = 8
 API_TTL = 600
 API_FAIL_TTL = 300
 PIN_RE = re.compile(r"^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
 CHECKSUMS_ASSET = "checksums.txt"
 CHECKSUMS_URL = "https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/%s/" + CHECKSUMS_ASSET
 CHECKSUMS_MAX = 512 * 1024
@@ -69,6 +110,7 @@ ALLOWED_HOSTS = ("github.com", "objects.githubusercontent.com", "raw.githubuserc
 COMMANDS = (
     "fw-guard",
     "wg-peers",
+    "relay-peers",
     "scripts-list",
     "scripts-probe",
     "scripts-fetch",
@@ -105,6 +147,7 @@ PORT_RE = re.compile(r"^[0-9]{1,5}$")
 TIMEOUTS = {
     "fw-guard": 300,
     "wg-peers": 60,
+    "relay-peers": 60,
     "scripts-list": 60,
     "scripts-probe": 120,
     "scripts-fetch": 180,
@@ -182,29 +225,75 @@ def script_url(version):
     return SCRIPT_URL % version
 
 
+def allowed_api_url(url):
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except (TypeError, ValueError):
+        return False
+    if (
+        parts.scheme != "https"
+        or (parts.hostname or "").lower() != "api.github.com"
+        or parts.username is not None
+        or parts.password is not None
+        or port not in (None, 443)
+        or parts.query
+        or parts.fragment
+    ):
+        return False
+    match = re.fullmatch(r"/repos/([A-Za-z0-9_.-]{1,100})/([A-Za-z0-9_.-]{1,100})/releases/latest", parts.path)
+    return bool(match and REPO_RE.fullmatch(match.group(1) + "/" + match.group(2)))
+
+
+class GuardedRedirect(urllib.request.HTTPRedirectHandler):
+    max_redirections = 3
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if allowed_api_url(req.full_url):
+            if not allowed_api_url(newurl):
+                raise ValueError("the metadata redirect is not allowed")
+        elif not allowed_url(newurl):
+            raise ValueError("the asset redirect is not allowed")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def open_url(request, timeout):
+    opener = urllib.request.build_opener(GuardedRedirect)
+    return opener.open(request, timeout=timeout)
+
+
 def api_tag(repo=SCRIPT_REPO, timeout=API_TIMEOUT):
+    repo = str(repo or "").strip()
+    if not REPO_RE.fullmatch(repo):
+        return "", "unreachable"
+    url = API_URL % repo
+    if not allowed_api_url(url):
+        return "", "unreachable"
     cached = API_CACHE.get(repo)
     now = time.monotonic()
     if cached and cached[0] > now:
         return cached[1], cached[2]
     request = urllib.request.Request(
-        API_URL % repo,
+        url,
         headers={"User-Agent": "obhod-freeturn/3", "Accept": "application/vnd.github+json"},
     )
     tag = ""
     reason = "unreachable"
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_url(request, timeout=timeout) as response:
+            final_url = getattr(response, "geturl", lambda: url)()
+            if not allowed_api_url(final_url):
+                raise ValueError("the metadata URL is not allowed")
             payload = json.loads(response.read(1024 * 1024).decode("utf-8"))
-        candidate = str(payload.get("tag_name", "") or "").strip()
-        if candidate and PIN_RE.match(candidate):
+        candidate = str(payload.get("tag_name", "") or "").strip() if isinstance(payload, dict) else ""
+        if candidate and PIN_RE.fullmatch(candidate):
             tag = candidate
             reason = ""
         else:
             reason = "no_tag"
     except urllib.error.HTTPError as exc:
         reason = "rate_limited" if rate_limited(exc) else "http_%d" % int(getattr(exc, "code", 0) or 0)
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         reason = "unreachable"
     API_CACHE[repo] = (now + (API_TTL if tag else API_FAIL_TTL), tag, reason)
     return tag, reason
@@ -244,8 +333,9 @@ def fetch_release_digest(tag):
         return ""
     request = urllib.request.Request(url, headers={"User-Agent": "obhod-freeturn/3"})
     try:
-        with urllib.request.urlopen(request, timeout=API_TIMEOUT) as response:
-            if not allowed_url(response.geturl()):
+        with open_url(request, timeout=API_TIMEOUT) as response:
+            final_url = getattr(response, "geturl", lambda: url)()
+            if not allowed_url(final_url):
                 return ""
             body = response.read(CHECKSUMS_MAX + 1)
     except (OSError, ValueError):
@@ -295,12 +385,17 @@ def resolve_version(requested, lookup=None, digest_lookup=None):
 def allowed_url(url):
     try:
         parts = urllib.parse.urlsplit(url)
-    except ValueError:
+        port = parts.port
+    except (TypeError, ValueError):
         return False
-    if parts.scheme != "https":
-        return False
-    host = (parts.hostname or "").lower()
-    return host in ALLOWED_HOSTS
+    return (
+        parts.scheme == "https"
+        and (parts.hostname or "").lower() in ALLOWED_HOSTS
+        and parts.username is None
+        and parts.password is None
+        and port in (None, 443)
+        and not parts.fragment
+    )
 
 
 def cache_path(digest):
@@ -331,7 +426,9 @@ def bundled_script_bytes():
         return b""
     if len(body) > MAX_SCRIPT_BYTES or b"RPC_COMMANDS" not in body:
         return b""
-    if sha256_of(body) != DEFAULT_SHA256:
+    if not DIGEST_RE.fullmatch(BUNDLED_INSTALL_SHA256) or sha256_of(body) != BUNDLED_INSTALL_SHA256:
+        return b""
+    if harden_install_source(body.decode("utf-8", "replace")).encode("utf-8") != body:
         return b""
     return body
 
@@ -343,7 +440,7 @@ def seed_bundled_cache(digest):
     if not body:
         return ""
     try:
-        return write_cache(digest, body)
+        return write_cache(BUNDLED_INSTALL_SHA256, body)
     except AgentError:
         return ""
 
@@ -387,8 +484,8 @@ def download(url, expected):
         raise AgentError("bad_arg", "the script address must be https on github", "fetch")
     request = urllib.request.Request(url, headers={"User-Agent": "obhod-freeturn/3"})
     try:
-        with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT) as response:
-            final = response.geturl()
+        with open_url(request, timeout=FETCH_TIMEOUT) as response:
+            final = getattr(response, "geturl", lambda: url)()
             if not allowed_url(final):
                 raise AgentError("bad_arg", "the download ended outside github", "fetch")
             body = response.read(MAX_SCRIPT_BYTES + 1)
@@ -515,6 +612,67 @@ def sandboxed_host():
     return False
 
 
+def _replace_shell_function(source, name, replacement):
+    pattern = re.compile(r"(?ms)^" + re.escape(name) + r"\s*\(\)\s*\{.*?^\}[ \t]*(?:\n|$)")
+    return pattern.sub(replacement.rstrip("\n") + "\n", source)
+
+
+def harden_install_source(source):
+    text = str(source or "")
+    replacements = {
+        "firewall_open_port": """firewall_open_port() {
+    printf '%s\\n' 'Inbound access is configured only by the authoritative firewall policy.' >&2
+    return 0
+}
+""",
+        "firewall_close_port": """firewall_close_port() {
+    return 0
+}
+""",
+        "_web_close_cmd": """_web_close_cmd() {
+    printf 'exit 0'
+}
+""",
+    }
+    for name, replacement in replacements.items():
+        text = _replace_shell_function(text, name, replacement)
+    return text
+
+
+def hardened_script_path(path):
+    if not os.path.isfile(path):
+        return path, ""
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(MAX_SCRIPT_BYTES + 1)
+    except OSError as exc:
+        raise AgentError("internal", "the install script cannot be read: %s" % exc, "init") from None
+    if len(raw) > MAX_SCRIPT_BYTES:
+        raise AgentError("internal", "the install script is larger than allowed", "init")
+    source = raw.decode("utf-8", "replace")
+    hardened = harden_install_source(source)
+    markers = AUTOMATIC_PORT_OPEN_MARKERS + AUTOMATIC_PORT_CLOSE_MARKERS
+    if any(marker in hardened for marker in markers):
+        raise AgentError("unsafe_firewall", "the installer contains an unrecognised global firewall accept rule", "init")
+    if hardened == source:
+        return path, ""
+    folder = os.path.dirname(os.path.abspath(path)) or "."
+    try:
+        handle, temp = tempfile.mkstemp(dir=folder, prefix=".hardened-", suffix=".sh")
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(hardened)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temp, 0o700)
+    except OSError as exc:
+        try:
+            os.unlink(temp)
+        except (OSError, UnboundLocalError):
+            pass
+        raise AgentError("internal", "the hardened install script cannot be written: %s" % exc, "init") from None
+    return temp, temp
+
+
 def run_script(path, argv, timeout):
     env = {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -525,33 +683,53 @@ def run_script(path, argv, timeout):
         "DEBIAN_FRONTEND": "noninteractive",
     }
     command = argv[0] if argv else ""
-    if command and sandboxed_host():
-        systemd_cmd = [
-            "systemd-run",
-            "--pipe",
-            "--wait",
-            "--quiet",
-            "--collect",
-            "-p",
-            "WorkingDirectory=/",
-            "-E",
-            "PATH=" + env["PATH"],
-            "-E",
-            "HOME=/root",
-            "-E",
-            "LANG=C.UTF-8",
-            "-E",
-            "LC_ALL=C.UTF-8",
-            "-E",
-            "TERM=dumb",
-            "-E",
-            "DEBIAN_FRONTEND=noninteractive",
-            "bash",
-            path,
-        ] + argv
+    run_path, temporary = hardened_script_path(path)
+    try:
+        if command and sandboxed_host():
+            systemd_cmd = [
+                "systemd-run",
+                "--pipe",
+                "--wait",
+                "--quiet",
+                "--collect",
+                "-p",
+                "WorkingDirectory=/",
+                "-E",
+                "PATH=" + env["PATH"],
+                "-E",
+                "HOME=/root",
+                "-E",
+                "LANG=C.UTF-8",
+                "-E",
+                "LC_ALL=C.UTF-8",
+                "-E",
+                "TERM=dumb",
+                "-E",
+                "DEBIAN_FRONTEND=noninteractive",
+                "bash",
+                run_path,
+            ] + argv
+            try:
+                escaped = subprocess.run(
+                    systemd_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    timeout=timeout,
+                    env=env,
+                    cwd="/",
+                    check=False,
+                )
+                out_text = (escaped.stdout or b"").decode("utf-8", "replace")
+                if last_json(out_text) or int(escaped.returncode or 0) == 0:
+                    return out_text, int(escaped.returncode or 0)
+            except subprocess.TimeoutExpired:
+                raise AgentError("start_failed", "the install script did not finish within %d seconds" % timeout, command)
+            except OSError:
+                pass
         try:
-            escaped = subprocess.run(
-                systemd_cmd,
+            finished = subprocess.run(
+                ["bash", run_path] + argv,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -560,29 +738,17 @@ def run_script(path, argv, timeout):
                 cwd="/",
                 check=False,
             )
-            out_text = (escaped.stdout or b"").decode("utf-8", "replace")
-            if last_json(out_text) or int(escaped.returncode or 0) == 0:
-                return out_text, int(escaped.returncode or 0)
         except subprocess.TimeoutExpired:
-            raise AgentError("start_failed", "the install script did not finish within %d seconds" % timeout, command)
-        except OSError:
-            pass
-    try:
-        finished = subprocess.run(
-            ["bash", path] + argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=timeout,
-            env=env,
-            cwd="/",
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        raise AgentError("start_failed", "the install script did not finish within %d seconds" % timeout, argv[0] if argv else "")
-    except OSError as exc:
-        raise AgentError("internal", "the install script could not start: %s" % exc, "init")
-    return (finished.stdout or b"").decode("utf-8", "replace"), int(finished.returncode or 0)
+            raise AgentError("start_failed", "the install script did not finish within %d seconds" % timeout, argv[0] if argv else "")
+        except OSError as exc:
+            raise AgentError("internal", "the install script could not start: %s" % exc, "init")
+        return (finished.stdout or b"").decode("utf-8", "replace"), int(finished.returncode or 0)
+    finally:
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 
 def last_json(text):
@@ -821,8 +987,8 @@ def scripts_probe(flags):
         raise AgentError("bad_arg", "the script address must be https on github", "scripts_probe")
     request = urllib.request.Request(url, headers={"User-Agent": "obhod-freeturn/3"})
     try:
-        with urllib.request.urlopen(request, timeout=PROBE_TIMEOUT) as response:
-            final = response.geturl()
+        with open_url(request, timeout=PROBE_TIMEOUT) as response:
+            final = getattr(response, "geturl", lambda: url)()
             if not allowed_url(final):
                 raise AgentError("bad_arg", "the download ended outside github", "scripts_probe")
             body = response.read(MAX_SCRIPT_BYTES + 1)
@@ -1056,6 +1222,8 @@ def guard_cidrs(flags):
             raise AgentError("bad_arg", "a source range is not a network", "fw_guard") from None
         if network.version != 4 or network.prefixlen < GUARD_MIN_PREFIX:
             raise AgentError("bad_arg", "a source range is too wide, the minimum prefix is /%d" % GUARD_MIN_PREFIX, "fw_guard")
+        if any(network.overlaps(blocked) for blocked in MODAT_NETWORKS):
+            raise AgentError("blocked_exemption", "Modat networks cannot be used as firewall exemptions", "fw_guard")
         found.append(str(network))
     if not found:
         raise AgentError("bad_arg", "the vk mode needs at least one source range", "fw_guard")
@@ -1547,6 +1715,61 @@ def strip_auto_owner(data, root=INSTALL_ROOT, wg_conf="/etc/wireguard/ft-wg0.con
     return data
 
 
+RELAY_ENDPOINT_RE = re.compile(
+    r"\b(?:turn|relay)\s+(?:peer|endpoint|server)\s*(?:=|:)?\s*(?P<target>\[[^\]]+\]|[A-Za-z0-9][A-Za-z0-9.-]*)(?::\d{1,5})?",
+    re.IGNORECASE,
+)
+
+
+def relay_log_text(tail):
+    if not shutil.which("journalctl"):
+        return ""
+    code, text = run_tool(
+        ["journalctl", "-u", "free-turn-proxy", "--no-pager", "-n", str(int(tail)), "-o", "cat"],
+        timeout=30,
+    )
+    return text[-65536:] if code == 0 else ""
+
+
+def relay_peers(flags):
+    unknown = sorted(key for key in flags if key != "tail")
+    if unknown:
+        raise AgentError("bad_arg", "unsupported flag %s" % unknown[0][:24], "relay_peers")
+    raw_tail = str(flags.get("tail", "512") or "512")
+    if not raw_tail.isdigit() or not 1 <= int(raw_tail) <= 2000:
+        raise AgentError("bad_arg", "the tail size must be a number", "relay_peers")
+    addresses = []
+    hosts = []
+    for line in relay_log_text(int(raw_tail)).splitlines():
+        match = RELAY_ENDPOINT_RE.search(line)
+        if not match:
+            continue
+        target = match.group("target").strip()
+        candidate = target[1:-1] if target.startswith("[") and target.endswith("]") else target
+        try:
+            address = ipaddress.ip_address(candidate)
+        except ValueError:
+            address = None
+        if address is not None:
+            if address.is_unspecified or address.is_multicast or address.is_loopback or address.is_link_local or address.is_private:
+                continue
+            if isinstance(address, ipaddress.IPv4Address) and any(address in blocked for blocked in MODAT_NETWORKS):
+                continue
+            value = str(address)
+            if value not in addresses:
+                addresses.append(value)
+            if len(addresses) >= 256:
+                break
+            continue
+        host = candidate.rstrip(".").lower()
+        if not NET_HOST_RE.fullmatch(host) or "." not in host or host in hosts:
+            continue
+        hosts.append(host)
+        if len(hosts) >= 128:
+            break
+    return {"addresses": addresses, "hosts": hosts}
+
+
 def main(argv):
     command, flags = parse_argv(argv)
     stage = command.replace("-", "_")
@@ -1567,6 +1790,13 @@ def main(argv):
     if command == "wg-peers":
         try:
             return wg_main(flags)
+        except AgentError as exc:
+            emit("err", {}, exc.code, exc.message, exc.stage or stage, exc.logs)
+            return 1
+    if command == "relay-peers":
+        try:
+            emit("ok", relay_peers(flags), stage=stage)
+            return 0
         except AgentError as exc:
             emit("err", {}, exc.code, exc.message, exc.stage or stage, exc.logs)
             return 1
@@ -1614,6 +1844,8 @@ def main(argv):
             heal_runtime(script, command, flags, body)
         if command == "apply" and body["result"] == "ok" and not had_owner:
             strip_auto_owner(body["data"], INSTALL_ROOT)
+        if body["result"] == "ok" and isinstance(body.get("data"), dict):
+            listener_snapshot(body["data"], command, read_install_conf())
         emit(body["result"], body["data"], body.get("code", ""), body.get("msg", ""), body.get("stage", stage), body["logs"])
         return 0 if body["result"] == "ok" else 1
     except AgentError as exc:
@@ -1672,104 +1904,30 @@ def port_listening(port, proto="udp"):
     return code == 0 and bool(text.strip())
 
 
-DDOS_NFT_PATH = "/etc/obhod/ddos.nft"
+
 WG_IFACE_PATH = "/sys/class/net/ft-wg0"
 WG_CONF_PATH = "/etc/wireguard/ft-wg0.conf"
 
 
-def ddos_nft_file_sync(port, protos, nft_path=DDOS_NFT_PATH):
-    if not nft_path or not os.path.isfile(nft_path) or os.path.islink(nft_path):
+def listener_snapshot(data, command, installed=None):
+    if not isinstance(data, dict):
         return
+    if not data.get("installed") or not data.get("running"):
+        data["listening"] = False
+        data["listen_ports"] = []
+        return
+    config = data.get("config") if isinstance(data.get("config"), dict) else {}
+    source = installed if isinstance(installed, dict) else read_install_conf()
+    raw_port = config.get("listen_port", source.get("LISTEN_PORT", ""))
     try:
-        with open(nft_path, "r", encoding="utf-8", errors="replace") as handle:
-            text = handle.read(262144)
-    except OSError:
-        return
-    missing = [proto for proto in protos if ("%s dport %d accept" % (proto, port)) not in text]
-    if not missing:
-        return
-    lines = text.splitlines()
-    inserted = False
-    out = []
-    for line in lines:
-        out.append(line)
-        if not inserted and 'iifname "lo" accept' in line:
-            for proto in missing:
-                out.append("    %s dport %d accept" % (proto, port))
-            inserted = True
-    if not inserted:
-        return
-    folder = os.path.dirname(nft_path)
-    try:
-        fd, temp = tempfile.mkstemp(dir=folder, prefix=".ddos-", suffix=".nft")
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write("\n".join(out) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temp, 0o600)
-        os.replace(temp, nft_path)
-    except OSError:
-        return
-
-
-def _nft_chain_blocks_port(joined, proto, port):
-    has_drop = "policy drop" in joined or bool(re.search(r"(?:^|\s)(drop|reject)(?:\s|$|;)", joined))
-    if not has_drop:
-        return False
-    accept_re = re.compile(r"\b%s\s+dport\s+%d\b[^\n]*\baccept\b" % (re.escape(proto), int(port)))
-    drop_re = re.compile(r"(?:^|\s)(drop|reject)(?:\s|$|;)")
-    for line in joined.splitlines():
-        if accept_re.search(line):
-            return False
-        if "hook input" not in line and drop_re.search(line):
-            return True
-    return True
-
-
-def nft_open_port(port, protos):
-    if not shutil.which("nft") or not 1 <= int(port or 0) <= 65535:
-        return
-    code, ruleset = run_tool(["nft", "list", "ruleset"], timeout=15)
-    if code != 0 or not ruleset:
-        return
-    family = ""
-    table_name = ""
-    chain_name = ""
-    in_input = False
-    chain_body = []
-    targets = []
-    for raw in ruleset.splitlines():
-        line = raw.strip()
-        table_match = re.match(r"^table\s+(inet|ip|ip6)\s+([A-Za-z0-9_.-]+)\s*\{", line)
-        if table_match:
-            family = table_match.group(1)
-            table_name = table_match.group(2)
-            chain_name = ""
-            in_input = False
-            chain_body = []
-            continue
-        chain_match = re.match(r"^chain\s+([A-Za-z0-9_.-]+)\s*\{", line)
-        if family and table_name and chain_match:
-            chain_name = chain_match.group(1)
-            in_input = False
-            chain_body = []
-            continue
-        if chain_name:
-            chain_body.append(line)
-            if "hook input" in line and table_name != "obhod_ddos":
-                in_input = True
-            if line == "}":
-                if in_input:
-                    joined = "\n".join(chain_body)
-                    targets.append((family, table_name, chain_name, joined))
-                chain_name = ""
-                in_input = False
-                chain_body = []
-    for fam, tbl, chn, joined in targets[:8]:
-        for proto in protos:
-            if _nft_chain_blocks_port(joined, proto, port):
-                run_tool(["nft", "insert", "rule", fam, tbl, chn, proto, "dport", str(port), "accept"], timeout=10)
-
+        port = int(raw_port or 0)
+    except (TypeError, ValueError):
+        port = 0
+    mode = str(config.get("mode", source.get("PROXY_MODE", source.get("MODE", "udp"))) or "udp").strip().lower()
+    proto = "tcp" if mode == "tcp" else "udp"
+    listening = bool(port and port_listening(port, proto))
+    data["listening"] = listening
+    data["listen_ports"] = [port] if listening and proto == "udp" else []
 
 def ensure_wg_forward():
     if not os.path.isdir(WG_IFACE_PATH) or not shutil.which("iptables"):
@@ -1798,83 +1956,14 @@ def _relax_rp_filter():
             run_tool(["sysctl", "-q", "-w", "%s=2" % key], timeout=10)
 
 
-def _iptables_accept_above_drop(bin_name, proto, port):
-    listing = tool_text([bin_name, "-S", "INPUT"])
-    accept_re = re.compile(r"^-A\s+INPUT\b.*-p\s+%s\b.*--dport\s+%d\b.*-j\s+ACCEPT\b" % (re.escape(proto), int(port)))
-    drop_re = re.compile(r"^-A\s+INPUT\b.*-j\s+(DROP|REJECT)\b")
-    seen_drop = False
-    accepted_first = False
-    for line in listing.splitlines():
-        row = line.strip()
-        if accept_re.search(row) and not seen_drop:
-            accepted_first = True
-            break
-        if drop_re.search(row):
-            seen_drop = True
-    if accepted_first:
-        return
-    if listing and seen_drop:
-        while run_tool([bin_name, "-C", "INPUT", "-p", proto, "--dport", str(port), "-j", "ACCEPT"])[0] == 0:
-            run_tool([bin_name, "-D", "INPUT", "-p", proto, "--dport", str(port), "-j", "ACCEPT"])
-        run_tool([bin_name, "-I", "INPUT", "1", "-p", proto, "--dport", str(port), "-j", "ACCEPT"])
-    elif run_tool([bin_name, "-C", "INPUT", "-p", proto, "--dport", str(port), "-j", "ACCEPT"])[0] != 0:
-        run_tool([bin_name, "-I", "INPUT", "1", "-p", proto, "--dport", str(port), "-j", "ACCEPT"])
 
-
-def ensure_apply_port_open(flags, body):
-    installed = read_install_conf()
-    data_cfg = (body.get("data") or {}).get("config") or {}
-    raw_port = str(
-        flags.get("listen_port", "")
-        or flags.get("listen-port", "")
-        or data_cfg.get("listen_port", "")
-        or installed.get("LISTEN_PORT", "")
-        or ""
-    ).strip()
-    if not raw_port.isdigit() or not 1 <= int(raw_port) <= 65535:
+def ensure_runtime_network(installed):
+    if not isinstance(installed, dict) or str(installed.get("BACKEND", "new") or "new").strip().lower() != "new":
         return
-    port = int(raw_port)
-    mode = str(
-        flags.get("mode", "")
-        or data_cfg.get("mode", "")
-        or installed.get("PROXY_MODE", "")
-        or installed.get("MODE", "")
-        or "udp"
-    ).strip().lower()
-    protos = ["udp", "tcp"] if mode == "tcp" else ["udp"]
     if shutil.which("sysctl"):
         run_tool(["sysctl", "-q", "-w", "net.ipv4.ip_forward=1"], timeout=10)
         _relax_rp_filter()
     ensure_wg_forward()
-    nft_open_port(port, protos)
-    backend = guard_backend()
-    if not backend:
-        return
-    found_mode, found_rules = guard_status(backend, port, ["udp"])
-    if found_mode == "vk" and found_rules > 0:
-        return
-    if backend in {"ufw", "firewalld"} and shutil.which("iptables") and iptables_chain_present():
-        for proto in protos:
-            while run_tool(["iptables", "-C", "INPUT", "-p", proto, "--dport", str(port), "-j", GUARD_CHAIN])[0] == 0:
-                run_tool(["iptables", "-D", "INPUT", "-p", proto, "--dport", str(port), "-j", GUARD_CHAIN])
-    if backend == "ufw" and found_mode != "open":
-        ufw_clear(port)
-        for proto in protos:
-            run_tool(["ufw", "allow", "%d/%s" % (port, proto)])
-    elif backend == "firewalld" and found_mode != "open":
-        for proto in protos:
-            run_tool(["firewall-cmd", "--add-port=%d/%s" % (port, proto)])
-            run_tool(["firewall-cmd", "--permanent", "--add-port=%d/%s" % (port, proto)])
-    elif backend == "iptables":
-        for proto in protos:
-            while run_tool(["iptables", "-C", "INPUT", "-p", proto, "--dport", str(port), "-j", GUARD_CHAIN])[0] == 0:
-                run_tool(["iptables", "-D", "INPUT", "-p", proto, "--dport", str(port), "-j", GUARD_CHAIN])
-            _iptables_accept_above_drop("iptables", proto, port)
-            if shutil.which("iptables-legacy"):
-                legacy_in = tool_text(["iptables-legacy", "-S", "INPUT"])
-                if legacy_in and re.search(r"-j\s+(DROP|REJECT)\b", legacy_in):
-                    _iptables_accept_above_drop("iptables-legacy", proto, port)
-
 
 def owner_allowlisted(root=INSTALL_ROOT):
     meta_path = os.path.join(root, "clients.list")
@@ -2014,7 +2103,7 @@ def heal_runtime(script, command, flags, body):
         if installed.get("BACKEND", "new") == "new" and os.path.isfile(WG_CONF_PATH) and not os.path.isdir(WG_IFACE_PATH):
             if shutil.which("systemctl"):
                 run_tool(["systemctl", "restart", "wg-quick@ft-wg0"], timeout=30)
-        ensure_apply_port_open(flags, body)
+        ensure_runtime_network(installed)
     if reapplied and command in {"probe", "client-list", "client-conf"}:
         plan = command_argv(command, flags)
         refreshed_text, _ref_rc = run_script(script, plan, TIMEOUTS.get(command, 120))

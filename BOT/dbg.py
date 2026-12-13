@@ -58,6 +58,7 @@ class DebugPanel:
         self.notify: Any = self.make_centre()
         self.honeypot: Any = None
         self.honey_busy = False
+        self.honey_ban_ready: bool | None = None
         self.ddos: Any = None
         self.ddos_exposure: Any = None
         self.ddos_busy = False
@@ -95,6 +96,7 @@ class DebugPanel:
             notify=self.notify,
             honeypot=self.honeypot,
             honey_busy=self.honey_busy,
+            honey_ban_ready=self.honey_ban_ready,
             ddos=self.ddos,
             ddos_exposure=self.ddos_exposure,
             ddos_busy=self.ddos_busy,
@@ -229,6 +231,15 @@ class DebugPanel:
             if head in {"", "home"}:
                 await self.render(chat_id, msg_id, dscreens.home(self.view()))
                 return
+            if head == "network":
+                await self.render(chat_id, msg_id, dscreens.network_screen(self.view()))
+                return
+            if head == "diagnostics":
+                await self.render(chat_id, msg_id, dscreens.diagnostics_screen(self.view()))
+                return
+            if head == "protect":
+                await self.render(chat_id, msg_id, dscreens.protection_screen(self.view()))
+                return
             if head == "scan":
                 await self.scan_action(chat_id, msg_id, arg1)
                 return
@@ -270,10 +281,6 @@ class DebugPanel:
         self.trace_text = net.trace_text(exc)
         payload = dscreens.crash_screen(self.view(), route, self.trace_text)
         await self.render(chat_id, msg_id, payload)
-        try:
-            await self.bot.send(chat_id, dscreens.trace_screen(self.view(), route, self.trace_text))
-        except Exception:
-            pass
 
     def clock(self) -> dict[str, Any]:
         return {
@@ -508,11 +515,19 @@ class DebugPanel:
     async def honey_refresh(self) -> None:
         cfg = getattr(self.bot.state, "ssh", None)
         client = guard.GuardClient(self.bot.control)
+        self.honey_ban_ready = None
         try:
             self.honeypot = await guard.honey_call(client, cfg, guard.honey_argv("status"), 120)
         except Exception as exc:
             self.honeypot = None
             self.error = str(getattr(exc, "message", exc))[:160]
+            return
+        self.error = ""
+        try:
+            bans = await self.bot.guard.status(cfg, int(getattr(self.bot.state.xray, "sub_port", 0) or 0))
+            self.honey_ban_ready = bool(bans.installed and bans.honeypot_jail in bans.jails)
+        except Exception:
+            self.honey_ban_ready = None
 
     async def honeypot_action(self, chat_id: int, msg_id: int, action: str) -> None:
         t = self.tr()
@@ -557,7 +572,8 @@ class DebugPanel:
         if probe:
             try:
                 allow = portguard.protected_ports(self.bot.state) + [int(getattr(self.bot.state.xray, "api_port", 0) or 0)]
-                self.ddos_exposure = await guard.ddos_exposure(client, cfg, allow)
+                freeturn_ports = self.bot.state.freeturn.active_listen_ports()
+                self.ddos_exposure = await guard.ddos_exposure(client, cfg, allow, freeturn_ports)
             except Exception as exc:
                 self.ddos_exposure = []
                 self.error = str(getattr(exc, "message", exc))[:160]
@@ -574,7 +590,7 @@ class DebugPanel:
         )
         for item in candidates:
             cleaned = antiddos.clean_entry(str(item or ""), allow_private=True)
-            if cleaned and cleaned not in protected:
+            if cleaned and not antiddos.is_forbidden_exemption(cleaned) and cleaned not in protected:
                 protected.append(cleaned)
         return protected
 
@@ -601,7 +617,7 @@ class DebugPanel:
         digest = observed.policy_sha256
         if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
             raise antiddos.DDoSerror("firewall policy digest is unavailable; source update cancelled")
-        extra = [*self._protected_rkn_ips(), *policy.rkn_allow]
+        extra = [*self._protected_rkn_ips(), *policy.allow_entries()]
         v4, v6, ok_sources, errors = await asyncio.to_thread(
             antiddos.fetch_rkn_subnets,
             custom_sources=policy.custom_sources,
@@ -645,7 +661,7 @@ class DebugPanel:
             if token[:1] in {"+", "-"}:
                 token = token[1:].strip()
             cleaned = antiddos.clean_entry(token, allow_private=allow_private)
-            if not cleaned or (not allow_private and cleaned in self._protected_rkn_ips()):
+            if not cleaned or (allow_private and antiddos.is_forbidden_exemption(cleaned)) or (not allow_private and cleaned in self._protected_rkn_ips()):
                 await self.bot.send(chat_id, target_screen(self.view(error=t("DDOS_BAD_ENTRY"))))
                 return
             if remove_explicit or cleaned in items:
@@ -698,7 +714,7 @@ class DebugPanel:
         target = self._resolve_ddos_token(token)
         allow_priv = mode == "ub"
         cleaned = antiddos.clean_entry(target, allow_private=allow_priv)
-        if not cleaned or (mode == "rb" and cleaned in self._protected_rkn_ips()):
+        if not cleaned or (mode == "ub" and antiddos.is_forbidden_exemption(cleaned)) or (mode == "rb" and cleaned in self._protected_rkn_ips()):
             await self.render(chat_id, msg_id, dscreens.ddos_ips_screen(self.view(error=t("DDOS_BAD_ENTRY"))))
             return
         records = self.ddos.ip_records() if self.ddos is not None else []
@@ -751,6 +767,28 @@ class DebugPanel:
             self.bot.save()
         self.note("dd", cmd_name, cleaned)
         await self.render(chat_id, msg_id, dscreens.ddos_ips_screen(self.view(notice=toast)))
+
+    async def _scan_ddos_ip(self, chat_id: int, msg_id: int, page_str: str, raw_target: str) -> None:
+        t = self.tr()
+        try:
+            self.ddos_page = max(0, int(page_str or "0"))
+        except ValueError:
+            self.ddos_page = 0
+        self.ddos_in_ips = True
+        target = ipscan.scan_ip(raw_target)
+        records = self.ddos.ip_records() if self.ddos is not None else []
+        if not target or target not in {ipscan.ip_target(item.address) for item in records}:
+            await self.render(chat_id, msg_id, dscreens.ddos_ips_screen(self.view(error=t("IPSCAN_ERR_BAD"))))
+            return
+        repeat = f"dbg:dd:ipscan:{self.ddos_page}:{target}"
+        await self.bot.run_callback_ipscan(
+            None,
+            chat_id,
+            msg_id,
+            target,
+            back=f"dbg:dd:ips:{self.ddos_page}",
+            retry=repeat,
+        )
 
     async def ddos_action(self, chat_id: int, msg_id: int, action: str) -> None:
         t = self.tr()
@@ -1073,6 +1111,15 @@ class DebugPanel:
                         self.stop_rkn_live(live_chat, live_message)
                 worker = self.rkn_live_stream(chat_id, msg_id, kind, text, cursor, started_at) if streaming else self.rkn_live(chat_id, msg_id, kind, text)
                 self.rkn_live_tasks[(chat_id, msg_id)] = asyncio.create_task(worker)
+            return
+        if action.startswith("ipscan:"):
+            parts = action.split(":", 2)
+            await self._scan_ddos_ip(
+                chat_id,
+                msg_id,
+                parts[1] if len(parts) > 1 else "0",
+                parts[2] if len(parts) > 2 else "",
+            )
             return
         if action == "ips" or action.startswith("ips:"):
             self.ddos_in_ips = True

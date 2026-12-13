@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from BOT import commands, dscreens, freeturn, ftscreens, fwguard, i18n, inline, ipscan, screens, xscreens
+from BOT import commands, dscreens, freeturn, ftscreens, i18n, inline, ipscan, screens, xscreens
 from BOT.ui import count_buttons
 from Storage import obhod_setup
 from tests.test_app import FakeEvent, make_bot, run
@@ -21,7 +21,7 @@ def button_labels(doc: Any) -> list[str]:
     return re.findall(r"<tg-button[^>]*>(.*?)</tg-button>", doc.to_html())
 
 
-def test_round17_home_clean_no_selected_tag_and_no_emoji_toggle(tmp_path: Path) -> None:
+def test_home_clean_no_selected_tag_and_no_emoji_toggle(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     bot.state.language = "ru"
     bot.state.core = "xray"
@@ -38,7 +38,7 @@ def test_round17_home_clean_no_selected_tag_and_no_emoji_toggle(tmp_path: Path) 
     assert "nav:emoji" in button_datas(set_doc)
 
 
-def test_round17_all_busy_screens_have_no_buttons(tmp_path: Path) -> None:
+def test_all_busy_screens_have_no_buttons(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     bot.state.language = "ru"
     assert count_buttons(screens.busy_screen("work", "ru").to_html()) == 0
@@ -47,7 +47,7 @@ def test_round17_all_busy_screens_have_no_buttons(tmp_path: Path) -> None:
     assert count_buttons(dscreens.busy(bot.debug.view(), "work").to_html()) == 0
 
 
-def test_round17_commands_and_menu() -> None:
+def test_commands_and_menu() -> None:
     items = commands.menu(i18n.translator("ru"))
     assert [(item["command"], item["description"]) for item in items] == [
         ("start", i18n.t("CMD_START_DESC", "ru")),
@@ -62,7 +62,7 @@ def test_round17_commands_and_menu() -> None:
     assert commands.known("/vless_raw_xhttp_reality_raskur").name == "vless_raw_xhttp_reality_raskur"
 
 
-def test_round17_no_triple_dots_in_russian_strings() -> None:
+def test_no_triple_dots_in_russian_strings() -> None:
     from BOT.strings import RU
 
     offenders = []
@@ -73,7 +73,7 @@ def test_round17_no_triple_dots_in_russian_strings() -> None:
 
 
 
-def test_round17_inline_sends_pure_notepad_emoji_and_deletes_message(tmp_path: Path) -> None:
+def test_inline_sends_pure_notepad_emoji_and_deletes_message(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     bot.state.language = "ru"
     token = inline.token_for("xr_sub_port", "-")
@@ -104,7 +104,7 @@ def test_round17_inline_sends_pure_notepad_emoji_and_deletes_message(tmp_path: P
     assert (1, 77) in bot.app.deleted
 
 
-def test_round17_inline_pure_marker_fallback_without_chosen_feedback(tmp_path: Path) -> None:
+def test_inline_pure_marker_fallback_without_chosen_feedback(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     bot.state.language = "ru"
     token = inline.token_for("xr_sub_port", "-")
@@ -117,7 +117,7 @@ def test_round17_inline_pure_marker_fallback_without_chosen_feedback(tmp_path: P
     assert bot.state.xray.sub_port == 9443
 
 
-def test_round17_inline_ip_scanner_keeps_independent_metadata_and_ports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_inline_ip_scanner_keeps_independent_metadata_and_ports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bot = make_bot(tmp_path)
     bot.state.language = "ru"
     monkeypatch.setattr(ipscan, "resolve_ip", lambda host: "77.88.55.242")
@@ -127,6 +127,7 @@ def test_round17_inline_ip_scanner_keeps_independent_metadata_and_ports(tmp_path
         "as": "AS13238 YANDEX LLC", "hosting": True, "proxy": False, "mobile": False,
     })
     monkeypatch.setattr(ipscan, "probe_ports", lambda address: {"open": [(443, "TLS", 9)], "best_ms": 9})
+    monkeypatch.setattr(ipscan, "fetch_cymru", lambda address: {"asn": "13238", "prefix": "77.88.55.0/24", "country": "RU", "registry": "ripencc", "allocated": "1997-01-01", "name": "YANDEX"})
 
     report = ipscan.full_scan_sync("ya.ru")
     rich_card, after_kbd = ipscan.rich_report(report, "ru")
@@ -134,13 +135,14 @@ def test_round17_inline_ip_scanner_keeps_independent_metadata_and_ports(tmp_path
     assert "ya.ru" in rep_html
     assert "77.88.55.242" in rep_html
     assert "AS13238" in rep_html
+    assert "77.88.55.0/24" in rep_html
     assert "Yandex" in rep_html
     assert "443/TLS" in rep_html
     assert "verdict" not in rep_html.lower()
     assert len(after_kbd) == 1 and "switch_inline_query_current_chat" in after_kbd[0][0]
 
 
-def test_round17_tui_inline_disabled_warning_text_and_check(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_tui_inline_disabled_warning_text_and_check(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     expected = "THE BOT IS ALIVE AND WILL BE CONFIGURED, BUT ENABLE INLINE MODE"
     assert obhod_setup.INLINE_WARN_TEXT == expected
     assert i18n.t("TUI_INLINE_WARN", "en") == expected
@@ -157,37 +159,37 @@ def test_round17_tui_inline_disabled_warning_text_and_check(tmp_path: Path, caps
     assert ok is False
     assert expected in err
     assert err.isascii()
-    assert "\033[1;31m" in err
+    assert "\033[" not in err
 
 
-def test_round17_auto_protect_syncs_vk_udp_guard_and_ip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_terminal_alerts_follow_the_cold_palette(monkeypatch: pytest.MonkeyPatch) -> None:
+    from BOT.app import terminal_alert
+
+    monkeypatch.setenv("OBHOD_FORCE_COLOR", "1")
+    warning = terminal_alert("warning", "warn")
+    failure = terminal_alert("failure", "bad")
+    assert warning == "\033[1;38;2;124;146;224mwarning\033[0m"
+    assert failure == "\033[1;38;2;88;98;196mfailure\033[0m"
+
+
+def test_auto_protect_updates_identity_without_changing_the_freeturn_firewall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import BOT.app
 
     bot = make_bot(tmp_path)
     bot.freeturn.state = freeturn.FtState(installed=True, running=True)
     bot.freeturn.state.config.listen_port = 39871
     bot.freeturn.draft.listen_port = 39871
+    called: list[tuple[Any, ...]] = []
 
-    called: dict[str, Any] = {}
-
-    async def fake_fw(mode: str, port: int, cidrs: str = "", proto: str = "udp", keep: str = "", timeout: float = 0) -> freeturn.FtGuard:
-        called["mode"] = mode
-        called["port"] = port
-        called["proto"] = proto
-        called["cidrs"] = cidrs
-        called["keep"] = keep
-        return freeturn.FtGuard(port=port, proto=proto, backend="nft", mode="vk", rules=4, cidrs=2)
+    async def fake_fw(*args: Any, **kwargs: Any) -> freeturn.FtGuard:
+        called.append((*args, kwargs))
+        return freeturn.FtGuard()
 
     monkeypatch.setattr(BOT.app, "public_address", lambda: "203.0.113.77")
     monkeypatch.setattr(bot.freeturn.control, "firewall", fake_fw)
-    monkeypatch.setitem(fwguard.CACHE, "vk", (9999999999.0, ["95.142.192.0/21", "5.61.16.0/21"], ""))
 
     outcomes = asyncio.run(bot.auto_protect())
-    assert outcomes.get("vk_fw") == "vk"
-    assert called["mode"] == "vk"
-    assert called["port"] == 39871
-    assert called["proto"] == "udp"
+    assert "vk_fw" not in outcomes
+    assert called == []
     assert bot.state.xray.sub_address == "203.0.113.77"
     assert bot.freeturn.draft.host == "203.0.113.77"
-    assert bot.debug.vk["guard"]["mode"] == "vk"
-    assert bot.debug.vk["guard"]["port"] == 39871

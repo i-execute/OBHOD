@@ -17,4 +17,3 @@ tests/test_xray.py: 37
 tests/test_xray_dpi.py: 9
 tests/test_xrayrpc.py: 48
 tests/test_xscreens.py: 38
-

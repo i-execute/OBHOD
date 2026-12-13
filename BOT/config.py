@@ -201,6 +201,14 @@ class Config:
         if level not in LOG_LEVELS:
             raise ConfigError("OBHOD_LOG_LEVEL must be one of " + ", ".join(LOG_LEVELS))
 
+        dc_host = str(values.get("OBHOD_DC_HOST", "") or "").strip()
+        dc_port_raw = str(values.get("OBHOD_DC_PORT", "") or "").strip()
+        if bool(dc_host) != bool(dc_port_raw):
+            raise ConfigError("OBHOD_DC_HOST and OBHOD_DC_PORT must be set together")
+        if dc_host and (len(dc_host) > 253 or any(ch.isspace() or ch in "/?#@" for ch in dc_host)):
+            raise ConfigError("OBHOD_DC_HOST must be an IP address or hostname")
+        dc_port = _port("OBHOD_DC_PORT", dc_port_raw) if dc_port_raw else None
+
         return Config(
             bot_token=token,
             api_id=_int("API_ID", api_id_raw),
@@ -211,8 +219,8 @@ class Config:
             connect_timeout=_float("OBHOD_CONNECT_TIMEOUT", values.get("OBHOD_CONNECT_TIMEOUT", 12.0), 1.0, 120.0),
             command_timeout=_float("OBHOD_COMMAND_TIMEOUT", values.get("OBHOD_COMMAND_TIMEOUT", 300.0), 5.0, 3600.0),
             apply_timeout=_float("OBHOD_APPLY_TIMEOUT", values.get("OBHOD_APPLY_TIMEOUT", 900.0), 5.0, 3600.0),
-            default_dc_host=values.get("OBHOD_DC_HOST") or None,
-            default_dc_port=_int("OBHOD_DC_PORT", values["OBHOD_DC_PORT"]) if values.get("OBHOD_DC_PORT") else None,
+            default_dc_host=dc_host or None,
+            default_dc_port=dc_port,
             env_path=path,
             log_level=level,
             emoji_default=str(values.get("OBHOD_EMOJI", "")).strip().lower() in {"1", "on", "yes", "true"},

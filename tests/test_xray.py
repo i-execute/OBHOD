@@ -25,11 +25,14 @@ from BOT.xray import (
     VLESS_COMBOS,
     VLESS_HANDSHAKE,
     VLESS_MODES,
+    VISION_FLOW,
     VlessEncryption,
     XrayError,
     XrayState,
+    client_config,
     config_json,
     config_text,
+    inbound_link,
     gen_sub_segment,
     link_for,
     links_for,
@@ -46,6 +49,14 @@ from BOT.xray import (
     x25519,
     x25519_keypair,
 )
+
+
+def applyable(inbound):
+    inbound.enable = True
+    if inbound.security == "reality":
+        inbound.dest = "www.example.com:443"
+        inbound.sni = "www.example.com"
+    return inbound
 
 
 def test_protocol_surface_is_post_quantum_only() -> None:
@@ -123,7 +134,7 @@ def test_inbound_without_keys_refuses_to_render_settings() -> None:
 def test_new_inbound_networks_and_securities() -> None:
     for network in NETWORKS:
         for security in SECURITIES:
-            inbound = new_inbound("vless", 8443, network, security)
+            inbound = applyable(new_inbound("vless", 8443, network, security))
             data = inbound.to_json()
             assert data["protocol"] == "vless"
             assert data["streamSettings"]["network"] in {"tcp", "grpc", "xhttp"}
@@ -138,7 +149,7 @@ def test_new_inbound_networks_and_securities() -> None:
 
 
 def test_config_json_is_valid_and_post_quantum_only() -> None:
-    inbound = new_inbound("vless", 443, "grpc", "reality")
+    inbound = applyable(new_inbound("vless", 443, "grpc", "reality"))
     inbound.make_client("owner")
     config = config_json([inbound])
     entries = [item for item in config["inbounds"] if item.get("protocol") == "vless"]
@@ -148,6 +159,63 @@ def test_config_json_is_valid_and_post_quantum_only() -> None:
     assert "mlkem768x25519plus" in text
     for name in ("vmess", "trojan", "shadowsocks", "kcp", "httpupgrade"):
         assert f'"{name}"' not in text
+
+
+def test_default_profile_is_encrypted_and_does_not_disable_tls_verification() -> None:
+    inbound = applyable(new_inbound())
+    assert new_inbound().enable is False
+    assert new_inbound().dest == new_inbound().sni == ""
+    config = config_json([inbound])
+    client = inbound.ensure_credential()
+    client_json = client_config(inbound, client, "203.0.113.10")
+    link = inbound_link(inbound, "203.0.113.10")
+
+    assert inbound.network == "raw"
+    assert inbound.security == "reality"
+    assert inbound.post_quantum()
+    assert inbound.effective_flow(client) == VISION_FLOW
+    assert "allowInsecure" not in json.dumps(config)
+    assert "allowInsecure" not in json.dumps(client_json)
+    assert "security=reality" in link
+    assert "encryption=mlkem768x25519plus" in link
+
+    tls_inbound = applyable(new_inbound("vless", 443, "raw", "tls"))
+    tls_client = tls_inbound.make_client("tls-owner")
+    tls_json = client_config(tls_inbound, tls_client, "203.0.113.10")
+    tls_settings = tls_json["outbounds"][0]["streamSettings"]["tlsSettings"]
+    assert tls_settings["serverName"] == tls_inbound.sni
+    assert "allowInsecure" not in json.dumps(tls_json)
+
+
+@pytest.mark.parametrize(
+    ("network", "security", "flow", "expected"),
+    [
+        ("raw", "reality", VISION_FLOW, VISION_FLOW),
+        ("raw", "tls", VISION_FLOW, VISION_FLOW),
+        ("xhttp", "reality", VISION_FLOW, ""),
+        ("grpc", "reality", VISION_FLOW, ""),
+        ("raw", "none", VISION_FLOW, ""),
+        ("raw", "reality", "unsupported-flow", ""),
+    ],
+)
+def test_profile_serialization_drops_incompatible_or_unknown_flows(
+    network: str, security: str, flow: str, expected: str
+) -> None:
+    inbound = applyable(new_inbound("vless", 443, network, security))
+    client = inbound.make_client("owner")
+    client.flow = flow
+
+    server_entry = inbound.to_json()["settings"]["clients"][0]
+    client_json = client_config(inbound, client, "203.0.113.10")
+    user = client_json["outbounds"][0]["settings"]["vnext"][0]["users"][0]
+    link = link_for(inbound, client, "203.0.113.10")
+
+    assert server_entry.get("flow", "") == expected
+    assert user["flow"] == expected
+    if expected:
+        assert "flow=" + expected in link
+    else:
+        assert "flow=" not in link
 
 
 def test_reality_stream_carries_server_names_and_keys() -> None:
@@ -180,7 +248,7 @@ def test_relevant_fields_follow_security_and_network() -> None:
 
 
 def test_vless_link_carries_pq_parameters() -> None:
-    inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound = applyable(new_inbound("vless", 443, "raw", "reality"))
     client = inbound.make_client("owner")
     link = vless_link(inbound, client, "example.com", 443)
     assert link.startswith("vless://")
@@ -211,7 +279,7 @@ def test_parse_link_rejects_other_protocols_and_empty_encryption() -> None:
 
 
 def test_subscription_payload_is_base64_of_links() -> None:
-    inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound = applyable(new_inbound("vless", 443, "raw", "reality"))
     inbound.make_client("owner")
     inbound.make_client("phone")
     links = [link for _name, link in links_for(inbound, "example.com", 443)]
@@ -224,7 +292,7 @@ def test_subscription_payload_is_base64_of_links() -> None:
 
 def test_state_registry_uses_sub_id_as_key() -> None:
     state = XrayState()
-    inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound = applyable(new_inbound("vless", 443, "raw", "reality"))
     inbound.make_client("owner")
     state.add(inbound)
     client = inbound.client("owner")
@@ -243,10 +311,11 @@ def test_state_crud_and_helpers() -> None:
     second = new_inbound("vless", 8443, "xhttp", "tls")
     state.add(first)
     state.add(second)
+    assert first.enable is False
     assert state.ports() == [443, 8443]
-    assert len(state.enabled()) == 2
-    second.enable = False
-    assert len(state.enabled()) == 1
+    assert state.enabled() == []
+    first.enable = True
+    assert state.enabled() == [first]
     assert state.inbound(first.id).port == 443
     assert state.by_remark(first.remark) is first
     assert state.remove(first.id) is True
@@ -306,13 +375,13 @@ def test_validators() -> None:
 
 
 def test_config_matches_the_reference_sections() -> None:
-    inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound = applyable(new_inbound("vless", 443, "raw", "reality"))
     inbound.make_client("owner")
     config = config_json([inbound])
     assert config["log"]["access"] == DEFAULT_ACCESS_LOG
     assert config["log"]["error"] == DEFAULT_ERROR_LOG
     assert config["log"]["dnsLog"] is False
-    assert config["log"]["maskAddress"] == ""
+    assert config["log"]["maskAddress"] == "half"
     assert config["stats"] == {}
     assert config["api"]["tag"] == API_TAG
     assert config["api"]["services"] == list(API_SERVICES)
@@ -332,7 +401,7 @@ def test_config_matches_the_reference_sections() -> None:
 
 
 def test_config_api_inbound_is_local() -> None:
-    inbound = new_inbound("vless", 8443, "grpc", "reality")
+    inbound = applyable(new_inbound("vless", 8443, "grpc", "reality"))
     inbound.make_client("owner")
     config = config_json([inbound], api_port=62790)
     api = config["inbounds"][0]
@@ -346,6 +415,7 @@ def test_config_api_inbound_is_local() -> None:
 
 def test_config_can_disable_api_and_metrics() -> None:
     inbound = new_inbound("vless", 443, "raw", "tls")
+    inbound.enable = True
     inbound.make_client("owner")
     config = config_json([inbound], api_enabled=False, metrics="")
     assert "api" not in config
@@ -354,7 +424,7 @@ def test_config_can_disable_api_and_metrics() -> None:
 
 
 def test_config_dns_block_is_optional() -> None:
-    inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound = applyable(new_inbound("vless", 443, "raw", "reality"))
     inbound.make_client("owner")
     plain = config_json([inbound])
     assert "dns" not in plain
@@ -367,7 +437,7 @@ def test_config_dns_block_is_optional() -> None:
 
 def test_state_config_uses_its_own_settings() -> None:
     state = XrayState()
-    state.inbounds.append(new_inbound("vless", 443, "raw", "reality"))
+    state.inbounds.append(applyable(new_inbound("vless", 443, "raw", "reality")))
     state.inbounds[0].make_client("owner")
     state.api_port = 63000
     state.metrics = ""
@@ -376,14 +446,15 @@ def test_state_config_uses_its_own_settings() -> None:
     config = json.loads(state.to_config())
     assert config["log"]["access"] == "/tmp/access.log"
     assert config["inbounds"][0]["port"] == 63000
+    assert config["inbounds"][1]["port"] == 443
     assert "metrics" not in config
     assert config["dns"]["servers"] == ["9.9.9.9"]
 
 
 def test_state_candidates_helpers() -> None:
     state = XrayState()
-    assert len(state.candidates()) >= 100
-    assert state.candidates_csv() == ",".join(state.candidates())
+    assert state.candidates() == []
+    assert state.candidates_csv() == ""
     state.scan_candidates = ["a:443"]
     assert state.candidates() == ["a:443"]
     state.dns_servers = ["1.1.1.1", "9.9.9.9"]
@@ -391,7 +462,7 @@ def test_state_candidates_helpers() -> None:
 
 
 def test_the_system_config_has_every_3xui_section() -> None:
-    inbound = new_inbound("vless", 443, "raw", "reality")
+    inbound = applyable(new_inbound("vless", 443, "raw", "reality"))
     inbound.make_client("owner")
     config = config_json([inbound])
     assert set(config) == {"log", "inbounds", "outbounds", "routing", "policy", "stats", "api", "metrics"}
@@ -408,14 +479,15 @@ def test_the_system_config_has_every_3xui_section() -> None:
 
 
 def test_every_created_inbound_lands_in_the_config() -> None:
-    raw = new_inbound("vless", 443, "raw", "reality")
+    raw = applyable(new_inbound("vless", 443, "raw", "reality"))
     raw.remark = "reality-443"
     raw.make_client("owner")
     raw.make_client("phone")
     grpc = new_inbound("vless", 8443, "grpc", "tls")
+    grpc.enable = True
     grpc.remark = "grpc-8443"
     grpc.make_client("laptop")
-    xhttp = new_inbound("vless", 2053, "xhttp", "reality")
+    xhttp = applyable(new_inbound("vless", 2053, "xhttp", "reality"))
     xhttp.remark = "xhttp-2053"
     xhttp.make_client("tablet")
     config = config_json([raw, grpc, xhttp], dns_servers=["1.1.1.1", "8.8.8.8"])
@@ -504,6 +576,7 @@ def test_the_whole_subnet_lands_in_the_config() -> None:
     st = XrayState()
     for index, host in enumerate(hosts):
         inbound = new_inbound("vless", 20000 + index, "raw", "reality")
+        inbound.enable = True
         inbound.make_client("owner")
         st.add(inbound)
         st.adopt_scan(inbound.id, host, "www.cloudflare.com", 443)

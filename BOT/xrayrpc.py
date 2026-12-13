@@ -7,24 +7,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import release_versions
 from .models import SshSettings
 from .shell import LocalShell, ShellError, ShellOutput, agent_argv
 
 PROTO = 3
-RECOMMENDED_VERSION = "v26.11.9"
+RECOMMENDED_VERSION = release_versions.XRAY_RECOMMENDED_VERSION
 DEFAULT_VERSION = RECOMMENDED_VERSION
 UNIT_NAME = "xray.service"
 CORE_NAME = "xray"
 
-PINNED_SHA256 = {
-    "64": "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
-    "arm64-v8a": "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be",
-    "arm32-v7a": "19c51e08a6562705fb1cb032a84fd87df21d7e27b194f035be7e754dbe3a97b3",
-    "arm32-v6": "955be2b84854ba566b2afc6c20186967e5a0ce7b2078e0f4e9a99e3aac662f38",
-    "32": "225343a01db48e23c1d3091e7fa45971b0d12c20943927846a4a87da374e384d",
-    "s390x": "5657912fbd7429d8a0202dccd8815a297fe49d009216a5359af238ebb6f0db4c",
-    "riscv64": "296884b8601ee95dba31e6664c6121d80e33697382a1f564f05b028e61601a84",
-}
+PINNED_SHA256 = dict(release_versions.XRAY_PINNED_SHA256)
 
 ASSET_BY_ARCH = {
     "x86_64": "64",
@@ -76,7 +69,8 @@ def _load_remote(name: str, path: Path) -> str:
 
 
 def agent_code() -> str:
-    return _load_remote("core script", AGENT_PATH)
+    source = _load_remote("core script", AGENT_PATH)
+    return release_versions.embed_agent_config("xray", source)
 
 
 def sub_server_code() -> str:
@@ -144,6 +138,7 @@ class TunnelState:
     have_node_key: bool = False
     tags: list[str] = field(default_factory=list)
     public_ip: str = ""
+    tailscale_ip: str = ""
     approval_url: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -159,6 +154,7 @@ class TunnelState:
             "have_node_key": bool(self.have_node_key),
             "tags": [str(item)[:56] for item in self.tags[:8]],
             "public_ip": self.public_ip[:64],
+            "tailscale_ip": self.tailscale_ip[:64],
             "approval_url": self.approval_url[:200],
         }
 
@@ -178,6 +174,7 @@ class TunnelState:
             have_node_key=bool(data.get("have_node_key", False)),
             tags=[str(item)[:56] for item in raw_tags[:8]] if isinstance(raw_tags, list) else [],
             public_ip=str(data.get("public_ip", "") or "")[:64],
+            tailscale_ip=str(data.get("tailscale_ip", "") or "")[:64],
             approval_url=str(data.get("approval_url", "") or "")[:200],
         )
 
@@ -235,6 +232,7 @@ class CoreState:
     asset: str = ""
     fallback: bool = False
     fallback_version: str = ""
+    daemons: dict[str, str] = field(default_factory=dict)
 
     @property
     def running(self) -> bool:
@@ -262,6 +260,10 @@ class CoreState:
             asset=str(raw.get("asset", "") or ""),
             fallback=bool(raw.get("fallback", False)),
             fallback_version=str(raw.get("fallback_version", "") or ""),
+            daemons={
+                str(key)[:16]: str(value)[:16]
+                for key, value in (raw.get("daemons") or {}).items()
+            } if isinstance(raw.get("daemons"), dict) else {},
         )
 
 

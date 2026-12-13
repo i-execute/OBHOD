@@ -46,17 +46,21 @@ ui_init() {
   fi
   if [ "$COLOR" = "1" ]; then
     C_RESET=$'\033[0m'
-    C_DIM=$'\033[2m'
+    C_DIM=$'\033[38;2;150;152;170m'
     C_BOLD=$'\033[1m'
-    C_ACC=$'\033[38;5;44m'
-    C_OK=$'\033[38;5;42m'
-    C_WARN=$'\033[38;5;214m'
-    C_BAD=$'\033[38;5;203m'
-    C_HEAD=$'\033[38;5;141m'
+    C_SURFACE=$'\033[48;2;12;18;48m'
+    C_FRAME=$'\033[38;2;124;146;224m'
+    C_ACC=$'\033[38;2;96;176;255m'
+    C_OK=$'\033[38;2;160;198;238m'
+    C_WARN=$'\033[38;2;214;224;250m'
+    C_BAD=$'\033[38;2;88;98;196m'
+    C_HEAD=$'\033[1;38;2;242;246;255m'
   else
     C_RESET=""
     C_DIM=""
     C_BOLD=""
+    C_SURFACE=""
+    C_FRAME=""
     C_ACC=""
     C_OK=""
     C_WARN=""
@@ -97,10 +101,10 @@ banner() {
   fi
   printf '\n'
   if [ "$COLOR" = "1" ]; then
-    printf '  %s+===============================================+%s\n' "$C_HEAD" "$C_RESET"
-    printf '  %s|%s  %sOBHOD%s                                        %s|%s\n' "$C_HEAD" "$C_RESET" "$C_BOLD" "$C_HEAD" "$C_RESET" "$C_RESET"
-    printf '  %s|%s  telegram control bot: xray-core & freeturn   %s|%s\n' "$C_HEAD" "$C_DIM" "$C_HEAD" "$C_RESET"
-    printf '  %s+===============================================+%s\n' "$C_HEAD" "$C_RESET"
+    printf '  %s+===============================================+%s\n' "$C_FRAME" "$C_RESET"
+    printf '  %s|%s  %sOBHOD%s                                        %s|%s\n' "$C_FRAME" "$C_SURFACE" "$C_HEAD" "$C_SURFACE" "$C_FRAME" "$C_RESET"
+    printf '  %s|%s  %stelegram control bot: xray-core & freeturn%s   %s|%s\n' "$C_FRAME" "$C_SURFACE" "$C_DIM" "$C_SURFACE" "$C_FRAME" "$C_RESET"
+    printf '  %s+===============================================+%s\n' "$C_FRAME" "$C_RESET"
   else
     printf '  %s%sOBHOD%s\n' "$C_HEAD" "$C_BOLD" "$C_RESET"
     printf '  %stelegram control bot: xray-core & freeturn%s\n' "$C_DIM" "$C_RESET"
@@ -821,9 +825,16 @@ check_bot_inline_mode() {
   local py="${PYTHON_BIN:-python3}"
   command -v "$py" >/dev/null 2>&1 || py="python3"
   command -v "$py" >/dev/null 2>&1 || return 0
+  OBHOD_TUI_COLOR="$COLOR"
+  export OBHOD_TUI_COLOR
   OBHOD_PROBE_TOKEN="$tok" "$py" -c '
 import json, os, sys, urllib.error, urllib.request
 tok = os.environ.get("OBHOD_PROBE_TOKEN", "").strip()
+color = os.environ.get("OBHOD_TUI_COLOR") == "1"
+def alert(message, tone):
+    start = "\033[1;38;2;%sm" % tone if color else ""
+    end = "\033[0m" if color else ""
+    sys.stderr.write("\n  %s%s%s\n\n" % (start, message, end))
 if not tok or ":" not in tok:
     raise SystemExit(0)
 try:
@@ -838,7 +849,7 @@ if isinstance(res, dict):
         uname = str(res.get("username") or "").strip()
         handle = ("@" + uname) if uname else "@your_bot"
         msg = "THE BOT IS ALIVE AND WILL BE CONFIGURED, BUT ENABLE INLINE MODE (BotFather -> /setinline -> %s)" % handle
-        sys.stderr.write("\n  \033[1;31m%s\033[0m\n\n" % msg)
+        alert(msg, "88;98;196")
     bot_id = res.get("id")
     if isinstance(bot_id, int) and bot_id > 0:
         webhook_url = "https://cloud.telegram.org/app%s/webhook" % bot_id
@@ -863,7 +874,7 @@ if isinstance(res, dict):
         missing = kind == "APP_NOT_FOUND" or (not kind and status == 404)
         if missing:
             msg = "TELEGRAM SERVERLESS IS NOT ENABLED FOR BOT %s; ENABLE IT IN BOTFATHER -> SERVERLESS" % bot_id
-            sys.stderr.write("\n  \033[1;33m%s\033[0m\n\n" % msg)
+            alert(msg, "124;146;224")
 ' || true
 }
 
@@ -933,39 +944,9 @@ heal_system() {
       fi
     fi
     if [ -f /opt/free-turn-proxy/install.conf ]; then
-      local ft_port ft_proto ft_method
-      ft_port="$(awk -F= '$1=="LISTEN_PORT" { gsub(/["\047[:space:]]/, "", $2); print $2; exit }' /opt/free-turn-proxy/install.conf 2>/dev/null || true)"
+      local ft_method
       ft_method="$(awk -F= '$1=="INSTALL_METHOD" { gsub(/["\047[:space:]]/, "", $2); print $2; exit }' /opt/free-turn-proxy/install.conf 2>/dev/null || true)"
-      ft_proto="udp"
-      case "$ft_port" in
-        ''|*[!0-9]*) ft_port="" ;;
-      esac
-      if [ -n "$ft_port" ] && [ "$ft_port" -ge 1 ] && [ "$ft_port" -le 65535 ]; then
-        if command -v nft >/dev/null 2>&1 && nft list table inet obhod_ddos >/dev/null 2>&1; then
-          nft flush set inet obhod_ddos conn_flood >/dev/null 2>&1 || true
-          nft flush set inet obhod_ddos udp_flood >/dev/null 2>&1 || true
-          nft flush set inet obhod_ddos port_scan >/dev/null 2>&1 || true
-          if ! nft list table inet obhod_ddos 2>/dev/null | grep -qF "${ft_proto} dport ${ft_port} accept"; then
-            nft insert rule inet obhod_ddos input "${ft_proto}" dport "${ft_port}" accept >/dev/null 2>&1 && ok_line "exempted FreeTurn ${ft_port}/${ft_proto} in obhod_ddos" || true
-          fi
-        fi
-        if ! (command -v iptables >/dev/null 2>&1 && iptables -C INPUT -p "${ft_proto}" --dport "${ft_port}" -j OBHOD-FT >/dev/null 2>&1); then
-          if command -v ufw >/dev/null 2>&1 && LC_ALL=C LANG=C ufw status 2>/dev/null | grep -q "Status: active"; then
-            if ! LC_ALL=C LANG=C ufw status 2>/dev/null | grep -qE "^${ft_port}(/${ft_proto})?[[:space:]]+ALLOW"; then
-              LC_ALL=C LANG=C ufw allow "${ft_port}/${ft_proto}" >/dev/null 2>&1 && ok_line "opened FreeTurn ${ft_port}/${ft_proto} in ufw" || true
-            fi
-          elif command -v firewall-cmd >/dev/null 2>&1 && [ "$(firewall-cmd --state 2>/dev/null || true)" = "running" ]; then
-            if ! firewall-cmd --query-port="${ft_port}/${ft_proto}" >/dev/null 2>&1; then
-              firewall-cmd --add-port="${ft_port}/${ft_proto}" >/dev/null 2>&1 || true
-              firewall-cmd --permanent --add-port="${ft_port}/${ft_proto}" >/dev/null 2>&1 && ok_line "opened FreeTurn ${ft_port}/${ft_proto} in firewalld" || true
-            fi
-          elif command -v iptables >/dev/null 2>&1; then
-            if ! iptables -C INPUT -p "${ft_proto}" --dport "${ft_port}" -j ACCEPT >/dev/null 2>&1; then
-              iptables -I INPUT 1 -p "${ft_proto}" --dport "${ft_port}" -j ACCEPT >/dev/null 2>&1 && ok_line "opened FreeTurn ${ft_port}/${ft_proto} in iptables" || true
-            fi
-          fi
-        fi
-      fi
+      note_line "FreeTurn trusted-peer firewall remains authoritative; no direct port accept was added"
       if [ "$ft_method" = "docker" ] && command -v docker >/dev/null 2>&1; then
         if docker container inspect free-turn-proxy >/dev/null 2>&1; then
           if [ "$(docker inspect -f '{{.State.Running}}' free-turn-proxy 2>/dev/null || true)" != "true" ]; then
@@ -1265,9 +1246,9 @@ cmd_install() {
     local ddos_result
     ddos_result="$("${PYTHON_BIN:-python3}" "$PREFIX/Storage/remote/ddos_agent.py" install --ports="22,443,${SUB_PORT}" --ssh_session="${SSH_CONNECTION:-}" 2>/dev/null)" || true
     if printf '%s' "$ddos_result" | "${PYTHON_BIN:-python3}" -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("ok") and d.get("data",{}).get("table") and d.get("data",{}).get("enabled") else 1)' 2>/dev/null; then
-      ok_line "OBHOD anti-ddos and scanner filter active"
+      ok_line "OBHOD anti-ddos, scanner filter, and rkn-guard active"
     else
-      warn_line "OBHOD scanner protection not confirmed; check Tools > Anti-DDoS"
+      warn_line "OBHOD protection not confirmed; check Tools > Anti-DDoS"
     fi
   fi
   write_service
@@ -1535,23 +1516,40 @@ cmd_reinstall() {
 }
 
 cmd_status() {
+  ui_init
+  banner
+  local service_state config_state runtime_state service_tone config_tone runtime_tone
   if [ -n "$SERVICE" ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl --no-pager --full status obhod.service || true
+    service_state="$(systemctl is-active obhod.service 2>/dev/null || true)"
+    [ -n "$service_state" ] || service_state="unknown"
+    case "$service_state" in
+      active) service_tone="$C_OK" ;;
+      *) service_tone="$C_WARN" ;;
+    esac
   else
-    say "no systemd unit for this install"
+    service_state="no systemd unit for this install"
+    service_tone="$C_DIM"
   fi
   if [ -f "$ENV_FILE" ]; then
-    say "config present: $ENV_FILE"
+    config_state="config present: $ENV_FILE"
+    config_tone="$C_OK"
   else
-    say "config missing: $ENV_FILE"
+    config_state="config missing: $ENV_FILE"
+    config_tone="$C_BAD"
   fi
   if [ -x "$PREFIX/venv/bin/python" ]; then
-    say "runtime present: $PREFIX/venv"
+    runtime_state="runtime present: $PREFIX/venv"
+    runtime_tone="$C_OK"
   else
-    say "runtime missing: $PREFIX/venv"
+    runtime_state="runtime missing: $PREFIX/venv"
+    runtime_tone="$C_WARN"
   fi
-  say "xray-core: $(core_xray_summary)"
-  say "freeturn: $(core_freeturn_summary)"
+  kv "service" "${service_tone}${service_state}${C_RESET}"
+  kv "config" "${config_tone}${config_state}${C_RESET}"
+  kv "runtime" "${runtime_tone}${runtime_state}${C_RESET}"
+  kv "xray-core:" "$(core_xray_summary)"
+  kv "freeturn:" "$(core_freeturn_summary)"
+  note_line "use systemctl --no-pager --full status obhod.service for the complete journal"
 }
 
 cmd_service() {

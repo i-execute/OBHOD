@@ -13,23 +13,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import releases
+from . import release_versions, releases
 from .shell import LocalShell, ShellError, ShellOutput, agent_argv
 
 PROTO = 3
 SCRIPT_REPO = "hackdiaz-dev/free-turn-proxy"
 PORT_FLOOR = 1024
 PORT_CEIL = 65535
-MIN_VERSION = "v4.1.2"
-FALLBACK_VERSION = "v4.2.1"
+MIN_VERSION = release_versions.FREETURN_MIN_VERSION
+FALLBACK_VERSION = release_versions.FREETURN_FALLBACK_VERSION
 RECOMMENDED_VERSION = FALLBACK_VERSION
 DEFAULT_VERSION = FALLBACK_VERSION
 RELEASE_URL = "https://github.com/hackdiaz-dev/free-turn-proxy/releases/download/{version}/{asset}"
 SCRIPT_URL = RELEASE_URL
-PINNED_SCRIPT_SHA256 = {
-    "v4.1.2": "91fcea2aa5558d019431da31aa1f32baa0ffb943600529810e073ffa22f83100",
-    "v4.2.1": "e17725c29237d344c1607d1391c91d977521834508640dc158f9b21c06414916",
-}
+PINNED_SCRIPT_SHA256 = dict(release_versions.FREETURN_PINNED_SCRIPT_SHA256)
 VERSION_CHOICES = ("latest", MIN_VERSION)
 CHECKSUMS_ASSET = "checksums.txt"
 CHECKSUMS_HOSTS = ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
@@ -133,6 +130,7 @@ def agent_code() -> str:
         source = AGENT_PATH.read_text(encoding="utf-8")
     except OSError as exc:
         raise FtError(f"the freeturn script is missing next to the bot: {exc}", "internal") from None
+    source = release_versions.embed_agent_config("freeturn", source)
     try:
         packed = "".join(SCRIPT_B64_PATH.read_text(encoding="ascii").split())
     except OSError:
@@ -159,11 +157,30 @@ def checksums_url(version: str = FALLBACK_VERSION) -> str:
 def allowed_checksums_url(url: str) -> bool:
     try:
         parts = urllib.parse.urlsplit(url)
+        port = parts.port
     except ValueError:
         return False
-    if parts.scheme != "https":
-        return False
-    return (parts.hostname or "").lower() in CHECKSUMS_HOSTS
+    return (
+        parts.scheme == "https"
+        and (parts.hostname or "").lower() in CHECKSUMS_HOSTS
+        and not parts.username
+        and not parts.password
+        and port in (None, 443)
+    )
+
+
+class ChecksumsRedirect(urllib.request.HTTPRedirectHandler):
+    max_redirections = 3
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not allowed_checksums_url(newurl):
+            raise ValueError("the FreeTurn checksum redirect is not allowed")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def open_checksums_url(request: urllib.request.Request, timeout: float):
+    opener = urllib.request.build_opener(ChecksumsRedirect)
+    return opener.open(request, timeout=timeout)
 
 
 def digest_of_checksums(body: bytes) -> str:
@@ -187,7 +204,7 @@ def fetch_release_digest(version: str, timeout: float = CHECKSUMS_TIMEOUT) -> st
         return ""
     request = urllib.request.Request(url, headers={"User-Agent": "obhod-releases/1"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_checksums_url(request, timeout=timeout) as response:
             if not allowed_checksums_url(response.geturl()):
                 return ""
             body = response.read(CHECKSUMS_MAX + 1)
@@ -598,6 +615,8 @@ class FtShare:
 class FtState:
     installed: bool = False
     running: bool = False
+    listening: bool = False
+    listen_ports: list[int] = field(default_factory=list)
     euid: int = -1
     arch: str = ""
     method: str = ""
@@ -621,10 +640,25 @@ class FtState:
     def link_values(self) -> list[str]:
         return [text for text in self.links.values() if text.startswith("freeturn://")]
 
+    def active_listen_ports(self) -> list[int]:
+        if not self.installed or not self.running or not self.listening:
+            return []
+        out: list[int] = []
+        for value in self.listen_ports:
+            if is_port(value) and int(value) not in out:
+                out.append(int(value))
+        return out
+
     def to_dict(self) -> dict[str, Any]:
+        ports: list[int] = []
+        for value in self.listen_ports:
+            if is_port(value) and int(value) not in ports:
+                ports.append(int(value))
         return {
             "installed": bool(self.installed),
             "running": bool(self.running),
+            "listening": bool(self.listening),
+            "listen_ports": ports if self.listening else [],
             "euid": int(self.euid),
             "arch": self.arch,
             "method": self.method,
@@ -665,9 +699,19 @@ class FtState:
         owner_link = str(owner.get("link", "") or "").strip()[:LINK_MAX]
         if owner_link.startswith("freeturn://"):
             links[OWNER_NAME] = complete_link(owner_link, config)
+        installed = bool(data.get("installed", False) or owner_link)
+        running = bool(data.get("running", False))
+        listening = bool(data.get("listening", False))
+        raw_ports = data.get("listen_ports") if isinstance(data.get("listen_ports"), list) else []
+        listen_ports: list[int] = []
+        for value in raw_ports:
+            if is_port(value) and int(value) not in listen_ports:
+                listen_ports.append(int(value))
         return cls(
-            installed=bool(data.get("installed", False) or owner_link),
-            running=bool(data.get("running", False)),
+            installed=installed,
+            running=running,
+            listening=listening,
+            listen_ports=listen_ports,
             euid=int(data.get("euid", -1) or -1),
             arch=str(data.get("arch", "") or "")[:24],
             method=str(data.get("method", "") or "")[:16],
@@ -897,6 +941,18 @@ class FtControl:
         response = await self.call(["logs", "--tail=%d" % size], timeout=120)
         response.raise_for_status()
         return [str(item) for item in response.data.get("lines") or []][-size:]
+
+    async def relay_peers(self, tail: int = 512) -> tuple[list[str], list[str]]:
+        size = max(1, min(int(tail), 2000))
+        try:
+            out: ShellOutput = await self.shell.run_argv(agent_argv(["relay-peers", "--tail=%d" % size], agent_code()), timeout=120)
+        except ShellError as exc:
+            raise FtError(exc.message, "transport") from None
+        response = parse_response(out.text)
+        response.raise_for_status()
+        addresses = [str(item)[:64] for item in response.data.get("addresses") or []]
+        hosts = [str(item)[:253] for item in response.data.get("hosts") or []]
+        return addresses[:256], hosts[:128]
 
     async def client_list(self) -> tuple[list[FtClient], FtShare]:
         response = await self.call(["client-list"], timeout=120)

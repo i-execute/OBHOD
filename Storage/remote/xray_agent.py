@@ -8,6 +8,7 @@ import re
 import select
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -18,11 +19,31 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+def _central_release_config():
+    config = globals().get("_OBHOD_RELEASE_CONFIG")
+    if isinstance(config, dict):
+        return config
+    try:
+        from BOT import release_versions
+    except ImportError:
+        import importlib.util
+
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        path = os.path.join(root, "BOT", "release_versions.py")
+        spec = importlib.util.spec_from_file_location("obh_release_versions", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError("the central release registry is not available")
+        release_versions = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release_versions)
+    return release_versions.agent_config("xray")
+
+
+_RELEASE_CONFIG = _central_release_config()
 PROTO = 3
-PINNED = "v26.11.9"
+PINNED = _RELEASE_CONFIG["recommended_version"]
 RECOMMENDED_VERSION = PINNED
-MIN_CORE = (26, 10, 31)
-MIN_CORE_TAG = "v26.10.31"
+MIN_CORE = tuple(_RELEASE_CONFIG["min_core"])
+MIN_CORE_TAG = _RELEASE_CONFIG["min_core_tag"]
 MIN_CORE_ADVISORY = "CVE-2026-98432"
 GODEBUG = "multipathtcp=0"
 PROC_MPTCP = "/proc/sys/net/mptcp/enabled"
@@ -40,15 +61,7 @@ ASSETS = {
     "s390x": "s390x",
     "riscv64": "riscv64",
 }
-DIGESTS = {
-    "64": "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
-    "arm64-v8a": "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be",
-    "arm32-v7a": "19c51e08a6562705fb1cb032a84fd87df21d7e27b194f035be7e754dbe3a97b3",
-    "arm32-v6": "955be2b84854ba566b2afc6c20186967e5a0ce7b2078e0f4e9a99e3aac662f38",
-    "32": "225343a01db48e23c1d3091e7fa45971b0d12c20943927846a4a87da374e384d",
-    "s390x": "5657912fbd7429d8a0202dccd8815a297fe49d009216a5359af238ebb6f0db4c",
-    "riscv64": "296884b8601ee95dba31e6664c6121d80e33697382a1f564f05b028e61601a84",
-}
+DIGESTS = dict(_RELEASE_CONFIG["digests"])
 API_URL = "https://api.github.com/repos/XTLS/Xray-core/releases/latest"
 API_TTL = 600
 API_FAIL_TTL = 300
@@ -72,6 +85,8 @@ STATE = path_of("/var/lib/xray-manager")
 INB_CONF_ROOT = path_of("/etc/obhod/xray/inbounds")
 INB_LOG_ROOT = path_of("/var/log/obhod/xray")
 INB_STATE_ROOT = path_of("/var/lib/obhod/xray/inbounds")
+DEFAULT_ACCESS_LOG = "/var/log/xray/access.log"
+DEFAULT_ERROR_LOG = "/var/log/xray/error.log"
 
 
 def note(text):
@@ -335,33 +350,74 @@ SAFE_VERSION = re.compile(r"^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$")
 
 
 def safe_url(url, redirect=False):
-    if url.startswith("file://"):
-        path = os.path.realpath(url[len("file://") :])
+    value = str(url or "")
+    if not value or value != value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ScriptError("bad_arg", "the release url is malformed", "download")
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        raise ScriptError("bad_arg", "the release url is malformed", "download") from None
+    if parsed.scheme == "file":
+        if not value.startswith("file://") or not parsed.path.startswith("/") or parsed.path.startswith("//"):
+            raise ScriptError("bad_arg", "a local release url must use a local absolute file path", "download")
+        if redirect or parsed.netloc or parsed.query or parsed.fragment:
+            raise ScriptError("bad_arg", "a local release url must be a plain absolute path", "download")
+        path = os.path.realpath(parsed.path)
         roots = tuple(os.path.realpath(item).rstrip("/") + "/" for item in ALLOWED_FILES)
         if not any(path.startswith(item) for item in roots):
             raise ScriptError("bad_arg", "a local release must live under /opt, /tmp or /usr/local/bin", "download")
-        return url
-    parsed = urllib.parse.urlsplit(url)
+        return value
     if parsed.scheme != "https":
         raise ScriptError("bad_arg", "the release must be fetched over https", "download")
-    if parsed.hostname not in ALLOWED_HOSTS:
-        raise ScriptError("bad_arg", "the release host %s is not allowed" % parsed.hostname, "download")
-    if parsed.username or parsed.password:
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ScriptError("bad_arg", "the release url has an invalid port", "download") from None
+    if parsed.netloc.endswith(":") or port not in (None, 443):
+        raise ScriptError("bad_arg", "the release url must use the standard https port", "download")
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_HOSTS:
+        raise ScriptError("bad_arg", "the release host %s is not allowed" % host, "download")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ScriptError("bad_arg", "the release url must not carry credentials", "download")
+    if parsed.fragment:
+        raise ScriptError("bad_arg", "the release url must not contain a fragment", "download")
     if not redirect and not parsed.path.endswith(".zip") and not parsed.path.endswith(".dgst"):
         raise ScriptError("bad_arg", "only a release archive or its digest can be fetched", "download")
-    return url
+    return value
 
 
 DOWNLOAD_LIMIT = 256 * 1024 * 1024
 MAX_REDIRECTS = 3
 
 
+def allowed_api_url(url):
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except (TypeError, ValueError):
+        return False
+    return (
+        parsed.scheme == "https"
+        and (parsed.hostname or "").lower() == "api.github.com"
+        and parsed.username is None
+        and parsed.password is None
+        and port in (None, 443)
+        and re.fullmatch(r"/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/latest", parsed.path) is not None
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+
 class GuardedRedirect(urllib.request.HTTPRedirectHandler):
     max_redirections = MAX_REDIRECTS
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        safe_url(newurl, redirect=True)
+        if allowed_api_url(req.full_url):
+            if not allowed_api_url(newurl):
+                raise ValueError("the metadata redirect is not allowed")
+        else:
+            safe_url(newurl, redirect=True)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -399,6 +455,8 @@ def download(url, target):
     request = urllib.request.Request(url, headers={"User-Agent": "curl/8.5.0"})
     try:
         with open_url(request, 120) as response:
+            final_url = getattr(response, "geturl", lambda: url)()
+            safe_url(final_url, redirect=True)
             copy_limited(response, target)
     except ScriptError:
         raise
@@ -434,8 +492,11 @@ def latest_tag(timeout=15, use_cache=True):
             headers={"User-Agent": "curl/8.5.0", "Accept": "application/vnd.github+json"},
         )
         with open_url(request, timeout) as response:
+            final_url = getattr(response, "geturl", lambda: API_URL)()
+            if not allowed_api_url(final_url):
+                raise ValueError("the metadata URL is not allowed")
             body = json.loads(response.read(1024 * 1024).decode("utf-8"))
-        candidate = str(body.get("tag_name", "") or "").strip()
+        candidate = str(body.get("tag_name", "") or "").strip() if isinstance(body, dict) else ""
         if SAFE_VERSION.fullmatch(candidate):
             tag = candidate
             reason = ""
@@ -509,7 +570,7 @@ def mptcp_warnings(state):
 
 def install_core(version, url, sha256, force):
     if not SAFE_VERSION.match(str(version or "")):
-        raise ScriptError("bad_arg", "the version must look like v26.10.31", "download")
+        raise ScriptError("bad_arg", "the version tag is malformed", "download")
     if core_too_old(version):
         raise ScriptError(
             "core_too_old",
@@ -650,19 +711,79 @@ def restore_config(backup):
     return True
 
 
-def ensure_log_dirs(config):
+def inbound_log_paths(config, ident):
+    if not isinstance(config, dict):
+        return config
+    log_cfg = config.get("log") if isinstance(config.get("log"), dict) else {}
+    access = str(log_cfg.get("access") or "").strip()
+    error = str(log_cfg.get("error") or "").strip()
+    inbound_logs = inb_log_dir(ident)
+    if not access or access == DEFAULT_ACCESS_LOG:
+        access = os.path.join(inbound_logs, "access.log")
+    elif access.lower() == "none":
+        access = "none"
+    if not error or error == DEFAULT_ERROR_LOG:
+        error = os.path.join(inbound_logs, "error.log")
+    elif error.lower() == "none":
+        error = "none"
+    log_cfg["access"] = access
+    log_cfg["error"] = error
+    config["log"] = log_cfg
+    return config
+
+
+def log_file_path(raw_path):
+    if not ROOT:
+        return raw_path
+    root = os.path.abspath(ROOT)
+    resolved = os.path.abspath(raw_path)
+    try:
+        if os.path.commonpath((root, resolved)) == root:
+            return resolved
+    except ValueError:
+        pass
+    return path_of(raw_path)
+
+
+def prepare_log_files(config):
     if not isinstance(config, dict):
         return
     log_cfg = config.get("log")
     if not isinstance(log_cfg, dict):
         return
+    prepared = set()
     for field_name in ("access", "error"):
         raw_path = str(log_cfg.get(field_name) or "").strip()
-        if not raw_path or raw_path == "none":
+        if not raw_path or raw_path.lower() == "none" or raw_path in prepared:
             continue
-        parent = os.path.dirname(raw_path)
-        if parent and not os.path.isdir(parent):
+        if (
+            not os.path.isabs(raw_path)
+            or "\x00" in raw_path
+            or "\n" in raw_path
+            or "\r" in raw_path
+            or ".." in raw_path.split("/")
+            or raw_path.startswith(("/proc/", "/sys/", "/dev/"))
+        ):
+            raise ScriptError("bad_arg", "the Xray log path must be a safe absolute file path or none", "logs")
+        target = log_file_path(raw_path)
+        parent = os.path.dirname(target)
+        if parent:
             os.makedirs(parent, mode=0o750, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(target, flags, 0o600)
+        except OSError as exc:
+            raise ScriptError("log_prepare_failed", "could not prepare the Xray log file: " + str(exc), "logs") from None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ScriptError("bad_arg", "the Xray log target must be a regular file", "logs")
+            os.fchmod(fd, 0o600)
+        except OSError as exc:
+            raise ScriptError("log_prepare_failed", "could not secure the Xray log file: " + str(exc), "logs") from None
+        finally:
+            os.close(fd)
+        prepared.add(raw_path)
 
 
 def write_config(payload):
@@ -677,7 +798,7 @@ def write_config(payload):
     ok, text = test_config(payload)
     if not ok:
         raise ScriptError("config_invalid", text[:600] or "the core rejected the configuration", "config")
-    ensure_log_dirs(config)
+    prepare_log_files(config)
     backup_config()
     write_bytes_atomic(CONF, payload, 0o600)
     note("the configuration is written")
@@ -1182,17 +1303,13 @@ def cmd_inbound_apply(flags, rest):
     l_dir = inb_log_dir(ident)
     s_dir = inb_state_dir(ident)
     os.makedirs(c_dir, mode=0o700, exist_ok=True)
-    os.makedirs(l_dir, mode=0o750, exist_ok=True)
     os.makedirs(s_dir, mode=0o700, exist_ok=True)
-    log_cfg = config.get("log") if isinstance(config.get("log"), dict) else {}
-    log_cfg["access"] = os.path.join(l_dir, "access.log")
-    log_cfg["error"] = os.path.join(l_dir, "error.log")
-    config["log"] = log_cfg
+    inbound_log_paths(config, ident)
     final_payload = json.dumps(config, ensure_ascii=False, indent=2).encode("utf-8")
     ok, text = test_config(final_payload)
     if not ok:
         raise ScriptError("config_invalid", text[:600] or "the core rejected the configuration", "config")
-    ensure_log_dirs(config)
+    prepare_log_files(config)
     stop_legacy_monolith()
     stop_inbound_daemon(ident)
     c_path = inb_conf_path(ident)
@@ -2083,6 +2200,7 @@ def tunnel_state(prefer_port=0):
         "have_node_key": False,
         "tags": [],
         "public_ip": "",
+        "tailscale_ip": "",
     }
     if not found:
         return out
@@ -2106,6 +2224,16 @@ def tunnel_state(prefer_port=0):
                 raw_tags = self_node.get("Tags") or []
                 if isinstance(raw_tags, list):
                     out["tags"] = [str(item) for item in raw_tags if TUNNEL_TAG_ITEM_RE.match(str(item))][:8]
+                raw_ips = self_node.get("TailscaleIPs") or []
+                if isinstance(raw_ips, list):
+                    for item in raw_ips:
+                        try:
+                            parsed = ipaddress.ip_address(str(item or "").strip())
+                        except ValueError:
+                            continue
+                        if not parsed.is_unspecified and not parsed.is_multicast:
+                            out["tailscale_ip"] = str(parsed)[:64]
+                            break
                 raw_exp = str(self_node.get("KeyExpiry", "") or "").strip()
                 if raw_exp.startswith("0001-"):
                     raw_exp = ""

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from BOT import release_versions
 from BOT.shell import ShellError, ShellOutput, agent_argv
 from BOT.xrayrpc import (
     DEFAULT_VERSION,
@@ -31,7 +32,10 @@ from BOT.xrayrpc import (
     release_asset,
 )
 
-FAKE_CORE = """#!/usr/bin/env python3
+XRAY_MIN_VERSION = release_versions.XRAY_MINIMUM_VERSION
+XRAY_RECOMMENDED_VERSION = release_versions.XRAY_RECOMMENDED_VERSION
+
+FAKE_CORE = f"""#!/usr/bin/env python3
 import json
 import socket
 import sys
@@ -39,7 +43,7 @@ import time
 
 argv = sys.argv[1:]
 if argv[:1] == ["version"]:
-    print("Xray 26.10.31 (Xray, Penetrates Everything.)")
+    print("Xray {XRAY_MIN_VERSION.removeprefix('v')} (Xray, Penetrates Everything.)")
     raise SystemExit(0)
 if argv[:1] == ["x25519"]:
     print("Private key: cHJpdmF0ZQ")
@@ -131,8 +135,8 @@ def payload(config: dict) -> str:
 
 
 def test_default_version_matches_fallback() -> None:
-    assert DEFAULT_VERSION == "v26.11.9"
-    assert pinned_digest("x86_64") == "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82"
+    assert DEFAULT_VERSION == XRAY_RECOMMENDED_VERSION
+    assert pinned_digest("x86_64") == release_versions.XRAY_PINNED_SHA256["64"]
     assert PINNED_SHA256["64"] == pinned_digest("x86_64")
 
 
@@ -144,8 +148,8 @@ def test_asset_mapping() -> None:
 
 
 def test_release_asset_url() -> None:
-    url = release_asset("v26.10.31", "64")
-    assert url == "https://github.com/XTLS/Xray-core/releases/download/v26.10.31/Xray-linux-64.zip"
+    url = release_asset(XRAY_MIN_VERSION, "64")
+    assert url == f"https://github.com/XTLS/Xray-core/releases/download/{XRAY_MIN_VERSION}/Xray-linux-64.zip"
 
 
 def test_parse_dgst_body() -> None:
@@ -156,7 +160,8 @@ def test_parse_dgst_body() -> None:
 
 
 def test_parse_xray_version_text() -> None:
-    assert parse_xray_version("Xray 26.10.31 (Xray, Penetrates Everything.)") == "26.10.31"
+    version = XRAY_MIN_VERSION.removeprefix("v")
+    assert parse_xray_version(f"Xray {version} (Xray, Penetrates Everything.)") == version
     assert parse_xray_version("") == ""
 
 
@@ -212,34 +217,34 @@ def test_probe_script_reports_clean_host(sandbox: dict[str, str]) -> None:
     assert body["result"] == "ok"
     data = body["data"]
     assert data["installed"] is False
-    assert data["pinned"] == "v26.11.9"
+    assert data["pinned"] == XRAY_RECOMMENDED_VERSION
     assert data["systemd"] is False
     assert data["ports"] == []
 
 
 def test_install_core_from_file_url(sandbox: dict[str, str]) -> None:
-    body = call("install-core", "--version=v26.10.31", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
+    body = call("install-core", f"--version={XRAY_MIN_VERSION}", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
     assert body["result"] == "ok", body
     assert body["data"]["installed"] is True
-    assert body["data"]["version"] == "26.10.31"
+    assert body["data"]["version"] == XRAY_MIN_VERSION.removeprefix("v")
     assert body["data"]["downloaded"] is True
     assert Path(sandbox["root"], "usr/local/bin/xray").is_file()
 
 
 def test_install_core_rejects_bad_digest(sandbox: dict[str, str]) -> None:
-    body = call("install-core", "--version=v26.10.31", "--url=file://" + sandbox["archive"], "--sha256=" + "0" * 64)
+    body = call("install-core", f"--version={XRAY_MIN_VERSION}", "--url=file://" + sandbox["archive"], "--sha256=" + "0" * 64)
     assert body["result"] == "err"
     assert body["code"] == "digest_mismatch"
 
 
 def test_install_core_reports_missing_archive(sandbox: dict[str, str]) -> None:
-    body = call("install-core", "--version=v26.10.31", "--url=file:///tmp/obhod-missing/core.zip", "--sha256=" + "0" * 64)
+    body = call("install-core", f"--version={XRAY_MIN_VERSION}", "--url=file:///tmp/obhod-missing/core.zip", "--sha256=" + "0" * 64)
     assert body["result"] == "err"
     assert body["code"] == "download_failed"
 
 
 def test_install_core_latest_falls_back_to_pinned(sandbox: dict[str, str]) -> None:
-    body = call("install-core", "--version=latest", "--tag=v26.10.31",
+    body = call("install-core", "--version=latest", f"--tag={XRAY_MIN_VERSION}",
                 "--url=file:///tmp/obhod-missing/latest.zip",
                 "--fallback-url=file://" + sandbox["archive"],
                 "--fallback-sha256=" + sandbox["digest"])
@@ -252,18 +257,18 @@ def test_install_core_latest_reports_fallback_log(sandbox: dict[str, str]) -> No
     body = call(
         "install-core",
         "--version=latest",
-        "--tag=v26.10.31",
+        f"--tag={XRAY_MIN_VERSION}",
         "--url=file://" + sandbox["archive"],
         "--sha256=" + sandbox["digest"],
     )
     assert body["result"] == "ok", body
     assert body["data"]["fallback"] is False
-    assert body["data"]["version"] == "26.10.31"
+    assert body["data"]["version"] == XRAY_MIN_VERSION.removeprefix("v")
     assert any("latest release" in line for line in body["logs"])
 
 
 def test_install_core_pinned_failure_does_not_fallback(sandbox: dict[str, str]) -> None:
-    body = call("install-core", "--version=v26.10.31", "--url=file:///tmp/obhod-missing/x.zip")
+    body = call("install-core", f"--version={XRAY_MIN_VERSION}", "--url=file:///tmp/obhod-missing/x.zip")
     assert body["result"] == "err"
     assert body["code"] == "download_failed"
     assert not any("falling back" in line for line in body["logs"])
@@ -273,7 +278,7 @@ def test_install_core_latest_fails_when_fallback_unreachable(sandbox: dict[str, 
     body = call(
         "install-core",
         "--version=latest",
-        "--tag=v26.10.31",
+        f"--tag={XRAY_MIN_VERSION}",
         "--url=file:///tmp/obhod-missing/x.zip",
         "--fallback-url=file:///tmp/obhod-missing/pin.zip",
     )
@@ -285,24 +290,24 @@ def test_install_core_latest_fails_when_fallback_unreachable(sandbox: dict[str, 
 def test_apply_installs_latest_with_fallback(sandbox: dict[str, str]) -> None:
     config = {"log": {"loglevel": "warning"}, "inbounds": [], "outbounds": [{"protocol": "freedom", "tag": "direct"}]}
     body = call("apply", "--config-b64=" + payload(config), "--version=latest",
-                "--tag=v26.10.31", "--url=file:///tmp/obhod-missing/latest.zip",
+                f"--tag={XRAY_MIN_VERSION}", "--url=file:///tmp/obhod-missing/latest.zip",
                 "--fallback-url=file://" + sandbox["archive"], "--fallback-sha256=" + sandbox["digest"])
     assert body["result"] == "err"
     assert body["code"] == "download_failed"
 
 
 def test_install_core_is_idempotent(sandbox: dict[str, str]) -> None:
-    first = call("install-core", "--version=v26.10.31", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
+    first = call("install-core", f"--version={XRAY_MIN_VERSION}", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
     assert first["data"]["downloaded"] is True
-    second = call("install-core", "--version=v26.10.31", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
+    second = call("install-core", f"--version={XRAY_MIN_VERSION}", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
     assert second["result"] == "ok"
     assert second["data"]["downloaded"] is False
-    forced = call("install-core", "--version=v26.10.31", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"], "--force")
+    forced = call("install-core", f"--version={XRAY_MIN_VERSION}", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"], "--force")
     assert forced["data"]["downloaded"] is True
 
 
 def test_test_config_validates(sandbox: dict[str, str]) -> None:
-    call("install-core", "--version=v26.10.31", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
+    call("install-core", f"--version={XRAY_MIN_VERSION}", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
     good = call("test-config", "--config-b64=" + payload(GOOD_CONFIG))
     assert good["result"] == "ok"
     assert good["data"]["valid"] is True
@@ -315,7 +320,7 @@ def test_test_config_validates(sandbox: dict[str, str]) -> None:
 
 
 def test_apply_requires_inbounds(sandbox: dict[str, str]) -> None:
-    call("install-core", "--version=v26.10.31", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
+    call("install-core", f"--version={XRAY_MIN_VERSION}", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
     body = call("apply", "--config-b64=" + payload({"outbounds": []}))
     assert body["result"] == "err"
     assert body["code"] == "config_invalid"
@@ -331,8 +336,8 @@ def test_apply_start_stop_cycle(sandbox: dict[str, str]) -> None:
     port = free_port()
     config = json.loads(json.dumps(GOOD_CONFIG))
     config["inbounds"][0]["port"] = port
-    call("install-core", "--version=v26.10.31", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
-    body = call("apply", "--config-b64=" + payload(config), "--version=v26.10.31")
+    call("install-core", f"--version={XRAY_MIN_VERSION}", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
+    body = call("apply", "--config-b64=" + payload(config), f"--version={XRAY_MIN_VERSION}")
     assert body["result"] == "ok", body
     data = body["data"]
     assert data["applied"] is True
@@ -346,7 +351,7 @@ def test_apply_start_stop_cycle(sandbox: dict[str, str]) -> None:
 
 
 def test_apply_no_restart_keeps_service_stopped(sandbox: dict[str, str]) -> None:
-    call("install-core", "--version=v26.10.31", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
+    call("install-core", f"--version={XRAY_MIN_VERSION}", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
     body = call("apply", "--config-b64=" + payload(GOOD_CONFIG), "--no-restart")
     assert body["result"] == "ok"
     assert body["data"]["service"] in {"inactive", "absent"}
@@ -361,7 +366,7 @@ def test_restart_without_config(sandbox: dict[str, str]) -> None:
 def test_x25519_command(sandbox: dict[str, str]) -> None:
     body = call("x25519")
     assert body["result"] == "err"
-    call("install-core", "--version=v26.10.31", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
+    call("install-core", f"--version={XRAY_MIN_VERSION}", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
     body = call("x25519")
     assert body["result"] == "ok"
     assert body["data"]["private"] == "cHJpdmF0ZQ"
@@ -375,7 +380,7 @@ def test_logs_command(sandbox: dict[str, str]) -> None:
 
 
 def test_uninstall_purges(sandbox: dict[str, str]) -> None:
-    call("install-core", "--version=v26.10.31", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
+    call("install-core", f"--version={XRAY_MIN_VERSION}", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
     call("apply", "--config-b64=" + payload(GOOD_CONFIG), "--no-restart")
     body = call("uninstall", "--purge")
     assert body["result"] == "ok"
@@ -386,7 +391,7 @@ def test_uninstall_purges(sandbox: dict[str, str]) -> None:
 
 
 def test_uninstall_keeps_core_without_purge(sandbox: dict[str, str]) -> None:
-    call("install-core", "--version=v26.10.31", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
+    call("install-core", f"--version={XRAY_MIN_VERSION}", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
     body = call("uninstall")
     assert body["result"] == "ok"
     assert call("probe")["data"]["installed"] is True
@@ -433,7 +438,7 @@ def test_control_client_over_fake_shell(sandbox: dict[str, str]) -> None:
     cfg = SshSettings()
     state = asyncio.run(control.probe(cfg))
     assert state.installed is False
-    assert state.pinned == "v26.11.9"
+    assert state.pinned == XRAY_RECOMMENDED_VERSION
     asyncio.run(control.install_core(cfg, url="file://" + sandbox["archive"], sha256=sandbox["digest"]))
     applied = asyncio.run(control.apply(cfg, json.dumps(GOOD_CONFIG), restart=False))
     assert applied.config_exists is True
@@ -565,6 +570,6 @@ def test_a_core_below_the_mptcp_floor_is_refused(sandbox: dict[str, str]) -> Non
     assert body["result"] == "err"
     assert body["code"] == "core_too_old"
     assert "CVE-2026-98432" in body["msg"]
-    assert "v26.10.31" in body["msg"]
+    assert XRAY_MIN_VERSION in body["msg"]
     older = call("install-core", "--version=v26.10.21", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
     assert older["code"] == "core_too_old"

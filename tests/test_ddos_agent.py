@@ -201,6 +201,28 @@ def test_install_is_idempotent(bench) -> None:
     assert (bench.root / "ddos.nft").read_text(encoding="utf-8") == first
 
 
+def test_full_ruleset_backups_cover_first_install_mutation_and_remove(bench) -> None:
+    assert bench.run("install", "--syn_rate=60")["ok"]
+    backups = sorted((bench.root / "backups").glob("nft-before-*.nft"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == ""
+    assert bench.run("install", "--syn_rate=120")["ok"]
+    backups = sorted((bench.root / "backups").glob("nft-before-*.nft"))
+    assert len(backups) == 2
+    assert any("limit rate over 60/second" in item.read_text(encoding="utf-8") for item in backups)
+    assert bench.run("remove")["ok"]
+    assert len(list((bench.root / "backups").glob("nft-before-*.nft"))) == 3
+
+
+def test_backup_refuses_a_truncated_full_ruleset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load("obhod_ddos_backup_%d" % id(tmp_path))
+    monkeypatch.setattr(module, "run", lambda argv, timeout=60: (0, "x" * module.MAX_OUTPUT, ""))
+    with pytest.raises(module.DDosError) as error:
+        module.persist_firewall_backup({"dir": str(tmp_path)}, "/bin/nft")
+    assert error.value.code == "backup_failed"
+    assert not list((tmp_path / "backups").glob("*.nft"))
+
+
 def test_the_ports_cannot_inject_a_rule(bench) -> None:
     payload = bench.run("install", "--ports=22;include /etc/passwd,443")
     body = (bench.root / "ddos.nft").read_text(encoding="utf-8")
@@ -257,6 +279,22 @@ def test_probe_drops_garbage_rows(bench) -> None:
     data = bench.run("probe")["data"]
     assert all(isinstance(row["port"], int) for row in data["rows"])
     assert all(row["address"] in {"", "0.0.0.0", "127.0.0.1", "9.9.9.9"} for row in data["rows"])
+
+
+def test_successful_ss_output_never_falls_back_to_host_proc(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load("obhod_ddos_ss_%d" % id(monkeypatch))
+    monkeypatch.setattr(module, "binary", lambda flags, name, fallback: "/bin/ss" if name == "ss" else "")
+    monkeypatch.setattr(module, "run", lambda argv, timeout=60: (0, "not a listener row\n", ""))
+    monkeypatch.setattr(module, "listening_from_proc", lambda: pytest.fail("proc fallback is not allowed"))
+    data = module.probe({})
+    assert data == {"rows": [], "count": 0, "source": "ss"}
+
+
+def test_ss_rows_keep_udp_listener_protocol(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load("obhod_ddos_udp_%d" % id(monkeypatch))
+    monkeypatch.setattr(module, "binary", lambda flags, name, fallback: "/bin/ss" if name == "ss" else "")
+    monkeypatch.setattr(module, "run", lambda argv, timeout=60: (0, "udp UNCONN 0 0 0.0.0.0:56917 0.0.0.0:*\n", ""))
+    assert module.ss_rows({}) == [{"port": 56917, "proto": "udp", "process": "", "address": "0.0.0.0"}]
 
 
 def test_the_config_path_cannot_escape(bench) -> None:
@@ -327,28 +365,36 @@ def test_the_agent_has_no_writable_state_outside_its_directory(bench) -> None:
     assert "TMPDIR" not in body
 
 
-def test_ddos_rules_exempt_installed_freeturn_port(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ddos_rules_use_the_current_freeturn_port_without_opening_it(tmp_path: Path) -> None:
     module = load("obhod_ddos_ft_%d" % id(tmp_path))
-    ft_conf = tmp_path / "install.conf"
-    ft_conf.write_text('LISTEN_PORT="56696"\nPROXY_MODE="udp"\n', encoding="utf-8")
-    real_isfile = module.os.path.isfile
-    real_open = open
+    policy = module.policy_from({"ports": "443,56696", "freeturn_ports": "56696"}, {})
+    rules = module.rules_text(policy, {"dir": str(tmp_path)})
+    assert "udp dport 56696 accept" not in rules
+    assert "udp dport != { 56696 } ip saddr @udp_flood counter drop" in rules
+    assert "udp dport { 443 } update @udp_flood" in rules
 
-    def fake_isfile(path: str) -> bool:
-        if path == "/opt/free-turn-proxy/install.conf":
-            return True
-        return real_isfile(path)
 
-    def fake_open(path: str, *args: object, **kwargs: object):
-        if path == "/opt/free-turn-proxy/install.conf":
-            return real_open(ft_conf, *args, **kwargs)
-        return real_open(path, *args, **kwargs)
+def test_turn_relay_allow_requires_a_factual_freeturn_port(tmp_path: Path) -> None:
+    module = load("obhod_ddos_turn_allow_%d" % id(tmp_path))
+    inactive = module.policy_from({"turn_allow": "8.8.8.8"}, {})
+    assert inactive["turn_allow"] == []
+    active = module.policy_from({"freeturn_ports": "56696", "turn_allow": "8.8.8.8,85.217.140.2"}, {})
+    assert active["turn_allow"] == ["8.8.8.8"]
+    rules = module.rules_text(active, {"dir": str(tmp_path)})
+    assert "ip saddr @turn_allow_v4 udp dport { 56696 } accept" in rules
+    assert "ip saddr @turn_allow_v4 accept" not in rules
+    assert "ip saddr @rkn_allow_v4 accept" not in rules
+    blocked = module.policy_from({"freeturn_ports": "56696", "turn_allow": "8.8.8.8", "manual_bans": "8.8.8.8"}, {})
+    blocked_rules = module.rules_text(blocked, {"dir": str(tmp_path)})
+    assert blocked_rules.index("ip saddr @manual_ban_v4 counter drop") < blocked_rules.index("ip saddr @turn_allow_v4 udp dport { 56696 } accept")
+    assert module.parse_rkn_exceptions("85.217.149.2 udp 443;8.8.8.8 udp 443") == ["8.8.8.8 udp 443"]
 
-    monkeypatch.setattr(module.os.path, "isfile", fake_isfile)
-    monkeypatch.setattr("builtins.open", fake_open, raising=False)
-    rules = module.rules_text(module.policy_from({}, {}), {})
-    assert "udp dport 56696 accept" in rules
-    assert rules.index("udp dport 56696 accept") > rules.index("ip saddr @rkn_v4 counter drop")
+
+def test_no_fixed_vk_calls_exceptions_remain(tmp_path: Path) -> None:
+    module = load("obhod_ddos_no_fixed_vk_%d" % id(tmp_path))
+    legacy_cidr = ".".join(("193", "203", "43", "0")) + "/24"
+    rules = module.rules_text(module.policy_from({"ports": "443"}, {}), {"dir": str(tmp_path)})
+    assert legacy_cidr not in rules
 
 
 def test_protocol_matches_bot_transport(bench) -> None:
