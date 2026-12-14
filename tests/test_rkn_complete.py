@@ -497,6 +497,19 @@ def test_log_views_show_latest_events_in_chronological_order(monkeypatch: pytest
     assert m.service_logs({"kind": "v4"})["text"] == "No journal entries"
 
 
+@pytest.mark.parametrize("kind", ["v4", "v6"])
+def test_rkn_logs_treat_journalctl_no_entries_as_empty_but_keep_real_errors(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    m = agent()
+    monkeypatch.setattr(m.shutil, "which", lambda name: "/bin/journalctl")
+    monkeypatch.setattr(m, "run", lambda argv, timeout=60: (1, "-- No entries --\n", ""))
+    assert m.service_logs({"kind": kind})["text"] == "No journal entries"
+
+    monkeypatch.setattr(m, "run", lambda argv, timeout=60: (1, "-- No entries --\n", "permission denied"))
+    with pytest.raises(m.DDosError) as exc:
+        m.service_logs({"kind": kind})
+    assert exc.value.code == "logs_failed"
+
+
 def test_firewall_diagnose_only_uses_read_commands(monkeypatch: pytest.MonkeyPatch) -> None:
     m = agent()
     monkeypatch.setattr(m, "binary", lambda flags, name, fallback: "/bin/" + fallback)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 from typing import Any
 
 from . import i18n, inline, serverless, subs
@@ -32,6 +33,15 @@ from .xray import (
     DEFAULT_SNI,
     NETWORKS,
     VLESS_COMBOS,
+    XHTTP_MODES,
+    XHTTP_PADDING_PLACEMENTS,
+    XHTTP_PADDING_METHODS,
+    XHTTP_META_PLACEMENTS,
+    XHTTP_UPLINK_METHODS,
+    XHTTP_UPLINK_DATA_PLACEMENTS,
+    XHTTP_INPUT_FIELDS,
+    normalize_xhttp_options,
+    xhttp_input_context,
     XrayError,
     XrayInbound,
     XrayState,
@@ -44,6 +54,54 @@ from .xray import (
 
 LINK_PREVIEW = 10
 MAX_LINKS = 4
+XHTTP_SECTIONS = ("home", "padding", "session", "uplink", "pool", "server", "client")
+XHTTP_CONTENT_SECTIONS = XHTTP_SECTIONS[1:]
+XHTTP_SECTION_LABELS = {
+    "padding": "XR_XHTTP_NAV_PADDING",
+    "session": "XR_XHTTP_NAV_SESSION",
+    "uplink": "XR_XHTTP_NAV_UPLINK",
+    "pool": "XR_XHTTP_NAV_POOL",
+    "server": "XR_XHTTP_NAV_SERVER",
+    "client": "XR_XHTTP_NAV_CLIENT",
+}
+XHTTP_MODE_LABELS = {
+    "auto": "XR_XHTTP_MODE_AUTO",
+    "packet-up": "XR_XHTTP_MODE_PACKET",
+    "stream-up": "XR_XHTTP_MODE_STREAM_UP",
+    "stream-one": "XR_XHTTP_MODE_STREAM_ONE",
+}
+XHTTP_MODE_HINTS = {
+    "auto": "XR_XHTTP_MODE_AUTO_HINT",
+    "packet-up": "XR_XHTTP_MODE_PACKET_HINT",
+    "stream-up": "XR_XHTTP_MODE_STREAM_UP_HINT",
+    "stream-one": "XR_XHTTP_MODE_STREAM_ONE_HINT",
+}
+XHTTP_OPTION_LABELS = {
+    "xPaddingObfsMode": "XR_XHTTP_PADDING_TOGGLE",
+    "xPaddingPlacement": "XR_XHTTP_PADDING_PLACEMENT",
+    "xPaddingMethod": "XR_XHTTP_PADDING_METHOD",
+    "sessionIDPlacement": "XR_XHTTP_SESSION_PLACEMENT",
+    "seqPlacement": "XR_XHTTP_SEQ_PLACEMENT",
+    "uplinkHTTPMethod": "XR_XHTTP_UPLINK_METHOD",
+    "uplinkDataPlacement": "XR_XHTTP_UPLINK_DATA_PLACEMENT",
+    "noGRPCHeader": "XR_XHTTP_NO_GRPC_HEADER",
+    "noSSEHeader": "XR_XHTTP_NO_SSE_HEADER",
+}
+XHTTP_CHOICE_LABELS = {
+    "queryInHeader": "XR_XHTTP_PLACE_QUERY_IN_HEADER",
+    "header": "XR_XHTTP_PLACE_HEADER",
+    "cookie": "XR_XHTTP_PLACE_COOKIE",
+    "query": "XR_XHTTP_PLACE_QUERY",
+    "path": "XR_XHTTP_PLACE_PATH",
+    "repeat-x": "XR_XHTTP_PADDING_REPEAT_X",
+    "tokenish": "XR_XHTTP_PADDING_TOKENISH",
+    "POST": "XR_XHTTP_HTTP_POST",
+    "PUT": "XR_XHTTP_HTTP_PUT",
+    "OPTIONS": "XR_XHTTP_HTTP_OPTIONS",
+    "GET": "XR_XHTTP_HTTP_GET",
+    "auto": "XR_XHTTP_DATA_AUTO",
+    "body": "XR_XHTTP_DATA_BODY",
+}
 
 FIELD_LABELS = {
     "dest": "FIELD_DEST",
@@ -451,7 +509,7 @@ def field_pairs(inbound: XrayInbound, names: tuple[str, ...], lang: str) -> list
         "service": inbound.service_name,
         "path": inbound.path,
         "host_header": inbound.host_header,
-        "mode": inbound.xhttp_mode,
+        "mode": xhttp_mode_label(inbound.xhttp_mode or "auto", lang),
         "alpn": ", ".join(inbound.alpn),
         "cert_file": inbound.cert_file,
         "key_file": inbound.key_file,
@@ -464,6 +522,313 @@ def field_pairs(inbound: XrayInbound, names: tuple[str, ...], lang: str) -> list
             value = str(data.get(name) or i18n.t("UI_NONE", lang))
         out.append((FIELD_ICONS.get(name, "tag"), field_label(name, lang), code(value)))
     return out
+
+
+
+def xhttp_mode_label(mode: str, lang: str) -> str:
+    return i18n.t(XHTTP_MODE_LABELS.get(mode, "XR_XHTTP_MODE_AUTO"), lang)
+
+
+def xhttp_mode_hint(mode: str, lang: str) -> str:
+    return i18n.t(XHTTP_MODE_HINTS.get(mode, "XR_XHTTP_MODE_AUTO_HINT"), lang)
+
+
+def xhttp_option_label(key: str, lang: str) -> str:
+    label_key = XHTTP_OPTION_LABELS.get(key, "")
+    if not label_key:
+        for wire_key, _kind, _section, candidate in XHTTP_INPUT_FIELDS.values():
+            if wire_key == key:
+                label_key = candidate
+                break
+    if not label_key and key == "sessionIDTable":
+        label_key = "FLD_XHTTP_SESSION_TABLE"
+    if not label_key and key == "sessionIDLength":
+        label_key = "FLD_XHTTP_SESSION_LENGTH"
+    return i18n.t(label_key, lang) if label_key else str(key)
+
+
+def xhttp_choice_label(key: str, value: str, lang: str) -> str:
+    if key == "uplinkDataPlacement":
+        data_labels = {
+            "auto": "XR_XHTTP_DATA_AUTO",
+            "body": "XR_XHTTP_DATA_BODY",
+            "header": "XR_XHTTP_DATA_HEADER",
+            "cookie": "XR_XHTTP_DATA_COOKIE",
+        }
+        return i18n.t(data_labels.get(value, "XR_XHTTP_DATA_AUTO"), lang)
+    label_key = XHTTP_CHOICE_LABELS.get(value)
+    return i18n.t(label_key, lang) if label_key else str(value)
+
+
+def _xhttp_raw_value(options: dict[str, Any], key: str) -> Any:
+    if key.startswith("xmux."):
+        return (options.get("xmux") or {}).get(key.split(".", 1)[1])
+    return options.get(key)
+
+
+def xhttp_display_value(
+    options: dict[str, Any],
+    key: str,
+    lang: str,
+    default: Any = None,
+) -> str:
+    raw = _xhttp_raw_value(options, key)
+    if key in {"xPaddingObfsMode", "noGRPCHeader", "noSSEHeader"}:
+        return i18n.t("UI_ON" if bool(raw) else "UI_OFF", lang)
+    if raw in (None, ""):
+        if key == "sessionIDTable":
+            return "%s · %s" % (i18n.t("XR_XHTTP_SESSION_UUID", lang), i18n.t("XR_XHTTP_DEFAULT", lang))
+        if key in {"headers", "downloadSettings", "h2Params", "sessionIDLength"}:
+            return i18n.t("UI_NOT_SET", lang)
+        if default is not None:
+            shown = xhttp_choice_label(key, str(default), lang)
+            return "%s · %s" % (shown, i18n.t("XR_XHTTP_DEFAULT", lang))
+        return i18n.t("XR_XHTTP_DEFAULT", lang)
+    if isinstance(raw, dict):
+        shown = json.dumps(raw, ensure_ascii=False, separators=(",", ":"))
+    elif key in {"xPaddingPlacement", "xPaddingMethod", "sessionIDPlacement", "seqPlacement", "uplinkHTTPMethod", "uplinkDataPlacement"}:
+        shown = xhttp_choice_label(key, str(raw), lang)
+    else:
+        shown = str(raw)
+    if len(shown) > 176:
+        shown = shown[:173] + "..."
+    return shown
+
+
+def _xhttp_value_row(options: dict[str, Any], key: str, lang: str, default: Any = None) -> tuple[str, str, str]:
+    return "info", xhttp_option_label(key, lang), code(xhttp_display_value(options, key, lang, default))
+
+
+def _xhttp_input_row(inbound: XrayInbound, field_name: str, lang: str) -> str:
+    _wire_key, _kind, _section, label_key = XHTTP_INPUT_FIELDS[field_name]
+    ctx = xhttp_input_context(inbound.id, field_name)
+    return row(inline_button(i18n.t(label_key, lang), inline.prefill("xr_path", ctx), icon="tag"))
+
+
+def _xhttp_choice_row(inbound: XrayInbound, key: str, choices: tuple[str, ...], section: str, lang: str) -> str:
+    options = normalize_xhttp_options(inbound.xhttp_options)
+    current_defaults = {
+        "xPaddingPlacement": "queryInHeader",
+        "xPaddingMethod": "repeat-x",
+        "sessionIDPlacement": "path",
+        "seqPlacement": "path",
+        "uplinkHTTPMethod": "POST",
+        "uplinkDataPlacement": "auto",
+    }
+    current = options.get(key, current_defaults.get(key, ""))
+    buttons = []
+    for value in choices:
+        label = xhttp_choice_label(key, value, lang)
+        if current == value:
+            label = "[x] " + label
+        data = "xr:xh:%d:set:%s:%s:%s" % (inbound.id, key, value, section)
+        buttons.append(button(label, data, icon="ok" if current == value else ""))
+    return row(*buttons)
+
+
+def _xhttp_toggle_row(inbound: XrayInbound, key: str, section: str, lang: str) -> str:
+    options = normalize_xhttp_options(inbound.xhttp_options)
+    active = bool(options.get(key))
+    state = i18n.t("UI_ON" if active else "UI_OFF", lang)
+    label = "%s · %s" % (xhttp_option_label(key, lang), state)
+    return row(button(label, "xr:xh:%d:toggle:%s::%s" % (inbound.id, key, section), icon="ok" if active else "settings"))
+
+
+def _xhttp_nav_row(inbound: XrayInbound, section: str, lang: str) -> str:
+    index = XHTTP_CONTENT_SECTIONS.index(section)
+    previous = XHTTP_CONTENT_SECTIONS[(index - 1) % len(XHTTP_CONTENT_SECTIONS)]
+    following = XHTTP_CONTENT_SECTIONS[(index + 1) % len(XHTTP_CONTENT_SECTIONS)]
+    prev_label = i18n.t(XHTTP_SECTION_LABELS[previous], lang)
+    next_label = i18n.t(XHTTP_SECTION_LABELS[following], lang)
+    return row(
+        button("< " + prev_label, "xr:xh:%d:open:%s" % (inbound.id, previous), icon="back"),
+        button(i18n.t("XR_XHTTP_OVERVIEW", lang), "xr:xh:%d:open:home" % inbound.id, icon="settings"),
+        button(next_label + " >", "xr:xh:%d:open:%s" % (inbound.id, following), icon="route"),
+    )
+
+
+def _xhttp_footer(inbound: XrayInbound, lang: str) -> str:
+    left = button(i18n.t("XR_BTN_INBOUND", lang), "xr:in:%d" % inbound.id, icon="module")
+    if inbound.dirty:
+        right = button(i18n.t("XR_BTN_APPLY_CHANGES", lang), "xr:inapply:%d" % inbound.id, icon="refresh")
+    else:
+        right = button(i18n.t("UI_HOME", lang), "xr:home", icon="home")
+    return row(left, right)
+
+
+def xhttp_settings_screen(view: XrayView, inbound: XrayInbound, section: str = "home") -> Any:
+    lang = view.lang
+    t = view.tr()
+    section = section if section in XHTTP_SECTIONS else "home"
+    options = normalize_xhttp_options(inbound.xhttp_options)
+    blocks = banner(view, t)
+    buttons: list[str] = []
+    subtitle = t("XR_XHTTP_SUBTITLE")
+
+    if section == "home":
+        blocks.append(quote(muted(t("XR_XHTTP_NOTE"))))
+        if inbound.dirty:
+            blocks.append(quote(bold(t("XR_XHTTP_PENDING"))))
+        blocks.append(
+            table(
+                [
+                    ("route", i18n.t("FIELD_PATH", lang), code(inbound.path or "/")),
+                    ("world", i18n.t("FIELD_HOST_HEADER", lang), code(inbound.host_header or i18n.t("UI_NONE", lang))),
+                    ("settings", i18n.t("FIELD_MODE", lang), code(xhttp_mode_label(inbound.xhttp_mode or "auto", lang))),
+                    _xhttp_value_row(options, "xPaddingBytes", lang, "100-1000"),
+                    _xhttp_value_row(options, "sessionIDPlacement", lang, "path"),
+                ],
+                (t("UI_PARAM"), t("UI_VALUE")),
+            )
+        )
+        blocks.append(quote(muted(xhttp_mode_hint(inbound.xhttp_mode or "auto", lang))))
+        blocks.append(quote(muted(t("XR_XHTTP_EMPTY_USES_DEFAULT"))))
+        blocks.append(quote(muted(t("XR_XHTTP_NOTE_SHARED"))))
+        buttons.append(
+            row(
+                *[
+                    button(
+                        ("[x] " if inbound.xhttp_mode == mode else "") + xhttp_mode_label(mode, lang),
+                        "xr:xh:%d:set:mode:%s:home" % (inbound.id, mode),
+                        icon="ok" if inbound.xhttp_mode == mode else "route",
+                    )
+                    for mode in XHTTP_MODES
+                ]
+            )
+        )
+        buttons.extend(
+            [
+                row(
+                    button(i18n.t(XHTTP_SECTION_LABELS["padding"], lang), "xr:xh:%d:open:padding" % inbound.id, icon="shield"),
+                    button(i18n.t(XHTTP_SECTION_LABELS["session"], lang), "xr:xh:%d:open:session" % inbound.id, icon="tag"),
+                ),
+                row(
+                    button(i18n.t(XHTTP_SECTION_LABELS["uplink"], lang), "xr:xh:%d:open:uplink" % inbound.id, icon="route"),
+                    button(i18n.t(XHTTP_SECTION_LABELS["pool"], lang), "xr:xh:%d:open:pool" % inbound.id, icon="settings"),
+                ),
+                row(
+                    button(i18n.t(XHTTP_SECTION_LABELS["server"], lang), "xr:xh:%d:open:server" % inbound.id, icon="server"),
+                    button(i18n.t(XHTTP_SECTION_LABELS["client"], lang), "xr:xh:%d:open:client" % inbound.id, icon="link"),
+                ),
+            ]
+        )
+        buttons.append(_xhttp_footer(inbound, lang))
+        return screen(t("XR_XHTTP_TITLE"), subtitle, blocks, buttons, icon="xray")
+
+    subtitle = i18n.t(XHTTP_SECTION_LABELS[section], lang)
+    buttons.append(_xhttp_nav_row(inbound, section, lang))
+    if section == "padding":
+        blocks.append(table([
+            _xhttp_value_row(options, "xPaddingBytes", lang, "100-1000"),
+            _xhttp_value_row(options, "xPaddingObfsMode", lang),
+            _xhttp_value_row(options, "xPaddingPlacement", lang, "queryInHeader"),
+            _xhttp_value_row(options, "xPaddingMethod", lang, "repeat-x"),
+            _xhttp_value_row(options, "xPaddingKey", lang, "x_padding"),
+            _xhttp_value_row(options, "xPaddingHeader", lang, "X-Padding"),
+        ], (t("UI_FIELD"), t("UI_VALUE"))))
+        blocks.append(quote(muted(t("XR_XHTTP_NOTE_PADDING"))))
+        blocks.append(quote(muted(t("XR_XHTTP_NOTE_SHARED"))))
+        buttons.extend([
+            _xhttp_input_row(inbound, "padding_bytes", lang),
+            _xhttp_toggle_row(inbound, "xPaddingObfsMode", section, lang),
+            _xhttp_choice_row(inbound, "xPaddingPlacement", XHTTP_PADDING_PLACEMENTS, section, lang),
+            _xhttp_choice_row(inbound, "xPaddingMethod", XHTTP_PADDING_METHODS, section, lang),
+            _xhttp_input_row(inbound, "padding_key", lang),
+            _xhttp_input_row(inbound, "padding_header", lang),
+        ])
+    elif section == "session":
+        blocks.append(table([
+            _xhttp_value_row(options, "sessionIDPlacement", lang, "path"),
+            _xhttp_value_row(options, "sessionIDKey", lang),
+            _xhttp_value_row(options, "sessionIDTable", lang),
+            _xhttp_value_row(options, "sessionIDLength", lang),
+            _xhttp_value_row(options, "seqPlacement", lang, "path"),
+            _xhttp_value_row(options, "seqKey", lang),
+        ], (t("UI_FIELD"), t("UI_VALUE"))))
+        blocks.append(quote(muted(t("XR_XHTTP_NOTE_SESSION"))))
+        blocks.append(quote(muted(t("XR_XHTTP_NOTE_SHARED"))))
+        buttons.extend([
+            _xhttp_choice_row(inbound, "sessionIDPlacement", XHTTP_META_PLACEMENTS, section, lang),
+            _xhttp_choice_row(inbound, "seqPlacement", XHTTP_META_PLACEMENTS, section, lang),
+            _xhttp_input_row(inbound, "session_key", lang),
+            row(
+                inline_button(i18n.t("FLD_XHTTP_SESSION_TABLE", lang), inline.prefill("xr_path", xhttp_input_context(inbound.id, "session_table")), icon="tag"),
+                button(i18n.t("XR_XHTTP_PRESET_BASE62", lang), "xr:xh:%d:set:sessionIDTable:Base62:session" % inbound.id, icon="key"),
+            ),
+            _xhttp_input_row(inbound, "session_length", lang),
+            _xhttp_input_row(inbound, "seq_key", lang),
+        ])
+    elif section == "uplink":
+        blocks.append(table([
+            _xhttp_value_row(options, "uplinkHTTPMethod", lang, "POST"),
+            _xhttp_value_row(options, "uplinkDataPlacement", lang, "auto"),
+            _xhttp_value_row(options, "uplinkDataKey", lang),
+            _xhttp_value_row(options, "uplinkChunkSize", lang),
+            _xhttp_value_row(options, "scMinPostsIntervalMs", lang, 30),
+            _xhttp_value_row(options, "noGRPCHeader", lang),
+        ], (t("UI_FIELD"), t("UI_VALUE"))))
+        blocks.append(quote(muted(t("XR_XHTTP_NOTE_UPLINK"))))
+        buttons.extend([
+            _xhttp_choice_row(inbound, "uplinkHTTPMethod", XHTTP_UPLINK_METHODS, section, lang),
+            _xhttp_choice_row(inbound, "uplinkDataPlacement", XHTTP_UPLINK_DATA_PLACEMENTS, section, lang),
+            _xhttp_input_row(inbound, "uplink_data_key", lang),
+            _xhttp_input_row(inbound, "uplink_chunk_size", lang),
+            _xhttp_input_row(inbound, "sc_min_posts_interval_ms", lang),
+            _xhttp_toggle_row(inbound, "noGRPCHeader", section, lang),
+        ])
+    elif section == "pool":
+        defaults = {
+            "xmux.maxConnections": 3,
+            "xmux.maxConcurrency": None,
+            "xmux.cMaxReuseTimes": None,
+            "xmux.hMaxRequestTimes": "600-900",
+            "xmux.hMaxReusableSecs": "1800-3000",
+            "xmux.hKeepAlivePeriod": None,
+        }
+        pool_rows = [_xhttp_value_row(options, key, lang, default) for key, default in defaults.items()]
+        blocks.append(table(pool_rows, (t("UI_FIELD"), t("UI_VALUE"))))
+        blocks.append(quote(muted(t("XR_XHTTP_NOTE_POOL"))))
+        blocks.append(quote(muted(t("XR_XHTTP_POOL_DEFAULT"))))
+        buttons.extend([
+            _xhttp_input_row(inbound, "xmux_max_connections", lang),
+            _xhttp_input_row(inbound, "xmux_max_concurrency", lang),
+            _xhttp_input_row(inbound, "xmux_c_max_reuse_times", lang),
+            _xhttp_input_row(inbound, "xmux_h_max_request_times", lang),
+            _xhttp_input_row(inbound, "xmux_h_max_reusable_secs", lang),
+            _xhttp_input_row(inbound, "xmux_h_keep_alive_period", lang),
+        ])
+    elif section == "server":
+        blocks.append(table([
+            _xhttp_value_row(options, "scMaxEachPostBytes", lang, 1_000_000),
+            _xhttp_value_row(options, "scMaxBufferedPosts", lang, 30),
+            _xhttp_value_row(options, "scStreamUpServerSecs", lang, "20-80"),
+            _xhttp_value_row(options, "serverMaxHeaderBytes", lang, 8192),
+            _xhttp_value_row(options, "h2Params", lang),
+            _xhttp_value_row(options, "noSSEHeader", lang),
+        ], (t("UI_FIELD"), t("UI_VALUE"))))
+        blocks.append(quote(muted(t("XR_XHTTP_NOTE_SERVER"))))
+        blocks.append(quote(muted(t("XR_XHTTP_NOTE_JSON"))))
+        buttons.extend([
+            _xhttp_input_row(inbound, "sc_max_each_post_bytes", lang),
+            _xhttp_input_row(inbound, "sc_max_buffered_posts", lang),
+            _xhttp_input_row(inbound, "sc_stream_up_server_secs", lang),
+            _xhttp_input_row(inbound, "server_max_header_bytes", lang),
+            _xhttp_input_row(inbound, "h2_params", lang),
+            _xhttp_toggle_row(inbound, "noSSEHeader", section, lang),
+        ])
+    elif section == "client":
+        blocks.append(table([
+            _xhttp_value_row(options, "headers", lang),
+            _xhttp_value_row(options, "downloadSettings", lang),
+        ], (t("UI_FIELD"), t("UI_VALUE"))))
+        blocks.append(quote(muted(t("XR_XHTTP_NOTE_CLIENT"))))
+        blocks.append(quote(muted(t("XR_XHTTP_NOTE_JSON"))))
+        buttons.extend([
+            _xhttp_input_row(inbound, "headers", lang),
+            _xhttp_input_row(inbound, "download_settings", lang),
+        ])
+    buttons.append(_xhttp_footer(inbound, lang))
+    return screen(t("XR_XHTTP_TITLE"), subtitle, blocks, buttons, icon="xray")
 
 
 def inbound_screen(view: XrayView, inbound: XrayInbound) -> Any:
@@ -517,6 +882,8 @@ def inbound_screen(view: XrayView, inbound: XrayInbound) -> Any:
             field_row(inbound, view.lang),
         ]
     )
+    if inbound.network == "xhttp":
+        buttons.append(row(button(t("XR_XHTTP_TITLE"), f"xr:xh:{inbound.id}:open:home", icon="settings")))
     if inbound.security == "reality":
         buttons.append(row(button(t("XR_BTN_REALITY_KEYS"), f"xr:keys:{inbound.id}", icon="key"), button(t("XR_BTN_MLDSA"), f"xr:mldsa:{inbound.id}", icon="shield")))
     buttons.extend(

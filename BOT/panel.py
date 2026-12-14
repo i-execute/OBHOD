@@ -24,6 +24,13 @@ from .xray import (
     NETWORKS,
     SUB_PORT,
     SYNTHETIC_FINGERPRINTS,
+    XHTTP_MODES,
+    XHTTP_META_PLACEMENTS,
+    XHTTP_PADDING_METHODS,
+    XHTTP_PADDING_PLACEMENTS,
+    XHTTP_UPLINK_DATA_PLACEMENTS,
+    XHTTP_UPLINK_METHODS,
+    XHTTP_INPUT_FIELDS,
     TUNNEL_HOST_RE,
     VERSION_CHOICES,
     VLESS_COMBOS,
@@ -52,6 +59,9 @@ from .xray import (
     valid_request_path,
     valid_short_id,
     valid_token,
+    normalize_xhttp_options,
+    validate_xhttp_options,
+    xhttp_input_from_context,
     x25519_keypair,
 )
 from .xrayrpc import DEFAULT_VERSION, CoreState, SubState, XrayControl, XrayError as RpcError
@@ -94,6 +104,15 @@ GLOBAL_FIELDS = frozenset(
         "ssh_pubkey",
     }
 )
+XHTTP_SELECT_OPTIONS = {
+    "xPaddingPlacement": XHTTP_PADDING_PLACEMENTS,
+    "xPaddingMethod": XHTTP_PADDING_METHODS,
+    "sessionIDPlacement": XHTTP_META_PLACEMENTS,
+    "seqPlacement": XHTTP_META_PLACEMENTS,
+    "uplinkHTTPMethod": XHTTP_UPLINK_METHODS,
+    "uplinkDataPlacement": XHTTP_UPLINK_DATA_PLACEMENTS,
+}
+XHTTP_BOOL_OPTIONS = frozenset({"xPaddingObfsMode", "noGRPCHeader", "noSSEHeader"})
 
 
 class PanelError(Exception):
@@ -411,8 +430,19 @@ class XrayPanel:
         if head == "inapply":
             await self.apply_inbound_changes(chat_id, msg_id, arg1)
             return
+        if head == "xh":
+            await self.xhttp_action(
+                chat_id,
+                msg_id,
+                arg1,
+                arg2,
+                parts[4] if len(parts) > 4 else "",
+                parts[5] if len(parts) > 5 else "",
+                parts[6] if len(parts) > 6 else "home",
+            )
+            return
         if head == "edit":
-            await self.render(chat_id, msg_id, xscreens.input_screen(self.view(), arg2, arg1, f"xr:in:{arg1}"))
+            await self.render(chat_id, msg_id, xscreens.input_screen(self.view(), arg2, arg1, self.back_target(arg1, arg2)))
             return
         if head == "toggle":
             await self.toggle(chat_id, msg_id, arg1)
@@ -1076,6 +1106,142 @@ class XrayPanel:
     async def open_inbound(self, chat_id: int, msg_id: int, ident: str) -> None:
         inbound = self.get(ident)
         await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(), inbound))
+
+    def xhttp_validation_error(self, field_key: str, exc: XrayError) -> PanelError:
+        t = self.tr()
+        raw = str(exc).lower()
+        label = xscreens.xhttp_option_label(field_key, self.bot.state.language)
+        if "too small" in raw or "too few" in raw or "2.1b" in raw:
+            return PanelError(t("XR_XHTTP_ERROR_CAPACITY"))
+        if "downloadsettings" in raw and "stream-one" in raw:
+            return PanelError(t("XR_XHTTP_ERROR_DOWNLOAD"))
+        if "packet-up" in raw or "only in packet-up" in raw or "only with packet-up" in raw:
+            return PanelError(t("XR_XHTTP_ERROR_PACKET"))
+        if "maxconnections" in raw and "maxconcurrency" in raw:
+            return PanelError(t("XR_XHTTP_ERROR_XMUX"))
+        if "json object" in raw or "json" in raw:
+            return PanelError(t("XR_XHTTP_ERROR_JSON", field=label))
+        return PanelError(t("XR_XHTTP_ERROR_INVALID_VALUE", field=label, hint=t("XR_XHTTP_ERROR_CHECK")))
+
+    def store_xhttp_option(self, inbound: XrayInbound, key: str, value: object) -> str:
+        t = self.tr()
+        options = normalize_xhttp_options(inbound.xhttp_options)
+        text = "" if value is None else str(value).strip()
+        defaults = {
+            "xPaddingPlacement": "queryInHeader",
+            "xPaddingMethod": "repeat-x",
+            "sessionIDPlacement": "path",
+            "seqPlacement": "path",
+            "uplinkHTTPMethod": "POST",
+            "uplinkDataPlacement": "auto",
+        }
+        if key.startswith("xmux."):
+            name = key.split(".", 1)[1]
+            xmux = dict(options.get("xmux") or {})
+            if text:
+                xmux[name] = text
+            else:
+                xmux.pop(name, None)
+            if xmux:
+                options["xmux"] = xmux
+            else:
+                options.pop("xmux", None)
+        elif key == "sessionIDTable":
+            if text:
+                options[key] = text
+                if not options.get("sessionIDLength"):
+                    options["sessionIDLength"] = "22-26"
+            else:
+                options.pop("sessionIDTable", None)
+                options.pop("sessionIDLength", None)
+        elif key == "sessionIDLength":
+            if text:
+                if not options.get("sessionIDTable"):
+                    raise PanelError(t("XR_XHTTP_ERROR_SESSION_TABLE_REQUIRED"))
+                options[key] = text
+            else:
+                options.pop("sessionIDTable", None)
+                options.pop("sessionIDLength", None)
+        elif not text or defaults.get(key) == text:
+            options.pop(key, None)
+        else:
+            options[key] = text
+        try:
+            inbound.xhttp_options = validate_xhttp_options(options, inbound.xhttp_mode or "auto")
+        except XrayError as exc:
+            raise self.xhttp_validation_error(key, exc) from None
+        return t("XR_XHTTP_OPTION_NOTICE", field=xscreens.xhttp_option_label(key, self.bot.state.language))
+
+    async def xhttp_action(
+        self,
+        chat_id: int,
+        msg_id: int,
+        ident: str,
+        action: str,
+        key: str = "",
+        value: str = "",
+        section: str = "home",
+    ) -> None:
+        t = self.tr()
+        section = section if section in xscreens.XHTTP_SECTIONS else "home"
+        try:
+            inbound = self.get(ident)
+        except PanelError as exc:
+            await self.render(chat_id, msg_id, xscreens.home(self.view(error=exc.message)))
+            return
+        if inbound.network != "xhttp":
+            await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(error=t("XR_XHTTP_ERROR_ONLY")), inbound))
+            return
+        if action == "open":
+            section = key if key in xscreens.XHTTP_SECTIONS else "home"
+            await self.render(chat_id, msg_id, xscreens.xhttp_settings_screen(self.view(), inbound, section))
+            return
+        try:
+            if action == "set" and key == "mode":
+                if value not in XHTTP_MODES:
+                    raise PanelError(t("XR_XHTTP_ERROR_MODE"))
+                try:
+                    options = validate_xhttp_options(inbound.xhttp_options, value)
+                except XrayError as exc:
+                    raise self.xhttp_validation_error(key, exc) from None
+                inbound.xhttp_mode = value
+                inbound.xhttp_options = options
+                notice = t("XR_XHTTP_MODE_NOTICE", mode=xscreens.xhttp_mode_label(value, self.bot.state.language))
+            elif action == "set" and key == "sessionIDTable":
+                if value not in {"", "Base62"}:
+                    raise PanelError(t("XR_XHTTP_ERROR_INVALID_VALUE", field=xscreens.xhttp_option_label(key, self.bot.state.language), hint=t("XR_XHTTP_ERROR_CHECK")))
+                notice = self.store_xhttp_option(inbound, key, value)
+            elif action == "set" and key in XHTTP_SELECT_OPTIONS:
+                allowed = XHTTP_SELECT_OPTIONS[key]
+                if value not in allowed:
+                    raise PanelError(t("XR_XHTTP_ERROR_INVALID_VALUE", field=xscreens.xhttp_option_label(key, self.bot.state.language), hint=t("XR_XHTTP_ERROR_CHECK")))
+                notice = self.store_xhttp_option(inbound, key, value)
+            elif action == "toggle" and key in XHTTP_BOOL_OPTIONS:
+                options = normalize_xhttp_options(inbound.xhttp_options)
+                active = not bool(options.get(key))
+                if active:
+                    options[key] = True
+                else:
+                    options.pop(key, None)
+                try:
+                    inbound.xhttp_options = validate_xhttp_options(options, inbound.xhttp_mode or "auto")
+                except XrayError as exc:
+                    raise self.xhttp_validation_error(key, exc) from None
+                label = xscreens.xhttp_option_label(key, self.bot.state.language)
+                notice = t("XR_XHTTP_OPTION_NOTICE", field=label + " · " + i18n.t("UI_ON" if active else "UI_OFF", self.bot.state.language))
+            else:
+                raise PanelError(t("XR_HOME_NOTICE_UNKNOWN"))
+        except PanelError as exc:
+            await self.render(chat_id, msg_id, xscreens.xhttp_settings_screen(self.view(error=exc.message), inbound, section))
+            return
+        self.mark_inbound_dirty(inbound)
+        self.save()
+        verification_error = await self.verify_subscriptions_after_inbound_change()
+        await self.render(
+            chat_id,
+            msg_id,
+            xscreens.xhttp_settings_screen(self.view(notice=notice, error=verification_error), inbound, section),
+        )
 
     async def start_inbound(self, chat_id: int, msg_id: int, ident: str) -> None:
         inbound = self.get(ident)
@@ -2409,6 +2575,13 @@ class XrayPanel:
         if ident in GLOBAL_FIELDS:
             return self.set_global(ident, ctx, value)
         text = (value or "").strip()
+        xhttp_id, xhttp_field = xhttp_input_from_context(ctx)
+        if ident == "xr_path" and xhttp_id and xhttp_field:
+            inbound = self.state.inbound(xhttp_id)
+            if inbound is None or inbound.network != "xhttp":
+                raise PanelError(self.tr()("XR_XHTTP_ERROR_ONLY"))
+            wire_key = XHTTP_INPUT_FIELDS[xhttp_field][0]
+            return self.store_xhttp_option(inbound, wire_key, text)
         inbound = self.inbound_of_ctx(ctx)
         if inbound is None and ident == "xr_port" and ctx in {"-", "custom"}:
             port = parse_port(text)
@@ -2813,12 +2986,22 @@ class XrayPanel:
         await self.send(chat_id, await self.screen_for(ident, ctx, notice))
 
     def error_screen(self, ident: str, ctx: str, message: str) -> Any:
+        xhttp_id, xhttp_field = xhttp_input_from_context(ctx)
+        if xhttp_id and xhttp_field:
+            inbound = self.state.inbound(xhttp_id)
+            if inbound is not None and inbound.network == "xhttp":
+                section = XHTTP_INPUT_FIELDS[xhttp_field][2]
+                return xscreens.xhttp_settings_screen(self.view(error=message), inbound, section)
         try:
             return xscreens.input_screen(self.view(error=message), ident, ctx, self.back_target(ctx, ident))
         except InlineError:
             return xscreens.home(self.view(error=message))
 
     def back_target(self, ctx: str, ident: str = "") -> str:
+        xhttp_id, xhttp_field = xhttp_input_from_context(ctx)
+        if xhttp_id and xhttp_field:
+            section = XHTTP_INPUT_FIELDS[xhttp_field][2]
+            return "xr:xh:%d:open:%s" % (xhttp_id, section)
         if ident == "xr_subnet_cidr":
             if ctx == "wiz":
                 return "xr:wiz:back"
@@ -2830,6 +3013,12 @@ class XrayPanel:
         return f"xr:in:{parts[0]}" if parts[0].isdigit() else "xr:home"
 
     async def screen_for(self, ident: str, ctx: str, notice: str) -> Any:
+        xhttp_id, xhttp_field = xhttp_input_from_context(ctx)
+        if xhttp_id and xhttp_field:
+            inbound = self.state.inbound(xhttp_id)
+            if inbound is not None and inbound.network == "xhttp":
+                section = XHTTP_INPUT_FIELDS[xhttp_field][2]
+                return xscreens.xhttp_settings_screen(self.view(notice=notice), inbound, section)
         inbound = self.inbound_of_ctx(ctx)
         if inbound is None and ident == "xr_port" and ctx in {"-", "custom"}:
             return xscreens.custom_menu(self.view(notice=notice))

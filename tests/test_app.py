@@ -124,6 +124,36 @@ def test_product_version_is_single_sourced_into_telegram_client(tmp_path: Path, 
     assert captured["app_version"] == version.VERSION
 
 
+def test_boot_forwards_custom_mtproto_dc_host_and_port(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = {}
+
+    class FakeGoyGram:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def on_msg(self, **kwargs):
+            pass
+
+        def on_cb(self, **kwargs):
+            pass
+
+        def on_inline(self, **kwargs):
+            pass
+
+        def on_update(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(appmod, "GoyGram", FakeGoyGram)
+    bot = make_bot(tmp_path)
+    bot.cfg.dc_host = "149.154.167.50"
+    bot.cfg.dc_port = 80
+    asyncio.run(bot.boot())
+    assert captured["mt_host"] == "149.154.167.50"
+    assert captured["mt_port"] == 80
+    assert captured["default_transport"] == "mtproto"
+    assert captured["intake"] == "mtproto"
+
+
 def test_start_is_registered_once(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     app = asyncio.run(bot.boot())

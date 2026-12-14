@@ -2415,6 +2415,15 @@ def stats_path(flags):
     return os.path.join(path_of(flags), "rkn_attack_stats.json")
 
 
+JOURNAL_NO_ENTRIES = "-- No entries --"
+
+
+def is_empty_journal_result(code, out, err):
+    error_text = err.decode("utf-8", "replace") if isinstance(err, (bytes, bytearray)) else str(err or "")
+    output_text = out.decode("utf-8", "replace") if isinstance(out, (bytes, bytearray)) else str(out or "")
+    return int(code) == 1 and not error_text.strip() and output_text.strip() in {"", JOURNAL_NO_ENTRIES}
+
+
 def journal_batch(command, timeout=30, max_lines=1000, max_bytes=MAX_OUTPUT):
     lines = []
     pending = b""
@@ -2626,8 +2635,11 @@ def service_logs(flags):
     else:
         selector = ["-k", "--grep=OBHOD-RKN-" + ("v[46]" if kind == "top" else kind) + ":"]
     code, out, err = run([tool, *selector, "--reverse", "-n", "40", "--no-pager", "-o", "short-iso"], timeout=15)
-    if code != 0 and not (code == 1 and not out and not err):
+    empty_journal = is_empty_journal_result(code, out, err)
+    if code != 0 and not empty_journal:
         raise DDosError("logs_failed", (err or "cannot read service journal")[:200], "logs")
+    if empty_journal:
+        out = ""
     text = "\n".join(reversed(out.splitlines()))
     return {"text": text[-3000:] or "No journal entries"}
 

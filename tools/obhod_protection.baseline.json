@@ -17,7 +17,7 @@
     "BOT/vkcalls.py": "b4cdd54ac1e6fc1ba246bf16a0a56e6dcb5d51a7d5a0a57ab3e04fa4c14946fa",
     "Storage/obhod_install.sh": "e3f5f633c963871f2e2efe84dfcd083d35b3dd2d5fcba413b8efc0a460760552",
     "Storage/remote/cloudflared_agent.py": "59ddb207b91dc1a44cfcb65cde8f939a06d1a8dfd57327606d597494bf3dcda8",
-    "Storage/remote/ddos_agent.py": "2c8691a17ca6e3168901335382358d5fbb140d1d76076dcb64c8d27bfe8436cb",
+    "Storage/remote/ddos_agent.py": "e3e9c396c3f542c4ee2b2f6f87e18778ee64cbed2019850fcd1053a89057d210",
     "Storage/remote/fail2ban_agent.py": "08fa9bf19dad93d6d47e05e579af8e02be8d01af72946dfbd32b56ae9548de02",
     "Storage/remote/freeturn_agent.py": "cce7325d2c1f1b1cc7466b213264f798968eae5479ed43fe359f89e8b4f77d94",
     "Storage/remote/freeturn_install.b64": "46ea4924fb5167967ba7f035e67f22705dae132bcf61a637a0a476434ed67798",

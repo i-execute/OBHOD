@@ -434,7 +434,8 @@ def test_normalize_conf_drops_comments_and_mtu() -> None:
 
 
 @pytest.mark.asyncio
-async def test_control_sends_the_pinned_script_flags() -> None:
+async def test_control_sends_the_pinned_script_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(freeturn.releases, "latest_tag", lambda repo: ("", "rate_limited"))
     shell = FakeShell(ok_envelope({"installed": False, "euid": 0, "arch": "x86_64"}))
     control = FtControl(shell=shell, version=freeturn.FALLBACK_VERSION)
     state = await control.probe()
