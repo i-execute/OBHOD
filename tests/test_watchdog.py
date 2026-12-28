@@ -269,14 +269,17 @@ def test_native_inline_privacy_cannot_be_removed_by_resealing(tmp_path: Path) ->
     assert "native inline responses must be private" in result.stdout
 
 
-def test_legacy_transport_import_is_detected_in_nested_module(tmp_path: Path) -> None:
+def test_unreviewed_dependency_and_nested_import_are_rejected(tmp_path: Path) -> None:
     target = clone(tmp_path)
     folder = target / "BOT" / "transport_test"
     folder.mkdir()
-    (folder / "old.py").write_text("from goygram import GoyGram\n", encoding="utf-8")
+    (folder / "old.py").write_text("from other_client import Client\n", encoding="utf-8")
+    with (target / "requirements.txt").open("a", encoding="utf-8") as stream:
+        stream.write("\nother-client==1.0\n")
     result = run_tool(target, "policy")
     assert result.returncode == 1
-    assert "BOT/transport_test/old.py imports the legacy Telegram transport" in result.stdout
+    assert "BOT/transport_test/old.py imports unreviewed module other_client" in result.stdout
+    assert "unreviewed runtime dependency" in result.stdout
 
 
 def test_global_freeturn_cleanup_is_rejected_even_after_resealing(tmp_path: Path) -> None:

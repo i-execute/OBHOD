@@ -64,9 +64,9 @@
     "Storage/remote/sub_server.py": "669932fdaeea1ea8f4cbca3ae5aa4c3a289c0cd0843cf8d10f5660c3f0c20962",
     "Storage/remote/xray_agent.py": "ca4582568a72035b3ba15495884399973cb567bd885e91f22d21bc232b09cffb",
     "get.sh": "6a8c20dee81c6a54693845fe3efd9875c45e516b055736f729187e1248ddfcee",
-    "requirements.txt": "6c072ed517f5c3c5960e075e642d8cbd25b647d1b50d713b430374ef2ba0fb06",
+    "requirements.txt": "33aba4ee1b5fa34e1c3ea36da0d5e12050379507a914821b746cd796a3eca74b",
     "run.sh": "f811f316897caad6f3e8e776243006199e13aadf54e64f1d19a5c1597e04dfce",
-    "tools/obhod_watchdog.py": "dc8047fb27292f044b1eb809ff2989346daa589566c9deb6f206f63440cfe1c1"
+    "tools/obhod_watchdog.py": "55a50159d1d80464b086ef540ad8c3dcf94a1a8aaaa021270a3600c5b80cefd3"
   },
   "policy": [
     "dangerous_calls",
