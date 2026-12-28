@@ -428,8 +428,8 @@ def test_control_client_over_fake_shell(sandbox: dict[str, str]) -> None:
 
         async def run_argv(self, argv, stdin=None, timeout=None):
             self.argv.append(list(argv))
-            out = subprocess.run(argv, capture_output=True, text=True, timeout=180)
-            return ShellOutput(text=out.stdout.strip(), code=out.returncode)
+            out = subprocess.run(argv, input=stdin, capture_output=True, timeout=180)
+            return ShellOutput(text=out.stdout.decode("utf-8", "replace").strip(), code=out.returncode)
 
     from BOT.models import SshSettings
 
@@ -439,7 +439,7 @@ def test_control_client_over_fake_shell(sandbox: dict[str, str]) -> None:
     state = asyncio.run(control.probe(cfg))
     assert state.installed is False
     assert state.pinned == XRAY_RECOMMENDED_VERSION
-    asyncio.run(control.install_core(cfg, url="file://" + sandbox["archive"], sha256=sandbox["digest"]))
+    asyncio.run(control.install_core(cfg, version=XRAY_MIN_VERSION, url="file://" + sandbox["archive"], sha256=sandbox["digest"]))
     applied = asyncio.run(control.apply(cfg, json.dumps(GOOD_CONFIG), restart=False))
     assert applied.config_exists is True
     valid, output = asyncio.run(control.test_config(cfg, json.dumps(GOOD_CONFIG)))
@@ -529,7 +529,7 @@ def test_e2e_over_the_local_shell(sandbox: dict[str, str], monkeypatch: pytest.M
     cfg = SshSettings()
     initial = asyncio.run(control.probe(cfg))
     assert initial.installed is False
-    installed = asyncio.run(control.install_core(cfg, url="file://" + sandbox["archive"], sha256=sandbox["digest"]))
+    installed = asyncio.run(control.install_core(cfg, version=XRAY_MIN_VERSION, url="file://" + sandbox["archive"], sha256=sandbox["digest"]))
     assert installed.ok is True
     applied = asyncio.run(control.apply(cfg, json.dumps(GOOD_CONFIG), restart=False))
     assert applied.config_exists is True
@@ -573,3 +573,68 @@ def test_a_core_below_the_mptcp_floor_is_refused(sandbox: dict[str, str]) -> Non
     assert XRAY_MIN_VERSION in body["msg"]
     older = call("install-core", "--version=v26.10.21", "--url=file://" + sandbox["archive"], "--sha256=" + sandbox["digest"])
     assert older["code"] == "core_too_old"
+
+
+@pytest.mark.parametrize("method", ["apply", "inbound_apply", "test_config"])
+@pytest.mark.parametrize("legacy_servers", [False, True])
+def test_config_credentials_use_stdin_not_argv(method: str, legacy_servers: bool) -> None:
+    from BOT.models import SshSettings
+    import base64
+
+    secret = "synthetic-password-no-disclosure"
+    server = {"address": "127.0.0.1", "port": 1080}
+    settings = {"servers": [{**server, "users": [{"user": "fixture", "pass": secret}]}]} if legacy_servers else {**server, "user": "fixture", "pass": secret}
+    config = json.dumps({"outbounds": [{"protocol": "socks", "settings": settings}]})
+    seen = []
+
+    class FakeShell:
+        async def run_argv(self, argv, stdin=None, timeout=None):
+            seen.append((argv, stdin))
+            return ShellOutput(text=json.dumps({"proto": 3, "result": "ok", "data": {"valid": False, "output": secret}}), code=0)
+
+    control = XrayControl(shell=FakeShell())
+    args = (SshSettings(), 2, config) if method == "inbound_apply" else (SshSettings(), config)
+    result = asyncio.run(getattr(control, method)(*args))
+    argv, stdin = seen[0]
+    assert "--config-b64=-" in argv
+    assert secret not in " ".join(argv)
+    assert base64.b64encode(config.encode()).decode() not in " ".join(argv)
+    assert base64.b64decode(stdin) == config.encode()
+    assert secret not in repr(result)
+
+
+@pytest.mark.parametrize("invalid_output", [False, True])
+@pytest.mark.parametrize("legacy_servers", [False, True])
+def test_sensitive_config_errors_cannot_echo_credentials(invalid_output: bool, legacy_servers: bool) -> None:
+    from BOT.models import SshSettings
+
+    secret = "synthetic-password-no-disclosure"
+    settings = {"servers": [{"users": [{"user": "fixture", "pass": secret}]}]} if legacy_servers else {"user": "fixture", "pass": secret}
+    config = json.dumps({"outbounds": [{"protocol": "socks", "settings": settings}]})
+
+    class FakeShell:
+        async def run_argv(self, argv, stdin=None, timeout=None):
+            body = json.dumps({"proto": 3, "result": "err", "code": "config_invalid", "msg": secret, "data": {"detail": secret}, "logs": [secret]})
+            return ShellOutput(text=secret if invalid_output else body, code=1)
+
+    control = XrayControl(shell=FakeShell())
+    with pytest.raises(XrayError) as caught:
+        asyncio.run(control.apply(SshSettings(), config))
+    assert secret not in str(caught.value)
+    assert secret not in repr(caught.value.data)
+
+
+def test_emergency_legacy_stop_requests_durable_disable() -> None:
+    from BOT.models import SshSettings
+
+    calls = []
+
+    class FakeShell:
+        async def run_argv(self, argv, stdin=None, timeout=None):
+            calls.append(argv[3:])
+            return ShellOutput(text='{"proto":3,"result":"ok","data":{}}', code=0)
+
+    control = XrayControl(shell=FakeShell())
+    asyncio.run(control.stop(SshSettings()))
+    asyncio.run(control.stop(SshSettings(), disable=True))
+    assert calls == [["stop"], ["stop", "--disable"]]

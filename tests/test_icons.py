@@ -218,8 +218,9 @@ def test_every_catalog_names_the_setting() -> None:
 def test_every_alias_used_by_a_screen_exists() -> None:
     pattern = re.compile(r'icon="([a-z0-9_]+)"|^\s*\("([a-z0-9_]+)", t\(', re.M)
     unknown = []
-    for name in ("screens.py", "ftscreens.py", "xscreens.py"):
-        path = Path(screens.__file__).parent / name
+    root = Path(screens.__file__).parent
+    paths = [root / name for name in ("screens.py", "ftscreens.py", "xscreens.py", "dscreens.py")] + sorted((root / "screen_parts").rglob("*.py")) + sorted((root / "debug_screens").rglob("*.py"))
+    for path in paths:
         for match in pattern.finditer(path.read_text(encoding="utf-8")):
             name = match.group(1) or match.group(2)
             if name not in icons.ICONS:

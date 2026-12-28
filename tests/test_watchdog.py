@@ -238,3 +238,62 @@ def test_a_pinned_default_xray_is_reported(tmp_path: Path) -> None:
     result = run_tool(target, "policy")
     assert result.returncode == 1
     assert "latest release by default" in result.stdout
+
+
+def test_nested_modules_are_checked(tmp_path: Path) -> None:
+    target = clone(tmp_path)
+    nested = target / "BOT" / "network" / "unsafe.py"
+    nested.parent.mkdir()
+    nested.write_text("import subprocess\nsubprocess.run('bad', shell=True)\n", encoding="utf-8")
+    result = run_tool(target, "policy")
+    assert result.returncode == 1
+    assert "BOT/network/unsafe.py" in result.stdout
+
+
+def test_dropped_baseline_protection_is_reported(tmp_path: Path) -> None:
+    target = clone(tmp_path)
+    tool = target / "tools" / "obhod_watchdog.py"
+    tool.write_text(tool.read_text(encoding="utf-8").replace('    "BOT/guard.py",\n', ''), encoding="utf-8")
+    result = run_tool(target, "verify")
+    assert result.returncode == 1
+    assert "BOT/guard.py is no longer protected" in result.stdout
+
+
+def test_native_inline_privacy_cannot_be_removed_by_resealing(tmp_path: Path) -> None:
+    target = clone(tmp_path)
+    path = target / "BOT" / "telegram.py"
+    path.write_text(path.read_text(encoding="utf-8").replace("cache_time=0, private=True", "cache_time=60, private=False"), encoding="utf-8")
+    run_tool(target, "seal")
+    result = run_tool(target, "verify")
+    assert result.returncode == 1
+    assert "native inline responses must be private" in result.stdout
+
+
+def test_legacy_transport_import_is_detected_in_nested_module(tmp_path: Path) -> None:
+    target = clone(tmp_path)
+    folder = target / "BOT" / "transport_test"
+    folder.mkdir()
+    (folder / "old.py").write_text("from goygram import GoyGram\n", encoding="utf-8")
+    result = run_tool(target, "policy")
+    assert result.returncode == 1
+    assert "BOT/transport_test/old.py imports the legacy Telegram transport" in result.stdout
+
+
+def test_global_freeturn_cleanup_is_rejected_even_after_resealing(tmp_path: Path) -> None:
+    target = clone(tmp_path)
+    agent = target / "Storage" / "remote" / "freeturn_agent.py"
+    agent.write_text(agent.read_text(encoding="utf-8") + '\n\ndef unsafe():\n    run_tool(["conntrack", "-F"])\n    run_tool(["nft", "flush", "ruleset"])\n', encoding="utf-8")
+    run_tool(target, "seal")
+    result = run_tool(target, "verify")
+    assert result.returncode == 1
+    assert "global connection-state flush is forbidden" in result.stdout
+    assert "global nftables flush is forbidden" in result.stdout
+
+
+def test_freeturn_cannot_reuse_ddos_table(tmp_path: Path) -> None:
+    target = clone(tmp_path)
+    agent = target / "Storage" / "remote" / "freeturn_agent.py"
+    agent.write_text(agent.read_text(encoding="utf-8").replace('FT_PROXY_NFT_TABLE = "obhod_ftproxy"', 'FT_PROXY_NFT_TABLE = "obhod_ddos"'), encoding="utf-8")
+    result = run_tool(target, "policy")
+    assert result.returncode == 1
+    assert "dedicated tables" in result.stdout

@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
+import re
+import secrets
+import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -91,6 +96,37 @@ def payload_arg(flag: str, payload: bytes) -> tuple[str, bytes]:
     return "--%s=%s" % (flag, encoded), b""
 
 
+def config_has_socks_auth(payload: bytes) -> bool:
+    try:
+        config = json.loads(payload)
+    except (ValueError, UnicodeError):
+        return True
+    if not isinstance(config, dict):
+        return True
+    outbounds = config.get("outbounds", [])
+    if not isinstance(outbounds, list):
+        return True
+    for outbound in outbounds:
+        if not isinstance(outbound, dict):
+            return True
+        if outbound.get("protocol") != "socks":
+            continue
+        settings = outbound.get("settings")
+        if not isinstance(settings, dict):
+            return True
+        if settings.get("user") or settings.get("pass") or settings.get("users"):
+            return True
+        servers = settings.get("servers", [])
+        if not isinstance(servers, list):
+            return True
+        for server in servers:
+            if not isinstance(server, dict):
+                return True
+            if server.get("users"):
+                return True
+    return False
+
+
 @dataclass
 class XrayResponse:
     result: str = "err"
@@ -140,6 +176,8 @@ class TunnelState:
     public_ip: str = ""
     tailscale_ip: str = ""
     approval_url: str = ""
+    backend_port: int = 0
+    https_port: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -156,6 +194,8 @@ class TunnelState:
             "public_ip": self.public_ip[:64],
             "tailscale_ip": self.tailscale_ip[:64],
             "approval_url": self.approval_url[:200],
+            "backend_port": self.backend_port,
+            "https_port": self.https_port,
         }
 
     @staticmethod
@@ -176,6 +216,8 @@ class TunnelState:
             public_ip=str(data.get("public_ip", "") or "")[:64],
             tailscale_ip=str(data.get("tailscale_ip", "") or "")[:64],
             approval_url=str(data.get("approval_url", "") or "")[:200],
+            backend_port=data["backend_port"] if type(data.get("backend_port")) is int and 1 <= data["backend_port"] <= 65535 else 0,
+            https_port=data["https_port"] if type(data.get("https_port")) is int and data["https_port"] in {443, 8443, 10000} else 0,
         )
 
     def healthy(self) -> bool:
@@ -212,6 +254,133 @@ class SubState:
         )
 
 
+EGRESS_REPORT_LIMIT = 4096
+EGRESS_ID_LIMIT = 2 ** 31 - 1
+EGRESS_STATUS = frozenset({"active", "inactive", "absent", "failed", "activating", "deactivating", "reloading", "unknown"})
+EGRESS_CONFIG = frozenset({"valid", "missing", "invalid", "ambiguous"})
+EGRESS_MODE = frozenset({"proxy", "direct", "blocked", "ambiguous"})
+EGRESS_TAG = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
+EGRESS_FINGERPRINT = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def endpoint_proof_fields(inbound: Any) -> tuple[Any, ...]:
+    from .xray import inbound_routing_tag
+    config = copy.copy(inbound.socks5)
+    config.validate()
+    return (inbound.id, inbound_routing_tag(inbound), int(inbound.port), config.host, int(config.port), config.username, config.password, config.udp_supported is False)
+
+
+def endpoint_proofs(inbounds: Any) -> tuple[bytes | None, dict[int, tuple[Any, ...]]]:
+    rows: dict[str, dict[str, str]] = {}
+    fields: dict[int, tuple[Any, ...]] = {}
+    for inbound in inbounds or ():
+        if not inbound.enable or not inbound.socks5.enabled or inbound.socks5.effective_mode != "proxy":
+            continue
+        try:
+            if type(inbound.id) is not int or not 1 <= inbound.id <= 100000 or inbound.id in fields or len(rows) >= EGRESS_REPORT_LIMIT:
+                raise ValueError()
+            row = endpoint_proof_fields(inbound)
+            nonce = secrets.token_hex(16)
+            payload = json.dumps([nonce, *row], ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        except (ValueError, TypeError, UnicodeError, AttributeError):
+            raise XrayError(XRAY_ERROR_CODES["bad_arg"], "bad_arg") from None
+        fields[inbound.id] = row
+        rows[str(inbound.id)] = {"nonce": nonce, "digest": hashlib.sha256(payload).hexdigest()}
+    return (json.dumps(rows, separators=(",", ":")).encode("ascii") if rows else None), fields
+
+
+def strip_egress_proofs(report: Any) -> dict[str, Any]:
+    if not isinstance(report, dict):
+        return {}
+    result = dict(report)
+    if isinstance(result.get("egress"), dict):
+        parsed = parse_egress_report(result["egress"])
+        for runtime in [parsed.get("legacy", {}), *parsed.get("daemons", {}).values()]:
+            for route in runtime.get("routes", []):
+                route.pop("endpoint_verified", None)
+        result["egress"] = parsed
+    return result
+
+
+def parse_egress_route(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    tag = raw.get("tag")
+    port = raw.get("port")
+    mode = raw.get("mode")
+    outbound = raw.get("outbound_id")
+    fingerprint = raw.get("endpoint_fingerprint", "")
+    if not isinstance(tag, str) or not EGRESS_TAG.fullmatch(tag) or type(port) is not int or not 1 <= port <= 65535:
+        return None
+    if not isinstance(mode, str) or mode not in EGRESS_MODE:
+        return None
+    if outbound is not None and (type(outbound) is not int or not 1 <= outbound <= EGRESS_ID_LIMIT):
+        return None
+    if not isinstance(fingerprint, str) or (fingerprint and not EGRESS_FINGERPRINT.fullmatch(fingerprint)):
+        return None
+    if mode == "proxy" and (outbound is None or not fingerprint):
+        return None
+    if mode != "proxy" and fingerprint:
+        return None
+    result = {"tag": tag, "port": port, "mode": mode, "outbound_id": outbound, "endpoint_fingerprint": fingerprint}
+    if mode == "proxy" and type(raw.get("endpoint_verified")) is bool:
+        result["endpoint_verified"] = raw["endpoint_verified"]
+    if raw.get("guarded") is True and mode == "direct" and outbound is not None:
+        result["guarded"] = True
+    return result
+
+
+def parse_egress_runtime(raw: Any, remaining: int) -> tuple[dict[str, Any], int] | None:
+    if not isinstance(raw, dict):
+        return None
+    status = raw.get("status")
+    autostart = raw.get("autostart")
+    quarantined = raw.get("quarantined")
+    config = raw.get("config")
+    rows = raw.get("routes")
+    if (not isinstance(status, str) or status not in EGRESS_STATUS or
+            (autostart is not None and type(autostart) is not bool) or type(quarantined) is not bool or
+            not isinstance(config, str) or config not in EGRESS_CONFIG or not isinstance(rows, list) or len(rows) > remaining):
+        return None
+    routes = []
+    tags: set[str] = set()
+    ports: set[int] = set()
+    for row in rows:
+        parsed = parse_egress_route(row)
+        if parsed is None or parsed["tag"] in tags or parsed["port"] in ports:
+            config = "ambiguous"
+            routes = []
+            break
+        tags.add(parsed["tag"])
+        ports.add(parsed["port"])
+        routes.append(parsed)
+    return {
+        "status": status, "autostart": autostart, "quarantined": quarantined, "config": config, "routes": routes,
+    }, remaining - len(rows)
+
+
+def parse_egress_report(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    daemons = raw.get("daemons")
+    if not isinstance(daemons, dict) or len(daemons) > EGRESS_REPORT_LIMIT:
+        return {}
+    parsed = parse_egress_runtime(raw.get("legacy"), EGRESS_REPORT_LIMIT)
+    if parsed is None:
+        return {}
+    legacy, remaining = parsed
+    result: dict[str, Any] = {}
+    for key, value in daemons.items():
+        if not isinstance(key, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", key) or int(key) > EGRESS_ID_LIMIT:
+            return {}
+        parsed = parse_egress_runtime(value, remaining)
+        if parsed is None:
+            return {}
+        record, remaining = parsed
+        result[key] = record
+    return {"legacy": legacy, "daemons": result}
+
+
 @dataclass
 class CoreState:
     installed: bool = False
@@ -233,6 +402,7 @@ class CoreState:
     fallback: bool = False
     fallback_version: str = ""
     daemons: dict[str, str] = field(default_factory=dict)
+    egress: dict[str, Any] = field(default_factory=dict)
 
     @property
     def running(self) -> bool:
@@ -264,6 +434,7 @@ class CoreState:
                 str(key)[:16]: str(value)[:16]
                 for key, value in (raw.get("daemons") or {}).items()
             } if isinstance(raw.get("daemons"), dict) else {},
+            egress=parse_egress_report(raw.get("egress")),
         )
 
 
@@ -299,6 +470,22 @@ class XrayControl:
     def __init__(self, shell: LocalShell | None = None, timeout: float = 300.0) -> None:
         self.shell = shell or LocalShell()
         self.timeout = float(timeout)
+        self.expected_network_inbounds = None
+        self._proof_reports = deque(maxlen=32)
+
+    def remember_proof_scope(self, evidence: dict[str, Any], fields: dict[int, tuple[Any, ...]]) -> None:
+        if not hasattr(self, "_proof_reports"):
+            self._proof_reports = deque(maxlen=32)
+        if evidence and fields:
+            self._proof_reports.append((time.monotonic(), evidence, fields))
+
+    def proof_scope(self, evidence: Any) -> dict[int, tuple[Any, ...]]:
+        if isinstance(evidence, dict):
+            for observed, report, fields in reversed(getattr(self, "_proof_reports", ())):
+                if (0 <= time.monotonic() - observed <= 180 and evidence.get("legacy") is report.get("legacy")
+                        and evidence.get("daemons") is report.get("daemons")):
+                    return fields
+        return {}
 
     async def call(
         self,
@@ -318,10 +505,40 @@ class XrayControl:
             raise XrayError(exc.message, "transport") from None
         return parse_response(out.text)
 
-    async def probe(self, cfg: SshSettings) -> CoreState:
-        response = await self.call(cfg, ["probe"], timeout=90)
-        response.raise_for_status()
-        return CoreState.from_dict(response.data)
+    async def config_call(self, cfg: SshSettings, argv: list[str], payload: bytes, timeout: float) -> XrayResponse:
+        sensitive = config_has_socks_auth(payload)
+        try:
+            response = await self.call(cfg, [*argv, "--config-b64=-"], timeout=timeout, stdin=base64.b64encode(payload))
+            response.raise_for_status()
+        except XrayError as exc:
+            if sensitive:
+                code = exc.code if exc.code in XRAY_ERROR_CODES else "internal"
+                raise XrayError(XRAY_ERROR_CODES[code], code) from None
+            raise
+        if sensitive:
+            response.msg = ""
+            response.logs = []
+            if "output" in response.data:
+                response.data["output"] = "" if response.data.get("valid") else XRAY_ERROR_CODES["config_invalid"]
+        return response
+
+    async def probe(self, cfg: SshSettings, expected: Any = None) -> CoreState:
+        if expected is None and callable(self.expected_network_inbounds):
+            expected = self.expected_network_inbounds()
+        proof, fields = endpoint_proofs(expected)
+        try:
+            argv = ["probe"] + (["--egress-proof=-"] if proof is not None else [])
+            response = await self.call(cfg, argv, timeout=90, stdin=proof)
+            response.raise_for_status()
+            state = CoreState.from_dict(response.data)
+        except XrayError as exc:
+            if proof is not None:
+                code = exc.code if exc.code in XRAY_ERROR_CODES else "internal"
+                raise XrayError(XRAY_ERROR_CODES[code], code) from None
+            raise
+        if proof is not None:
+            self.remember_proof_scope(state.egress, fields)
+        return state
 
     async def install_core(
         self,
@@ -344,12 +561,10 @@ class XrayControl:
 
     async def apply(self, cfg: SshSettings, config: str, version: str = "latest", restart: bool = True) -> CoreState:
         payload = config.encode("utf-8") if isinstance(config, str) else bytes(config)
-        flag, stdin = payload_arg("config-b64", payload)
-        argv = ["apply", flag, f"--version={version}"]
+        argv = ["apply", f"--version={version}"]
         if not restart:
             argv.append("--no-restart")
-        response = await self.call(cfg, argv, timeout=max(self.timeout, 600.0), stdin=stdin)
-        response.raise_for_status()
+        response = await self.config_call(cfg, argv, payload, timeout=max(self.timeout, 600.0))
         return CoreState.from_dict(response.data)
 
     async def inbound_apply(
@@ -361,16 +576,13 @@ class XrayControl:
         version: str = "latest",
     ) -> CoreState:
         payload = config.encode("utf-8") if isinstance(config, str) else bytes(config)
-        flag, stdin = payload_arg("config-b64", payload)
         argv = [
             "inbound-apply",
             f"--id={int(inbound_id)}",
             f"--remark={str(remark or '')[:64]}",
             f"--version={version}",
-            flag,
         ]
-        response = await self.call(cfg, argv, timeout=max(self.timeout, 600.0), stdin=stdin)
-        response.raise_for_status()
+        response = await self.config_call(cfg, argv, payload, timeout=max(self.timeout, 600.0))
         return CoreState.from_dict(response.data)
 
     async def inbound_stop(self, cfg: SshSettings, inbound_id: int) -> CoreState:
@@ -385,9 +597,7 @@ class XrayControl:
 
     async def test_config(self, cfg: SshSettings, config: str) -> tuple[bool, str]:
         payload = config.encode("utf-8") if isinstance(config, str) else bytes(config)
-        flag, stdin = payload_arg("config-b64", payload)
-        response = await self.call(cfg, ["test-config", flag], timeout=120, stdin=stdin)
-        response.raise_for_status()
+        response = await self.config_call(cfg, ["test-config"], payload, timeout=120)
         return bool(response.data.get("valid", False)), str(response.data.get("output", "") or "")
 
     async def restart(self, cfg: SshSettings) -> CoreState:
@@ -395,8 +605,11 @@ class XrayControl:
         response.raise_for_status()
         return CoreState.from_dict(response.data)
 
-    async def stop(self, cfg: SshSettings) -> CoreState:
-        response = await self.call(cfg, ["stop"], timeout=120)
+    async def stop(self, cfg: SshSettings, *, disable: bool = False) -> CoreState:
+        argv = ["stop"]
+        if disable:
+            argv.append("--disable")
+        response = await self.call(cfg, argv, timeout=120)
         response.raise_for_status()
         return CoreState.from_dict(response.data)
 
@@ -459,11 +672,16 @@ class XrayControl:
         return SubState.from_dict(response.data)
 
     async def sub_sync(self, cfg: SshSettings, registry: dict[str, Any], port: int = SUB_PORT, domain: str = "") -> SubState:
-        payload = json.dumps(registry, ensure_ascii=False, sort_keys=True).encode("utf-8")
-        flag, stdin = payload_arg("registry-b64", payload)
-        response = await self.call(cfg, ["sub-sync", flag, f"--port={int(port)}", "--domain=" + str(domain)[:128]], timeout=180, stdin=stdin)
-        response.raise_for_status()
-        return SubState.from_dict(response.data)
+        try:
+            payload = json.dumps(registry, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            response = await self.call(cfg, ["sub-sync", "--registry-b64=-", f"--port={int(port)}", "--domain=" + str(domain)[:128]], timeout=180, stdin=base64.b64encode(payload))
+            response.raise_for_status()
+            return SubState.from_dict(response.data)
+        except XrayError as exc:
+            code = exc.code if exc.code in {"bad_arg", "no_domain", "not_installed", "port_busy", "start_failed", "stop_failed", "cancelled", "timeout", "transport", "proto_mismatch", "internal"} else "internal"
+            raise XrayError("the subscription publication failed", code) from None
+        except Exception:
+            raise XrayError("the subscription publication failed", "transport") from None
 
     async def tunnel_status(self, cfg: SshSettings) -> "TunnelState":
         response = await self.call(cfg, ["tunnel-status"], timeout=90)
@@ -486,7 +704,13 @@ class XrayControl:
         exit_node: bool = False,
         tags: str = "",
     ) -> "TunnelState":
-        argv = ["tunnel-up", "--key=" + str(key)[:320], "--hostname=" + str(hostname)[:96], "--port=%d" % int(port)]
+        credential = str(key)
+        if len(credential.encode("utf-8")) > 512 or credential and (credential in str(hostname) or credential in str(tags)):
+            raise XrayError("the Tailscale credential input is invalid", "bad_arg")
+        argv = ["tunnel-up", "--hostname=" + str(hostname)[:96], "--port=%d" % int(port)]
+        stdin = credential.encode("utf-8") if credential else None
+        if stdin is not None:
+            argv.append("--key-stdin=1")
         if https_port:
             argv.append("--https-port=%d" % int(https_port))
         if auto_install:
@@ -495,9 +719,17 @@ class XrayControl:
             argv.append("--exit-node=1")
         if tags:
             argv.append("--tags=" + str(tags)[:160])
-        response = await self.call(cfg, argv, timeout=900 if auto_install else 600)
-        response.raise_for_status()
-        return TunnelState.from_dict(response.data)
+        try:
+            response = await self.call(cfg, argv, timeout=900 if auto_install else 600, stdin=stdin)
+            response.raise_for_status()
+            return TunnelState.from_dict(response.data)
+        except XrayError as exc:
+            code = exc.code if exc.code in {"key_expired", "api_key_wrong", "funnel_disabled", "timeout", "bad_arg", "not_installed", "port_busy", "sub_port_busy", "transport", "internal", "cancelled"} else "internal"
+            fields = ("key_expiry", "expired", "approval_url", "step", "https_port", "public_ip")
+            meta = {name: exc.data[name] for name in fields if name in exc.data} if code == "funnel_disabled" else {}
+            raise XrayError("the Tailscale operation failed", code, meta) from None
+        except Exception:
+            raise XrayError("the Tailscale operation failed", "transport") from None
 
     async def tunnel_down(self, cfg: SshSettings) -> "TunnelState":
         response = await self.call(cfg, ["tunnel-down"], timeout=180)

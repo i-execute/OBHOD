@@ -3,8 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import i18n, traffic
+from . import i18n, network_input, network_screens, traffic
 from .freeturn import FtClient, FtConfig, FtShare, FtState, valid_name
+from .socks5 import Socks5Config
 from .ui import (
     bold,
     bullet_list,
@@ -72,6 +73,7 @@ class FtView:
     pages: int = 1
     traffic_error: str = ""
     xray_installed: bool = False
+    network_health: Any = field(default=None, repr=False)
 
     def tr(self) -> i18n.Translator:
         return i18n.translator(self.lang)
@@ -117,6 +119,11 @@ def home(view: FtView) -> Any:
     state = view.state
     plan = view.plan
     blocks = banner(view, t)
+    egress_status = dict(getattr(state, "egress_status", {}) or {})
+    if egress_status.get("mode") == "mismatch":
+        blocks.append(quote(bold(t("FT_NETWORK_MISMATCH"))))
+    elif egress_status.get("mode") == "blocked" or (egress_status.get("mode") == "proxy" and not egress_status.get("ready", False)):
+        blocks.append(quote(muted(t("FT_SOCKS_RUNTIME_BLOCKED"))))
     endpoint = ("%s:%s" % (plan.host, plan.listen_port)) if plan.host else str(plan.listen_port)
     if state.installed:
         pairs = [
@@ -200,11 +207,16 @@ def plan_screen(view: FtView) -> Any:
     t = view.tr()
     plan = view.plan
     blocks = banner(view, t)
+    egress_status = dict(getattr(view.state, "egress_status", {}) or {})
+    if egress_status.get("mode") == "mismatch":
+        blocks.append(quote(bold(t("FT_NETWORK_MISMATCH"))))
+    elif egress_status.get("mode") == "blocked" or (egress_status.get("mode") == "proxy" and not egress_status.get("ready", False)):
+        blocks.append(quote(muted(t("FT_SOCKS_RUNTIME_BLOCKED"))))
     if not view.error:
         blocks.append(f"<p>{muted(t('FT_CONFIG_NOTE'))}</p>")
     else:
         if view.state and getattr(view.state, "logs", None):
-            last = view.state.logs[-1] if view.state.logs else ""
+            last = network_input.redact_proxy_secrets(view.state.logs[-1], [view.state.config.socks5, plan.socks5]) if view.state.logs else ""
             if last:
                 blocks.append(f"<p>{muted('log:')} {code((last or '')[:180])}</p>")
     pairs = [
@@ -215,12 +227,24 @@ def plan_screen(view: FtView) -> Any:
         ("link", t("FT_FIELD_TRANSPORT"), code(plan.transport)),
         ("info", t("FT_FIELD_OBF"), code(plan.obf_profile)),
         ("world", t("FT_FIELD_HOST"), code(plan.host or "auto")),
+        ("shield", t("FT_FIELD_EGRESS"), code(t("FT_EGRESS_PROXY") if plan.egress == "proxy" else t("FT_EGRESS_DIRECT"))),
     ]
     if plan.backend == "new":
         pairs.append(("info", t("FT_FIELD_WG_NET"), code("%s (:%s)" % (plan.wg_net, plan.wg_port))))
     else:
         pairs.append(("link", t("FT_FIELD_CONNECT"), code(plan.connect or t("UI_NOT_SET"))))
+    if plan.egress == "proxy":
+        endpoint = "%s:%s" % (network_input.safe_host(plan.socks5.host) or t("UI_NOT_SET"), plan.socks5.port)
+        pairs.extend(
+            [
+                ("link", t("FT_SOCKS_ENDPOINT"), code(endpoint)),
+                ("lock", t("FT_SOCKS_AUTH"), code(t("FT_SOCKS_AUTH_SET") if plan.socks5.username and plan.socks5.password else t("FT_SOCKS_AUTH_NONE"))),
+                ("link", t("FT_SOCKS_UDP"), code(t("FT_SOCKS_UDP_YES") if plan.socks5.udp_supported is True else t("FT_SOCKS_UDP_NO") if plan.socks5.udp_supported is False else t("FT_SOCKS_UDP_UNKNOWN"))),
+            ]
+        )
     blocks.append(table(pairs, (t("FT_CONFIG_TITLE"), t("UI_VALUE"))))
+    if plan.egress == "proxy" and plan.socks5.udp_supported is False:
+        blocks.append(quote(muted(t("FT_SOCKS_UDP_BLOCKED"))))
     blocks.append(
         details(
             t("FT_HINTS_TITLE"),
@@ -240,6 +264,7 @@ def plan_screen(view: FtView) -> Any:
     buttons = [
         row(button(t("FT_FIELD_METHOD"), "ft:cyc:method", icon="tools"), button(t("FT_FIELD_BACKEND"), "ft:cyc:backend", icon="module")),
         row(button(t("FT_FIELD_MODE"), "ft:cyc:mode", icon="settings"), button(t("FT_FIELD_TRANSPORT"), "ft:cyc:transport", icon="link")),
+        row(button(t("XR_NETWORK_TITLE"), "ft:net", icon="route")),
         row(button(t("FT_FIELD_OBF"), "ft:cyc:obf_profile", icon="lock"), button(t("FT_FIELD_VERSION"), "ft:cyc:version", icon="tag")),
         row(button(t("FT_BTN_RANDOM_PORT"), "ft:rport", icon="refresh"), button(t(apply_key), "ft:apply", icon="ok")),
         input_row(t("FT_PORT_INPUT"), "ft_port", "-", view.lang),
@@ -254,6 +279,24 @@ def plan_screen(view: FtView) -> Any:
         buttons.append(input_row(t("FT_KEY_INPUT"), "ft_key", "-", view.lang))
     buttons.append(back_row("ft:home", view.lang))
     return screen(t("FT_CONFIG_TITLE"), t("FT_CONFIG_SUBTITLE"), blocks, buttons, icon="settings")
+
+
+def network_screen(view: FtView, *, address: str = "") -> Any:
+    from copy import deepcopy
+
+    config = deepcopy(view.state.config.socks5)
+    config.enabled = view.state.config.egress == "proxy"
+    return network_screens.route_screen(
+        view, config, prefix="ft:net", subtitle=view.tr()("FT_NETWORK_SUBTITLE"),
+        back="ft:plan", freeturn=True, health=view.network_health,
+    )
+
+
+def socks5_settings_screen(view: FtView, config: Socks5Config, *, auth: bool = False, context: str = "ft:socks5") -> Any:
+    return network_screens.settings_screen(
+        view, config, prefix="ft:net", input_prefix="ft", context=context,
+        subtitle=view.tr()("FT_NETWORK_SUBTITLE"), auth=auth, freeturn=True,
+    )
 
 
 def tone(usage: traffic.Usage | None, lang: str) -> str:

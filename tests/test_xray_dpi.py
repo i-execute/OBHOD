@@ -107,7 +107,8 @@ def test_the_client_config_carries_mux_only_where_it_works() -> None:
     vision.clients = [xray.XrayClient(ident="22222222-2222-2222-2222-222222222222", email="tv", flow=VISION_FLOW, enable=True)]
     body = client_config(vision, vision.clients[0], "203.0.113.9")
     assert "mux" not in body["outbounds"][0]
-    assert body["outbounds"][0]["settings"]["vnext"][0]["users"][0]["flow"] == VISION_FLOW
+    assert body["outbounds"][0]["settings"]["flow"] == VISION_FLOW
+    assert "vnext" not in body["outbounds"][0]["settings"]
 
 
 def test_the_client_config_refuses_an_inbound_without_keys() -> None:

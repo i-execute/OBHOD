@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import base64
 import hmac
+import hashlib
 import ipaddress
 import json
 import os
 import re
 import signal
+import stat
 import sys
 import threading
 import time
+import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def env_int(name, default, low, high):
@@ -25,11 +28,15 @@ def env_int(name, default, low, high):
 
 REGISTRY = os.environ.get("OBHOD_SUB_REGISTRY", "/var/lib/xray-manager/subscriptions.json")
 PORT = env_int("OBHOD_SUB_PORT", 2096, 1, 65535)
-BIND = os.environ.get("OBHOD_SUB_BIND", "0.0.0.0")
-SEGMENT = re.compile(r"^[A-Za-z0-9_-]{64}$")
+BIND = os.environ.get("OBHOD_SUB_BIND", "127.0.0.1")
+SUB_PATH = re.compile(r"/([A-Za-z0-9_-]{64})/([A-Za-z0-9_-]{64})(?:/(json|info|clash))?")
+PUBLIC_BASE = re.compile(r"https://(?:[a-z0-9][a-z0-9-]{0,62}\.)+ts\.net(?::(?:443|8443|10000))?")
+try:
+    with open(__file__, "rb") as _source:
+        SERVER_REVISION = hashlib.sha256(_source.read()).hexdigest()
+except OSError:
+    SERVER_REVISION = ""
 HOST_HEADER = re.compile(r"^(?:[a-z0-9](?:[a-z0-9.-]{0,251})|\[[0-9a-f:.]{3,45}\])(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?$")
-CACHE_SECONDS = 60
-UA_CLIENT = "v2rayNG"
 LOCK = threading.Lock()
 ACCESS_LOG = os.environ.get("OBHOD_SUB_ACCESS_LOG", "")
 SECURITY_LOG = os.environ.get("OBHOD_SECURITY_LOG", "/var/log/obhod/security.log")
@@ -46,7 +53,6 @@ BLOCK_STEP = 60.0
 BLOCK_MAX = 3600.0
 NOT_FOUND_STEP = 10
 CLEAN = re.compile(r"[^ -~]")
-REQUEST_LINE = re.compile(r"\"[A-Z]+ [^\"]*\"")
 BUCKETS = {}
 BUCKET_LIMIT = 4096
 BUCKET_LOCK = threading.Lock()
@@ -149,9 +155,9 @@ def throttled(ip):
                 block_for(entry, now)
         elif entry.misses >= NOT_FOUND_STEP:
             reason = "sub_miss"
+            entry.misses = 0
             if BLOCKING:
                 block_for(entry, now)
-                entry.misses = 0
         sweep(now)
     if reason and BLOCKING:
         security_note(ip, reason, "block", "the address is blocked temporarily")
@@ -182,7 +188,8 @@ def same(one, other):
     return hmac.compare_digest(str(one or "").encode("utf-8"), str(other or "").encode("utf-8"))
 
 
-PROXY_NETS = ("127.0.0.1", "::1", "100.64.0.0/10", "fd7a:115c:a1e0::/48", "::ffff:127.0.0.1")
+PROXY_NETS = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+TRUST_CF = os.environ.get("OBHOD_SUB_TRUST_CF", "").strip().lower() in {"1", "yes", "true", "on"}
 
 
 def is_proxy_peer(ip):
@@ -213,7 +220,7 @@ def proxy_client_ip(peer, headers):
         except ValueError:
             pass
     direct = str(headers.get("CF-Connecting-IP", "") or "").strip()
-    if direct:
+    if direct and TRUST_CF:
         try:
             return str(ipaddress.ip_address(direct))
         except ValueError:
@@ -229,33 +236,24 @@ def header_safe(value, limit=200):
 CACHE = {"key": None, "body": None}
 
 
-def registry_stamp():
-    try:
-        info = os.stat(REGISTRY)
-    except OSError:
-        return None
-    return (info.st_mtime_ns, info.st_size, info.st_ino)
-
-
 def read_registry():
-    stamp = registry_stamp()
-    if stamp is None:
+    try:
+        descriptor = os.open(REGISTRY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink not in {0, 1} or info.st_size > 64 * 1024 * 1024:
+                raise OSError()
+            stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
+            if CACHE["key"] == stamp and isinstance(CACHE["body"], dict):
+                return CACHE["body"]
+            body = json.load(handle)
+    except (OSError, ValueError):
         CACHE["key"] = None
         CACHE["body"] = None
         return {"port": PORT, "entries": {}}
-    if CACHE["key"] == stamp and isinstance(CACHE["body"], dict):
-        return CACHE["body"]
-    try:
-        if os.path.islink(REGISTRY):
-            return {"port": PORT, "entries": {}}
-        with open(REGISTRY, "r", encoding="utf-8") as handle:
-            body = json.load(handle)
-    except (OSError, ValueError):
-        return {"port": PORT, "entries": {}}
     if not isinstance(body, dict):
         return {"port": PORT, "entries": {}}
-    entries = body.get("entries")
-    if not isinstance(entries, dict):
+    if not isinstance(body.get("entries"), dict):
         body["entries"] = {}
     CACHE["key"] = stamp
     CACHE["body"] = body
@@ -268,15 +266,15 @@ def xray_only(links):
     out = []
     for item in links:
         text = str(item or "").strip()
-        if text.startswith("vless://"):
+        if text.startswith("vless://") and len(text) <= MAX_LINE and not any(char in text for char in "\r\n\t"):
             out.append(text)
     return out
 
 
-def payload_of(entry):
+def payload_parts(entry):
     links = xray_only(entry.get("links"))
     if not links:
-        return ""
+        return "", 0
     budget = (MAX_BODY // 4) * 3
     kept = []
     size = 0
@@ -287,10 +285,14 @@ def payload_of(entry):
         kept.append(text)
         size += chunk
     if not kept:
-        return ""
+        return "", 0
     body = "\n".join(kept) + "\n"
     encoded = base64.b64encode(body.encode("utf-8")).decode("ascii")
-    return encoded if len(encoded) <= MAX_BODY else ""
+    return (encoded, len(kept)) if len(encoded) <= MAX_BODY else ("", 0)
+
+
+def payload_of(entry):
+    return payload_parts(entry)[0]
 
 
 def counter(entry, name):
@@ -310,7 +312,7 @@ def userinfo(entry):
 
 
 def title_header(entry):
-    title = header_safe(entry.get("title") or "OBHOD", 120)
+    title = "".join(char for char in str(entry.get("title") or "OBHOD") if char.isprintable() and unicodedata.category(char)[0] != "C")[:120] or "OBHOD"
     return "base64:" + base64.b64encode(title.encode("utf-8")).decode("ascii")
 
 
@@ -321,6 +323,14 @@ def base_url(host):
     if text.rsplit(":", 1)[-1] == "0" and not text.endswith("]"):
         return ""
     return "http://" + text
+
+
+def registry_base(body, host):
+    value = str(body.get("public_base") or "")
+    if PUBLIC_BASE.fullmatch(value):
+        return value
+    value = str(host or "").split(":")[0]
+    return base_url(host) if value in {"127.0.0.1", "localhost"} else ""
 
 
 def info_body(entry, link_count, base=""):
@@ -350,6 +360,8 @@ def info_body(entry, link_count, base=""):
         "datepicker": "gregorian",
         "announce": str(entry.get("announce") or "")[:200],
         "links": link_count,
+        "textCount": link_count,
+        "configCount": len(entry["configs"]) if isinstance(entry.get("configs"), list) else 0,
     }
 
 
@@ -416,17 +428,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def log_message(self, fmt, *args):
-        line = header_safe(fmt % args, 300)
-        line = REQUEST_LINE.sub("request", line)
-        sys.stderr.write("%s %s\n" % (self.address_string(), line))
-        sys.stderr.flush()
+        return
+
+    def send_error(self, code, message=None, explain=None):
+        self.send_plain(code, "request rejected\n")
 
     def send_plain(self, code, body, extra=None, content_type="text/plain; charset=utf-8"):
         access_note(self.client_ip(), code)
         if code in {403, 404}:
             record_miss(self.client_ip(), True)
             security_note(self.client_ip(), "sub_request", "deny", "unknown subscription")
-        elif code == 200:
+        elif code in {200, 406}:
             record_miss(self.client_ip(), False)
         raw = body.encode("utf-8")
         self.send_response(code)
@@ -434,7 +446,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Connection", "close")
+        self.close_connection = True
         if code == 429:
             self.send_header("Retry-After", str(int(RATE_WINDOW)))
         for key, value in (extra or []):
@@ -450,32 +464,36 @@ class Handler(BaseHTTPRequestHandler):
         if throttled(self.client_ip()):
             self.send_plain(429, "slow down\n")
             return
-        raw = self.path[:1024]
+        try:
+            raw = self.raw_requestline.split()[1].decode("ascii")
+        except (IndexError, UnicodeDecodeError):
+            self.send_plain(404, "not found\n")
+            return
+        if raw != self.path or len(raw) > 1024:
+            self.send_plain(404, "not found\n")
+            return
         path, _, query = raw.partition("?")
-        path = path[:512]
-        want = ""
-        for pair in query.split("&"):
-            key, _, value = pair.partition("=")
-            if key.strip().lower() == "format":
-                want = value.strip().lower()[:16]
-        if path in {"/", "/health", "/favicon.ico"}:
-            if path == "/health":
-                self.send_plain(200, "ok\n")
+        if path == "/health" and not query:
+            if self.headers.get("Host", "").split(":")[0] in {"127.0.0.1", "localhost"} and not any(self.headers.get(name) for name in ("X-Forwarded-For", "Forwarded", "CF-Connecting-IP")):
+                self.send_plain(200, "ok\n", [("X-OBHOD-Server-Revision", SERVER_REVISION)])
             else:
                 self.send_plain(404, "not found\n")
             return
-        parts = [item for item in path.split("/") if item]
-        if len(parts) == 3 and parts[2].lower() in {"json", "info"}:
-            want = want or parts[2].lower()
-            parts = parts[:2]
-        want_json = want in {"json", "info"}
-        want_info = want == "info"
-        if want == "clash":
-            self.send_plain(400, "clash is not served by this server\n")
-            return
-        if len(parts) != 2 or not SEGMENT.match(parts[0]) or not SEGMENT.match(parts[1]):
+        match = SUB_PATH.fullmatch(path)
+        if match is None:
             self.send_plain(404, "not found\n")
             return
+        first, second, suffix = match.groups()
+        parts = (first, second)
+        want = suffix or ""
+        if query:
+            pair = query.split("=", 1)
+            if len(pair) != 2 or pair[0] != "format" or pair[1] not in {"json", "info", "clash"} or (want and want != pair[1]):
+                self.send_plain(404, "not found\n")
+                return
+            want = pair[1]
+        want_json = want in {"json", "info"}
+        want_info = want == "info"
         with LOCK:
             body = read_registry()
         entries = body.get("entries") or {}
@@ -487,17 +505,23 @@ class Handler(BaseHTTPRequestHandler):
         if not same(entry.get("key"), parts[1]):
             self.send_plain(404, "not found\n")
             return
+        if want == "clash":
+            self.send_plain(400, "clash is not served by this server\n")
+            return
         if entry.get("enabled") is False:
             self.send_plain(403, "disabled\n")
             return
-        payload = payload_of(entry)
+        payload, count = payload_parts(entry)
+        configs = entry.get("configs")
         if not payload:
-            self.send_plain(404, "empty\n")
-            return
-        base = base_url(self.headers.get("Host"))
+            if not isinstance(configs, list) or not configs:
+                self.send_plain(404, "empty\n")
+                return
+            if not want_json:
+                self.send_plain(406, "use the JSON subscription format\n")
+                return
+        base = registry_base(body, self.headers.get("Host"))
         if want_json:
-            count = len(xray_only(entry.get("links")))
-            configs = entry.get("configs")
             if want_info:
                 document = info_body(entry, count, base)
                 body = json.dumps(document, ensure_ascii=True, sort_keys=True)
@@ -526,12 +550,15 @@ class Handler(BaseHTTPRequestHandler):
         filename = str(entry.get("filename") or "obhod")
         if not re.match(r"^[A-Za-z0-9_.-]{1,64}$", filename):
             filename = "obhod"
-        extra = header_lines(entry, filename, base_url(self.headers.get("Host")))
+        extra = header_lines(entry, filename, base)
         access_note(self.client_ip(), 200)
+        record_miss(self.client_ip(), False)
         raw = payload.encode("ascii")
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         for key, value in extra:
             if key.lower() == "content-type":
                 continue
@@ -562,6 +589,9 @@ class Server(ThreadingHTTPServer):
             self.shutdown_request(request)
             return
         super().process_request(request, client_address)
+
+    def handle_error(self, request, client_address):
+        sys.stderr.write("subscription request processing failed\n")
 
     def process_request_thread(self, request, client_address):
         try:

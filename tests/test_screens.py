@@ -246,10 +246,14 @@ def test_store_roundtrip(tmp_path: Path) -> None:
     assert again.xray.sub_address == "203.0.113.10"
 
 
-def test_store_ignores_broken_file(tmp_path: Path) -> None:
+def test_store_refuses_broken_file(tmp_path: Path) -> None:
+    from BOT.store import StoreError
+
     path = tmp_path / "state.json"
     path.write_text("{", encoding="utf-8")
-    assert Store(path).load().xray.inbounds == []
+    with pytest.raises(StoreError):
+        Store(path).load()
+    assert path.read_text() == "{"
 
 
 def test_store_permissions(tmp_path: Path) -> None:

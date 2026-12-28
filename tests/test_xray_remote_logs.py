@@ -129,3 +129,59 @@ def test_fail2ban_rejects_blocked_networks_in_ignore_list(tmp_path: Path) -> Non
         with pytest.raises(module.ScriptError) as error:
             module.safe_ignore(blocked)
         assert error.value.code == "blocked_exemption"
+
+
+def test_socks_dry_run_uses_private_temporary_logs_and_does_not_echo_password(tmp_path, monkeypatch):
+    import base64
+    import json
+
+    module = load_xray_agent(tmp_path, monkeypatch)
+    core = Path(module.CORE)
+    core.parent.mkdir(parents=True)
+    core.touch()
+    secret = 'fixture-"password"'
+    config = {"inbounds": [{"port": 4455}], "log": {"access": "/var/log/xray/not-created/access.log", "error": "none"}, "outbounds": [{"protocol": "socks", "settings": {"address": "127.0.0.1", "port": 1080, "user": "fixture", "pass": secret}}]}
+    payload = json.dumps(config).encode()
+    result = []
+
+    def run(argv, timeout):
+        target = Path(argv[-1])
+        assert target.stat().st_mode & 0o777 == 0o600
+        test = json.loads(target.read_bytes())
+        assert test["log"]["error"] == "none"
+        assert Path(test["log"]["access"]).parent == target.parent
+        assert test["outbounds"][0]["settings"]["pass"] == secret
+        result.append(True)
+        return 0, "Configuration OK: " + secret
+
+    monkeypatch.setattr(module, "run", run)
+    flags = {"config_b64": base64.b64encode(payload).decode()}
+    data, _ = module.cmd_test(flags, [])
+    assert result and data == {"valid": True, "output": "Configuration OK."}
+    assert not (tmp_path / "var/log/xray/not-created").exists()
+
+    def timed_out(argv, timeout):
+        raise module.ScriptError("timeout", "test timed out: " + secret)
+
+    monkeypatch.setattr(module, "run", timed_out)
+    with pytest.raises(module.ScriptError) as error:
+        module.cmd_test(flags, [])
+    assert secret not in str(error.value)
+    assert error.value.code == "timeout"
+
+
+def test_xray_log_callback_redacts_current_and_backup_socks_passwords(tmp_path, monkeypatch):
+    import json
+
+    module = load_xray_agent(tmp_path, monkeypatch)
+    monkeypatch.setattr(module, "has_systemd", lambda: False)
+    conf = Path(module.CONF)
+    conf.parent.mkdir(parents=True)
+    current, old = 'current-"fixture"', 'old-"fixture"'
+    for path, value in ((conf, current), (Path(str(conf) + ".bak"), old)):
+        path.write_text(json.dumps({"outbounds": [{"protocol": "socks", "settings": {"pass": value}}]}))
+    logfile = Path(module.STATE) / "xray.log"
+    logfile.parent.mkdir(parents=True)
+    logfile.write_text("current=" + current + "\nold=" + json.dumps(old) + "\nplain\n")
+    result, _ = module.cmd_logs({"tail": "10"}, [])
+    assert result["lines"] == ["current=[redacted]", 'old="[redacted]"', "plain"]

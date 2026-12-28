@@ -95,7 +95,12 @@ def test_title_cycle_uses_abxy_and_unicode_arrows() -> None:
 def test_readme_remains_compact_and_documents_install_and_clients() -> None:
     text = (ROOT / "README.md").read_text(encoding="utf-8")
     lines = text.splitlines()
-    assert len(lines) <= 45
+    assert len(lines) <= 120
+    for card in ("hero", "cores", "architecture", "operations", "clients", "install"):
+        for theme in ("dark", "light"):
+            path = f"Storage/readme/{card}-{theme}.svg"
+            assert path in text and (ROOT / path).is_file()
+    assert "## Dual core" in text and "Xray" in text and "FreeTurn" in text
     assert "https://raw.githubusercontent.com/i-execute/OBHOD/main/get.sh" in text
     assert "## Install" in text
     assert "## Clients" in text

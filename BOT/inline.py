@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import os
 import re
+import secrets
+import time
 from dataclasses import dataclass
 from typing import Any
 
-from . import i18n
+from . import i18n, sub_names
 from .xray import FINGERPRINTS, LOG_LEVELS
 
 TOKEN_LEN = 10
@@ -15,6 +18,9 @@ MAX_QUERY = 256
 MAX_VALUE = MAX_QUERY - TOKEN_LEN - 1
 MAX_REGISTRY = 512
 MAX_RESULTS = 50
+PROXY_INPUT_TTL = 120.0
+MAX_PROXY_INPUTS = 128
+PROXY_RESULT_RE = re.compile(r"^p:([0-9a-f]{24})$")
 ALPHABET = "abcdefghijklmnopqrstuvwxyz234567"
 MARKER = chr(0x1F4DD)
 SEPARATOR = chr(0x2063)
@@ -25,7 +31,8 @@ KIND_OPTION = "o"
 KIND_STALE = "s"
 TITLE_CYCLE = ("ABXY", "\u2191\u2193\u2190\u2192")
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-TOKEN_RE = re.compile(r"^[a-z2-7]{10}$")
+PROXY_TOKEN_PREFIX = "px_"
+TOKEN_RE = re.compile(r"^(?:px_)?[a-z2-7]{10}$")
 PAYLOAD_RE = re.compile(r"^([a-z2-7]{10})([ios])([a-z2-7])([a-z2-7]*)$")
 
 
@@ -65,6 +72,10 @@ FIELDS: dict[str, Field] = {
     "xr_host_header": Field("xr_host_header", "FLD_XR_HOST_HEADER", "FLH_XR_HOST_HEADER", "example.com"),
     "xr_service": Field("xr_service", "FLD_XR_SERVICE", "FLH_XR_SERVICE", "grpc-obhod"),
     "xr_padding": Field("xr_padding", "FLD_XR_PADDING", "FLH_XR_PADDING", "60-40-0"),
+    "xr_socks5_host": Field("xr_socks5_host", "XR_SOCKS5_HOST", "XR_SOCKS5_HOST_HINT", "proxy.example.net"),
+    "xr_socks5_port": Field("xr_socks5_port", "XR_SOCKS5_PORT", "XR_SOCKS5_PORT_HINT", "1080"),
+    "xr_socks5_username": Field("xr_socks5_username", "XR_SOCKS5_USERNAME", "XR_SOCKS5_USERNAME_HINT", "proxy-user", True),
+    "xr_socks5_pass": Field("xr_socks5_pass", "XR_SOCKS5_PASSWORD", "XR_SOCKS5_PASSWORD_HINT", "", True),
     "xr_mldsa65_seed": Field("xr_mldsa65_seed", "FLD_XR_MLDSA_SEED", "FLH_XR_MLDSA_SEED", "", True),
     "xr_mldsa65_verify": Field("xr_mldsa65_verify", "FLD_XR_MLDSA_VERIFY", "FLH_XR_MLDSA_VERIFY", ""),
     "dbg_target": Field("dbg_target", "FLD_DBG_TARGET", "FLH_DBG_TARGET", "203.0.113.0/24"),
@@ -99,12 +110,15 @@ FIELDS: dict[str, Field] = {
     "xr_mask_address": Field("xr_mask_address", "FLD_XR_MASK_ADDRESS", "FLH_XR_MASK_ADDRESS", "half"),
     "xr_tunnel_host": Field("xr_tunnel_host", "FLD_XR_TUNNEL_HOST", "FLH_XR_TUNNEL_HOST", "obhod"),
     "xr_tunnel_key": Field("xr_tunnel_key", "FLD_XR_TUNNEL_KEY", "FLH_XR_TUNNEL_KEY", "tskey-auth-xxxx", True),
-    "xr_tgcloud_key": Field("xr_tgcloud_key", "FLD_TGCLOUD_KEY", "FLH_TGCLOUD_KEY", "app123456:...", True),
     "ft_port": Field("ft_port", "FLD_FT_PORT", "FLH_FT_PORT", "56000"),
     "ft_wg_port": Field("ft_wg_port", "FLD_FT_WG_PORT", "FLH_FT_WG_PORT", "51820"),
     "ft_wg_net": Field("ft_wg_net", "FLD_FT_WG_NET", "FLH_FT_WG_NET", "10.13.13.0/24"),
     "ft_host": Field("ft_host", "FLD_FT_HOST", "FLH_FT_HOST", "203.0.113.10"),
     "ft_connect": Field("ft_connect", "FLD_FT_CONNECT", "FLH_FT_CONNECT", "127.0.0.1:51820"),
+    "ft_socks5_host": Field("ft_socks5_host", "FT_SOCKS_HOST_INPUT", "FT_SOCKS_HOST_HINT", "proxy.example.net"),
+    "ft_socks5_port": Field("ft_socks5_port", "FT_SOCKS_PORT_INPUT", "FT_SOCKS_PORT_HINT", "1080"),
+    "ft_socks5_username": Field("ft_socks5_username", "FT_SOCKS_USERNAME_INPUT", "FT_SOCKS_USERNAME_HINT", "proxy-user", True),
+    "ft_socks5_pass": Field("ft_socks5_pass", "FT_SOCKS_PASSWORD_INPUT", "FT_SOCKS_PASSWORD_HINT", "", True),
     "ft_key": Field("ft_key", "FLD_FT_KEY", "FLH_FT_KEY", "64 hex", True),
     "ft_client": Field("ft_client", "FLD_FT_CLIENT", "FLH_FT_CLIENT", "phone"),
 }
@@ -132,6 +146,7 @@ OPTIONS: dict[str, tuple[str, ...]] = {
 _SECRET: bytes = os.urandom(32)
 _REGISTRY: dict[str, tuple[str, str, str]] = {}
 _PENDING: list[tuple[str, str, int, str]] = []
+_PROXY_PENDING: dict[str, tuple[float, str, str, bool]] = {}
 
 
 def configure(secret: str = "") -> None:
@@ -145,6 +160,97 @@ def configure(secret: str = "") -> None:
         _SECRET = os.urandom(32)
     _REGISTRY.clear()
     _PENDING.clear()
+    _PROXY_PENDING.clear()
+
+
+def proxy_field(ident: str) -> bool:
+    return ident.startswith(("xr_socks5_", "ft_socks5_")) and ident in FIELDS
+
+
+def subscription_field(ident: str) -> bool:
+    return ident in FIELDS and ident.startswith(("xr_sub_", "xr_tunnel_"))
+
+
+def private_field(ident: str) -> bool:
+    return proxy_field(ident) or subscription_field(ident)
+
+
+def _prune_proxy_pending() -> None:
+    now = time.monotonic()
+    for key, (deadline, _token, _value, _option) in list(_PROXY_PENDING.items()):
+        if deadline <= now:
+            _PROXY_PENDING.pop(key, None)
+
+
+def new_proxy_result(token: str, value: str, *, option: bool = False, replace: bool = True) -> str:
+    _prune_proxy_pending()
+    for key, (_deadline, pending_token, _value, _option) in list(_PROXY_PENDING.items()):
+        if replace and token == pending_token:
+            _PROXY_PENDING.pop(key, None)
+    while len(_PROXY_PENDING) >= MAX_PROXY_INPUTS:
+        _PROXY_PENDING.pop(next(iter(_PROXY_PENDING)))
+    rid = "p:" + secrets.token_hex(12)
+    _PROXY_PENDING[rid] = (time.monotonic() + PROXY_INPUT_TTL, token, value, option)
+    try:
+        asyncio.get_running_loop().call_later(PROXY_INPUT_TTL, _PROXY_PENDING.pop, rid, None)
+    except RuntimeError:
+        pass
+    return rid
+
+
+def proxy_marker(rid: str) -> str:
+    return MARKER + SEPARATOR + rid
+
+
+def proxy_marker_id(text: str) -> str:
+    prefix = MARKER + SEPARATOR
+    candidate = str(text or "").removeprefix(prefix) if str(text or "").startswith(prefix) else ""
+    return candidate if PROXY_RESULT_RE.fullmatch(candidate) else ""
+
+
+def consume_proxy_result(rid: str, query: str | None = None) -> tuple[str, str] | None:
+    _prune_proxy_pending()
+    if not PROXY_RESULT_RE.fullmatch(str(rid or "")):
+        return None
+    entry = _PROXY_PENDING.get(rid)
+    if entry is None:
+        return None
+    _deadline, token, value, option = entry
+    ident, _ctx, _mode = resolve(token)
+    if not private_field(ident):
+        _PROXY_PENDING.pop(rid, None)
+        return None
+    if query is not None:
+        actual_token, actual_value = parse_query(query)
+        if actual_token != token:
+            return None
+        if option:
+            if actual_value:
+                return None
+        else:
+            try:
+                supplied = clean_value(ident, actual_value)
+            except (InlineError, UnicodeError):
+                return None
+            if not hmac.compare_digest(supplied.encode("utf-8"), value.encode("utf-8")):
+                return None
+    for key, (_deadline, pending_token, _value, _option) in list(_PROXY_PENDING.items()):
+        if pending_token == token:
+            _PROXY_PENDING.pop(key, None)
+    return token, value
+
+
+def revoke_context(ctx: str) -> None:
+    for token, (ident, context, _mode) in list(_REGISTRY.items()):
+        if proxy_field(ident) and context == ctx:
+            _REGISTRY.pop(token, None)
+    for rid, (_deadline, token, _value, _option) in list(_PROXY_PENDING.items()):
+        if not resolve(token)[0]:
+            _PROXY_PENDING.pop(rid, None)
+
+
+def input_fingerprint(ident: str, value: str) -> str:
+    return hmac.new(_SECRET, value.encode("utf-8"), hashlib.sha256).hexdigest() if field(ident).secret else value
 
 
 def remember_pending(token: str, kind: str, index: int, value: str) -> None:
@@ -186,10 +292,11 @@ def token_for(ident: str, ctx: object = "", mode: str = MODE_INPUT) -> str:
     field(ident)
     clean = normalize_ctx(ctx)
     kind = MODE_LIST if str(mode) == MODE_LIST else MODE_INPUT
-    token = _digest("%s|%s|%s" % (kind, ident, clean))
+    prefix = PROXY_TOKEN_PREFIX if proxy_field(ident) else ""
+    token = prefix + _digest("%s|%s|%s" % (kind, ident, clean))
     current = _REGISTRY.get(token)
     if current is not None and current[:2] != (ident, clean):
-        token = _digest("%s|%s|%s|salt" % (kind, ident, clean))
+        token = prefix + _digest("%s|%s|%s|salt" % (kind, ident, clean))
     _REGISTRY[token] = (ident, clean, kind)
     while len(_REGISTRY) > MAX_REGISTRY:
         _REGISTRY.pop(next(iter(_REGISTRY)))
@@ -234,8 +341,20 @@ def query_body(query: str) -> str:
 
 def clean_value(ident: str, value: str, lang: str = i18n.DEFAULT_LANGUAGE) -> str:
     item = field(ident)
-    raw = CONTROL.sub("", str(value or ""))
-    text = " ".join(raw.split())
+    supplied = str(value or "")
+    if ident == "xr_sub_tag":
+        name = sub_names.manual_name(supplied)
+        if not name:
+            raise InlineError(i18n.t("XR_SUB_NAME_INVALID", lang))
+        return name
+    if proxy_field(ident):
+        if any(ord(char) < 0x20 or ord(char) == 0x7F for char in supplied):
+            raise InlineError(item.hint(lang))
+        text = supplied if item.secret else supplied.strip()
+        raw = supplied
+    else:
+        raw = CONTROL.sub("", supplied)
+        text = raw.strip() if item.secret else " ".join(raw.split())
     if ident == "ssh_pubkey":
         text = raw.strip()
     if ident in {"xr_scan_targets", "xr_scan_manual", "xr_scan_candidates", "xr_dns_servers"}:
@@ -272,53 +391,10 @@ def article(rid: str, title: str, description: str, text: str, src: str) -> dict
 def inline_kbd(rows_spec: list[list[dict[str, Any]]], src: str) -> Any:
     raw = {"inline_keyboard": [row for row in rows_spec if row]}
     if src == "mt":
-        from goygram.types.kbd import kbd_to_tl
+        from .telegram import kbd_to_tl
 
         return kbd_to_tl(raw)
     return raw
-
-
-def html_article(
-    rid: str,
-    title: str,
-    description: str,
-    html_text: str,
-    src: str,
-    reply_markup: list[list[dict[str, Any]]] | None = None,
-) -> dict:
-    ident = rid if len(rid) <= 64 else rid[:64]
-    kbd = inline_kbd(reply_markup, src) if reply_markup else None
-    if src == "mt":
-        from goygram.sugar import html_to_entities
-
-        plain, ents = html_to_entities(html_text)
-        msg: dict[str, object] = {"_": "inputBotInlineMessageText", "no_webpage": True, "message": plain}
-        if ents:
-            msg["entities"] = ents
-        if kbd is not None:
-            msg["reply_markup"] = kbd
-        return {
-            "_": "inputBotInlineResult",
-            "id": ident,
-            "type": "article",
-            "title": title[:120],
-            "description": description[:240],
-            "send_message": msg,
-        }
-    out: dict[str, Any] = {
-        "type": "article",
-        "id": ident,
-        "title": title[:120],
-        "description": description[:240],
-        "input_message_content": {
-            "message_text": html_text,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        },
-    }
-    if kbd is not None:
-        out["reply_markup"] = kbd
-    return out
 
 
 def rich_article(
@@ -363,7 +439,8 @@ def rich_article(
 
 
 def parse_query(query: str) -> tuple[str, str]:
-    raw = CONTROL.sub("", str(query or "")).strip()
+    incoming = str(query or "")
+    raw = CONTROL.sub("", incoming).strip()
     if not raw:
         return "", ""
     parts = raw.split(None, 1)
@@ -371,7 +448,15 @@ def parse_query(query: str) -> tuple[str, str]:
     value = parts[1].strip() if len(parts) > 1 else ""
     if not TOKEN_RE.match(token):
         return "", raw
+    ident, _ctx, _mode = resolve(token)
+    if ident == "xr_sub_tag" or proxy_field(ident):
+        match = re.fullmatch(r"\s*" + re.escape(token) + r"(?: ([\s\S]*))?", incoming, flags=re.IGNORECASE)
+        value = (match.group(1) or "") if match else "\x00"
     return token, value
+
+
+def looks_like_input_query(query: str) -> bool:
+    return str(query or "").strip().lower().startswith(PROXY_TOKEN_PREFIX) or bool(re.match(r"^\s*[A-Za-z0-9]{8,16}\s+\S", str(query or "")))
 
 
 def parse_result_id(rid: str) -> tuple[str, str, int]:
@@ -452,21 +537,29 @@ def _decode(body: str) -> str:
 
 
 def input_article(token: str, item: Field, value: str, current: str, lang: str, index: int = 0, src: str = "bot") -> dict:
-    title = "%s %s" % (item.label(lang), title_symbol(len(value), index))
+    title = "%s %s" % (item.label(lang), title_symbol(0 if item.secret else len(value), index))
     if value:
         description = i18n.t("INL_SAVE_DESC", lang)
+    elif item.secret and current:
+        description = i18n.t("XR_SOCKS5_AUTH_VALUE_SET" if proxy_field(item.ident) else "INL_SECRET_SET", lang)
     elif current:
         description = i18n.t("INL_CURRENT", lang, value=current)
     else:
         description = item.hint(lang)
         if item.example:
             description = i18n.t("INL_HINT_EXAMPLE", lang, hint=description, example=item.example)
+    if private_field(item.ident):
+        rid = new_proxy_result(token, value)
+        return article(rid, title, description, proxy_marker(rid), src)
     remember_pending(token, KIND_INPUT, -1, value)
     return article("%s:%s" % (KIND_INPUT, token), title, description, MARKER, src)
 
 
 def option_article(token: str, index: int, value: str, item: Field, lang: str, src: str = "bot") -> dict:
     shown = value or i18n.t("INL_EMPTY_VALUE", lang)
+    if private_field(item.ident):
+        rid = new_proxy_result(token, value, option=True, replace=index == 0)
+        return article(rid, shown, i18n.t("INL_OPTION_DESC", lang, label=item.label(lang)), proxy_marker(rid), src)
     return article(
         "%s:%s:%d" % (KIND_OPTION, token, index),
         shown,
@@ -476,9 +569,15 @@ def option_article(token: str, index: int, value: str, item: Field, lang: str, s
     )
 
 
+def private_proxy_article(lang: str, src: str = "mt", *, subscription: bool = False) -> dict:
+    rid = "p:" + secrets.token_hex(12)
+    message = i18n.t("XR_SUBS_PRIVATE" if subscription else "XR_SOCKS5_PRIVATE", lang)
+    return article(rid, message, message, proxy_marker(rid), src)
+
+
 def stale_article(token: str, lang: str, src: str = "bot") -> dict:
-    head = token[:TOKEN_LEN] if TOKEN_RE.match(token[:TOKEN_LEN]) else ALPHABET[0] * TOKEN_LEN
-    return article("%s:%s" % (KIND_STALE, head), i18n.t("INL_STALE", lang), i18n.t("INL_STALE_HINT", lang), MARKER, src)
+    head = token if TOKEN_RE.fullmatch(token) else ALPHABET[0] * TOKEN_LEN
+    return article("%s:%s" % (KIND_STALE, head), i18n.t("INL_STALE", lang), i18n.t("INL_STALE_HINT", lang), proxy_marker("p:" + secrets.token_hex(12)), src)
 
 
 def results_for(query: str, src: str = "bot", current: dict[str, str] | None = None, lang: str = i18n.DEFAULT_LANGUAGE) -> list[dict]:
@@ -492,11 +591,17 @@ def results_for(query: str, src: str = "bot", current: dict[str, str] | None = N
     item = field(ident)
     if len(query_body(query)) > MAX_QUERY:
         err = i18n.t("INL_TOO_LONG", lang, label=item.label(lang), limit=MAX_VALUE)
+        if private_field(ident):
+            rejected = "p:" + secrets.token_hex(12)
+            return [article(rejected, item.label(lang), err, proxy_marker(rejected), src)]
         return [article("%s:%s" % (KIND_INPUT, token), item.label(lang), err, marker_text(), src)]
     if value:
         try:
             clean = clean_value(ident, value, lang)
         except InlineError as exc:
+            if private_field(ident):
+                rejected = "p:" + secrets.token_hex(12)
+                return [article(rejected, item.label(lang), str(exc), proxy_marker(rejected), src)]
             return [article("%s:%s" % (KIND_INPUT, token), item.label(lang), str(exc), marker_text(), src)]
         return [input_article(token, item, clean, shown.get(ident, ""), lang, 0, src)]
     if mode == MODE_LIST and has_options(ident):

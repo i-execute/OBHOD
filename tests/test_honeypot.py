@@ -240,6 +240,7 @@ def test_the_agent_never_forwards_a_connection(honey) -> None:
 def test_the_agent_refuses_to_shadow_a_live_service(honey, monkeypatch) -> None:
     port = free_port()
     with Running(honey, [port]):
+        monkeypatch.setattr(honey, "have", lambda name: name == "systemctl")
         monkeypatch.setattr(honey, "write_config", lambda data: None)
         with pytest.raises(honey.HoneyError) as caught:
             honey.install({"ports": str(port), "log": honey.LOG_PATH})

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import logging
 from typing import Any
 
-from . import ftscreens, fwguard, i18n, traffic
+from . import ftscreens, fwguard, i18n, network_input, portguard, traffic
 from .freeturn import (
     BACKENDS,
+    EGRESS_MODES,
     DEFAULT_LISTEN_PORT,
     METHODS,
     TRANSPORTS,
@@ -28,11 +31,17 @@ from .freeturn import (
     valid_host,
     valid_hostport,
     valid_name,
+    verified_proxy_endpoint,
 )
 from .models import ModelError
+from .socks5 import Socks5Config, Socks5Error, probe_socks5
+from .ftnetwork import FtNetworkMixin
 
 
-class FtPanel:
+log = logging.getLogger("obhod.freeturn.panel")
+
+
+class FtPanel(FtNetworkMixin):
     def __init__(self, bot: Any, control: FtControl | None = None) -> None:
         self.bot = bot
         self.control = control or FtControl()
@@ -56,12 +65,17 @@ class FtPanel:
         self.page = 0
         self.traffic_error = ""
         self.pending = ""
+        self.network_draft: Socks5Config | None = None
+        self.network_edit = ""
+        self.network_deadline = 0.0
+        self.network_pending = False
 
     def tr(self) -> i18n.Translator:
         return i18n.translator(getattr(self.bot.state, "language", i18n.DEFAULT_LANGUAGE))
 
     def save(self) -> None:
-        self.state.config = FtConfig.from_dict(self.draft.to_dict())
+        if not self.state.installed:
+            self.state.config = FtConfig.from_dict(self.draft.to_dict())
         self.bot.state.freeturn = self.state
         self.bot.save()
 
@@ -85,6 +99,9 @@ class FtPanel:
     def view(self, notice: str = "", error: str = "") -> ftscreens.FtView:
         xr_panel = getattr(self.bot, "xray", None)
         xr_core = getattr(xr_panel, "core", None) or getattr(self.bot.state, "last_probe", None) or {}
+        runtime = getattr(self.bot, "proxy_health_runtime", None)
+        read_health = getattr(runtime, "ft_snapshot", None)
+        network_health = read_health() if getattr(self.bot, "freeturn", None) is self and callable(read_health) else None
         return ftscreens.FtView(
             state=self.state,
             draft=self.draft,
@@ -108,6 +125,7 @@ class FtPanel:
             pages=pages_of(len(self.clients)),
             traffic_error=self.traffic_error,
             xray_installed=bool(xr_core.get("installed")),
+            network_health=network_health,
         )
 
     async def render(self, chat_id: int, msg_id: int, rich: Any) -> None:
@@ -124,7 +142,10 @@ class FtPanel:
         t = self.tr()
         if i18n.has_key(key, t.language):
             return t(key)
-        return error.message
+        configs = [self.state.config.socks5, self.draft.socks5]
+        if self.network_draft is not None:
+            configs.append(self.network_draft)
+        return network_input.redact_proxy_secrets(error.message, configs)
 
     def note(self, action: str, outcome: str, detail: str = "") -> None:
         try:
@@ -140,18 +161,29 @@ class FtPanel:
         arg3 = parts[4] if len(parts) > 4 else ""
         self.error = ""
         if head in {"", "home"}:
+            self.clear_network_draft()
             await self.render(chat_id, msg_id, ftscreens.home(self.view()))
             return
         if head == "check":
             await self.check(chat_id, msg_id)
             return
         if head == "plan":
+            self.clear_network_draft()
             await self.render(chat_id, msg_id, ftscreens.plan_screen(self.view()))
             return
         if head == "cyc":
+            if arg1 == "egress":
+                await self.network_action(chat_id, msg_id)
+                return
             self.cycle(arg1)
             self.save()
             await self.render(chat_id, msg_id, ftscreens.plan_screen(self.view()))
+            return
+        if head == "net":
+            await self.network_action(chat_id, msg_id, arg1, arg2)
+            return
+        if head == "socks5":
+            await self.network_action(chat_id, msg_id)
             return
         if head == "apply":
             await self.apply(chat_id, msg_id)
@@ -253,6 +285,10 @@ class FtPanel:
             if self.draft.mode == "tcp" and self.draft.backend == "new":
                 self.draft.backend = "external"
             return
+        if field == "egress":
+            self.draft.egress = _next(EGRESS_MODES, self.draft.egress)
+            self.draft.socks5.enabled = self.draft.egress == "proxy"
+            return
         if field == "transport":
             self.draft.transport = _next(TRANSPORTS, self.draft.transport)
             self.state.config.transport = self.draft.transport
@@ -271,6 +307,41 @@ class FtPanel:
             self.draft.version = _next(VERSION_CHOICES, self.draft.version)
             return
         raise ModelError("unknown plan field: %s" % field[:24])
+
+    def merge_remote_proxy(self, state: FtState, local: Socks5Config | None = None) -> FtState:
+        saved = copy.deepcopy(local if local is not None else self.draft.socks5)
+        remote = state.config.socks5
+        remote_proxy = state.config.egress == "proxy"
+        host_matches = network_input.safe_host(remote.host) == network_input.safe_host(saved.host) and remote.port == saved.port
+        status = state.egress_status or {}
+        remote_auth = status.get("auth")
+        auth_matches = type(remote_auth) is bool and remote_auth == bool(saved.username and saved.password)
+        effective = saved.effective_mode
+        if effective == "proxy" and remote_proxy and verified_proxy_endpoint(status, saved) and isinstance(remote.udp_supported, bool):
+            saved.udp_supported = remote.udp_supported
+        if state.installed:
+            mode = status.get("mode")
+            if effective == "direct":
+                mismatch = bool(remote_proxy or saved.enabled and (mode != "direct" or status.get("ready") is not True or status.get("ipv4_only") is not True))
+            elif effective == "off":
+                mismatch = mode != "blocked"
+            else:
+                mismatch = bool(mode != "blocked" and (not remote_proxy or not host_matches or not auth_matches or not verified_proxy_endpoint(status, saved)))
+            if mismatch and mode != "blocked":
+                state.egress_status = {"mode": "mismatch", "ready": False}
+        state.config.egress = "proxy" if saved.enabled else "direct"
+        state.config.socks5 = saved
+        return state
+
+    async def ensure_network_consistency(self) -> None:
+        if not self.state.installed or self.state.egress_status.get("mode") != "mismatch":
+            return
+        try:
+            await self.control.block_egress()
+            self.state.egress_status = {"mode": "blocked", "ready": False}
+        except Exception as exc:
+            self.note("network", "failed", "mismatch")
+            log.warning("FreeTurn network guard recovery failed: %s", type(exc).__name__)
 
     def guard_proto(self) -> str:
         return "udp"
@@ -315,21 +386,35 @@ class FtPanel:
                 ),
             )
             return
+        keep = portguard.guard_protected_ports(self.bot.state)
+        if port in keep:
+            await self.render(chat_id, msg_id, ftscreens.fw_screen(self.view(error=t("FT_CODE_PORT_PROTECTED"))))
+            return
         await self.busy(chat_id, msg_id, t("FT_FW_BUSY"))
         cidrs = ""
         if action == "vk":
             try:
-                found, reason = await asyncio.to_thread(fwguard.vk_cidrs)
-            except fwguard.GuardError as exc:
-                await self.render(chat_id, msg_id, ftscreens.fw_screen(self.view(error=t("FT_FW_NO_RANGES", reason=exc.message))))
+                found, reason = await asyncio.wait_for(asyncio.to_thread(fwguard.vk_cidrs), 40.0)
+            except (fwguard.GuardError, OSError, asyncio.TimeoutError) as exc:
+                await self.render(chat_id, msg_id, ftscreens.fw_screen(self.view(error=t("FT_FW_NO_RANGES", reason=exc.message if isinstance(exc, fwguard.GuardError) else "unreachable"))))
                 return
-            if not found:
+            if not found or reason:
                 self.note("fw", "failed", reason or "no_prefixes")
                 await self.render(chat_id, msg_id, ftscreens.fw_screen(self.view(error=t("FT_FW_NO_RANGES", reason=reason or "no_prefixes"))))
                 return
-            cidrs = fwguard.join_cidrs(found)
+            try:
+                cidrs = fwguard.join_cidrs(found)
+            except fwguard.GuardError as exc:
+                await self.render(chat_id, msg_id, ftscreens.fw_screen(self.view(error=t("FT_FW_NO_RANGES", reason=exc.message))))
+                return
+        keep = portguard.guard_protected_ports(self.bot.state)
+        if port != self.guard_port() or port in keep:
+            await self.render(chat_id, msg_id, ftscreens.fw_screen(self.view(error=t("FT_CODE_PORT_PROTECTED"))))
+            return
         try:
-            result = await self.control.firewall(action, port, cidrs, proto=proto)
+            result = await self.control.firewall(action, port, cidrs, proto=proto, keep=portguard.join(keep))
+            if result.mode != action or result.port != port:
+                raise FtError("firewall state was not confirmed", "fw_unsupported")
         except FtError as exc:
             self.note("fw", "failed", exc.code)
             await self.render(chat_id, msg_id, ftscreens.fw_screen(self.view(error=self.describe(exc))))
@@ -348,14 +433,23 @@ class FtPanel:
         t = self.tr()
         await self.busy(chat_id, msg_id, t("FT_BUSY_CHECK"))
         try:
-            state = await self.control.probe()
+            state = await self.control.probe(self.draft.socks5) if isinstance(self.control, FtControl) else await self.control.probe()
         except FtError as exc:
+            if self.state.installed:
+                self.state.listening = False
+                self.state.listen_ports = []
+                self.state.egress_status = {"mode": "mismatch", "ready": False}
+                if self.state.config.egress == "proxy":
+                    await self.ensure_network_consistency()
+                self._persist_network()
             self.note("probe", "failed", exc.code)
             await self.render(chat_id, msg_id, ftscreens.home(self.view(error=self.describe(exc))))
             return
         saved_links = dict(self.state.links)
         saved_transport = self.draft.transport if self.draft.transport in TRANSPORTS else "auto"
-        self.state = state
+        saved_socks5 = copy.deepcopy(self.draft.socks5)
+        self.state = self.merge_remote_proxy(state, saved_socks5)
+        await self.ensure_network_consistency()
         self.state.config.transport = saved_transport
         draft = FtConfig.from_dict(state.config.to_dict())
         draft.transport = saved_transport
@@ -363,6 +457,7 @@ class FtPanel:
             draft.listen_port = self.draft.listen_port if self.draft.listen_port != DEFAULT_LISTEN_PORT else random_listen_port()
         draft.version = self.draft.version if self.draft.version in (*VERSION_CHOICES, "local") else "latest"
         self.draft = draft
+        self.state.config.version = draft.version
         if self.state.links:
             self.state.links = {
                 name: self._finish_link(val) or rewrite_link_transport(val, saved_transport)
@@ -382,22 +477,37 @@ class FtPanel:
 
     async def apply(self, chat_id: int, msg_id: int) -> None:
         t = self.tr()
+        candidate = copy.deepcopy(self.draft)
         try:
-            self.draft.check()
+            candidate.check()
         except FtError as exc:
             await self.render(chat_id, msg_id, ftscreens.plan_screen(self.view(error=self.describe(exc))))
             return
+        udp_warning = False
+        if candidate.effective_egress == "off":
+            await self.render(chat_id, msg_id, ftscreens.plan_screen(self.view(error=t("FT_NETWORK_APPLY_FAILED"))))
+            return
+        if candidate.effective_egress == "proxy":
+            socks = copy.deepcopy(candidate.socks5)
+            socks.enabled = True
+            try:
+                socks.udp_supported = await probe_socks5(socks, udp_associate=True, timeout=5.0)
+            except Socks5Error:
+                await self.render(chat_id, msg_id, ftscreens.plan_screen(self.view(error=t("FT_SOCKS_TEST_FAILED"))))
+                return
+            candidate.socks5 = socks
+            udp_warning = socks.udp_supported is False
         await self.busy(chat_id, msg_id, t("FT_BUSY_APPLY"))
         key_rotated = bool(self.key_once)
         try:
-            state = await self.control.apply(self.draft, obf_key=self.key_once)
+            state = await self.control.apply(candidate, obf_key=self.key_once)
             self.key_once = ""
         except FtError as exc:
             self.note("apply", "failed", exc.code)
-            msg = self.describe(exc)
+            msg = t("FT_NETWORK_APPLY_FAILED") if candidate.egress == "proxy" else self.describe(exc)
             if exc.code == "internal" and "systemd" in msg.lower():
                 msg = msg + "  -  " + t("FT_HINT_METHOD")
-            if exc.code in {"needs_root", "no_systemd"}:
+            if candidate.egress != "proxy" and exc.code in {"needs_root", "no_systemd"}:
                 msg = self.describe(exc) + "  -  " + t("FT_HINT_METHOD")
             await self.render(chat_id, msg_id, ftscreens.plan_screen(self.view(error=msg)))
             return
@@ -412,12 +522,15 @@ class FtPanel:
             or str(prev_cfg.obf_profile or "") != str(self.draft.obf_profile or "")
             or str(prev_cfg.backend or "") != str(self.draft.backend or "")
         )
+        state.config.egress = candidate.egress
+        state.config.socks5 = copy.deepcopy(candidate.socks5)
         self.state = state
         self.state.config.transport = saved_transport
         applied_draft = FtConfig.from_dict(state.config.to_dict())
         applied_draft.transport = saved_transport
         applied_draft.version = self.draft.version if self.draft.version in (*VERSION_CHOICES, "local") else "latest"
         self.draft = applied_draft
+        self.state.config.version = applied_draft.version
         if self.state.links:
             self.state.links = {
                 name: self._finish_link(val) or rewrite_link_transport(val, saved_transport)
@@ -434,11 +547,13 @@ class FtPanel:
         self.save()
         await self.sync_ddos()
         self.note("apply", "ok", "port=%d" % int(self.draft.listen_port))
-        await self.render(chat_id, msg_id, ftscreens.home(self.view(notice=t("FT_NOTICE_APPLIED"))))
+        notice = t("FT_SOCKS_UDP_BLOCKED") if udp_warning else t("FT_NOTICE_APPLIED")
+        await self.render(chat_id, msg_id, ftscreens.home(self.view(notice=notice)))
 
     async def simple(self, chat_id: int, msg_id: int, action: str) -> None:
         t = self.tr()
         await self.busy(chat_id, msg_id, t("FT_BUSY_ACTION"))
+        observation_error = ""
         try:
             if action == "stop":
                 await self.control.stop()
@@ -450,27 +565,38 @@ class FtPanel:
                 await self.control.restart()
                 notice = t("FT_NOTICE_RESTARTED")
                 try:
-                    self.state = await self.control.probe()
+                    saved_socks5 = copy.deepcopy(self.draft.socks5)
+                    observed = await self.control.probe(saved_socks5) if isinstance(self.control, FtControl) else await self.control.probe()
+                    self.state = self.merge_remote_proxy(observed, saved_socks5)
+                    await self.ensure_network_consistency()
                     self.state.config.transport = self.draft.transport
                     self.draft = FtConfig.from_dict(self.state.config.to_dict())
                 except FtError:
                     self.state.running = True
                     self.state.listening = False
                     self.state.listen_ports = []
+                    self.state.egress_status = {"mode": "mismatch", "ready": False}
+                    if self.state.config.egress == "proxy":
+                        await self.ensure_network_consistency()
+                    observation_error = t("FT_NETWORK_APPLY_FAILED")
         except FtError as exc:
             self.note(action, "failed", exc.code)
             await self.render(chat_id, msg_id, ftscreens.home(self.view(error=self.describe(exc))))
             return
         self.save()
         await self.sync_ddos()
-        self.note(action, "ok")
-        await self.render(chat_id, msg_id, ftscreens.home(self.view(notice=notice)))
+        self.note(action, "failed" if observation_error else "ok", "route-unverified" if observation_error else "")
+        await self.render(chat_id, msg_id, ftscreens.home(self.view(notice="" if observation_error else notice, error=observation_error)))
 
     async def read_logs(self, chat_id: int, msg_id: int) -> None:
         t = self.tr()
         await self.busy(chat_id, msg_id, t("FT_BUSY_ACTION"))
         try:
-            self.logs = await self.control.logs(tail=int(self.bot.state.log_tail))
+            lines = await self.control.logs(tail=int(self.bot.state.log_tail))
+            configs = [self.state.config.socks5, self.draft.socks5]
+            if self.network_draft is not None:
+                configs.append(self.network_draft)
+            self.logs = [network_input.redact_proxy_secrets(line, configs) for line in lines]
         except FtError as exc:
             await self.render(chat_id, msg_id, ftscreens.home(self.view(error=self.describe(exc))))
             return
@@ -662,6 +788,9 @@ class FtPanel:
             self.note("uninstall", "failed", exc.code)
             await self.render(chat_id, msg_id, ftscreens.home(self.view(error=self.describe(exc))))
             return
+        self.clear_network_draft()
+        self.draft.egress = "direct"
+        self.draft.socks5 = Socks5Config()
         self.state = FtState(config=self.draft, configured=False, installed=False, running=False)
         self.clients = []
         self.share = None
@@ -708,6 +837,9 @@ class FtPanel:
             self.save()
 
     async def apply_input(self, chat_id: int, ident: str, ctx: str, value: str) -> None:
+        if ident in network_input.FREETURN_FIELDS:
+            await self.apply_network_input(chat_id, ident, ctx, value)
+            return
         text = (value or "").strip()
         t = self.tr()
         if ident == "ft_port":
@@ -747,6 +879,9 @@ class FtPanel:
             raise ModelError("unknown freeturn field: %s" % str(ident)[:24])
         self.save()
         await self.send(chat_id, ftscreens.plan_screen(self.view(notice=t("FT_NOTICE_CHECKED"))))
+
+    async def _socks5_probe(self, config: Socks5Config, **kwargs: Any) -> Any:
+        return await probe_socks5(config, **kwargs)
 
     def set_core(self, name: str) -> bool:
         if name not in {"xray", "freeturn"}:

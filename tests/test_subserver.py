@@ -48,6 +48,7 @@ def server(tmp_path: Path):
     }
     path = tmp_path / "subscriptions.json"
     path.write_text(json.dumps(registry), encoding="utf-8")
+    path.chmod(0o600)
     port = free_port()
     env = dict(os.environ, OBHOD_SUB_REGISTRY=str(path), OBHOD_SUB_PORT=str(port))
     proc = subprocess.Popen([sys.executable, str(SERVER)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -172,8 +173,8 @@ def test_the_real_client_is_read_behind_a_proxy() -> None:
 
     headers = {"X-Forwarded-For": "203.0.113.7", "CF-Connecting-IP": "198.51.100.9"}
     assert sub_server.proxy_client_ip("127.0.0.1", headers) == "203.0.113.7"
-    assert sub_server.proxy_client_ip("::1", {"CF-Connecting-IP": "198.51.100.9"}) == "198.51.100.9"
-    assert sub_server.proxy_client_ip("100.101.2.3", headers) == "203.0.113.7"
+    assert sub_server.proxy_client_ip("::1", {"CF-Connecting-IP": "198.51.100.9"}) == "::1"
+    assert sub_server.proxy_client_ip("100.101.2.3", headers) == "100.101.2.3"
 
 
 def test_a_remote_peer_cannot_choose_its_address() -> None:

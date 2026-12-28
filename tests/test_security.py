@@ -64,6 +64,7 @@ def live(tmp_path: Path):
     }
     path = tmp_path / "subscriptions.json"
     path.write_text(json.dumps(registry), encoding="utf-8")
+    path.chmod(0o600)
     port = free_port()
     env = dict(os.environ, OBHOD_SUB_REGISTRY=str(path), OBHOD_SUB_PORT=str(port), OBHOD_SUB_RATE="10")
     proc = subprocess.Popen([sys.executable, str(SERVER)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -162,6 +163,7 @@ def test_flood_is_rate_limited(live) -> None:
 def test_slow_client_cannot_hold_a_thread(tmp_path: Path) -> None:
     path = tmp_path / "subscriptions.json"
     path.write_text(json.dumps({"entries": {}}), encoding="utf-8")
+    path.chmod(0o600)
     port = free_port()
     env = dict(os.environ, OBHOD_SUB_REGISTRY=str(path), OBHOD_SUB_PORT=str(port))
     proc = subprocess.Popen([sys.executable, str(SERVER)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -307,6 +309,7 @@ def test_settings_never_keep_a_credential(tmp_path: Path) -> None:
         }
     }
     path.write_text(json.dumps(payload), encoding="utf-8")
+    path.chmod(0o600)
     ssh = Store(path).load().ssh
     assert ssh.port == 22
     for name in ("host", "user", "password", "key", "passphrase", "sudo_password", "fingerprint", "auth", "mode"):
@@ -424,25 +427,25 @@ def test_fail2ban_ignore_list_is_passed_as_one_argument() -> None:
 def test_bootstrap_rejects_path_traversal_and_shell_metacharacters() -> None:
     from BOT.bootstrap import BootstrapError, BootstrapPlan
 
-    plan = BootstrapPlan(token="123:abc", api_id=1, admin_id=0, install_dir="/opt/obhod;rm -rf /")
+    plan = BootstrapPlan(token="123:abc", api_id=1, api_hash="a" * 32, admin_id=0, install_dir="/opt/obhod;rm -rf /")
     with pytest.raises(BootstrapError):
         plan.validate()
-    plan = BootstrapPlan(token="123:abc", api_id=1, admin_id=0, state_dir="../../etc")
+    plan = BootstrapPlan(token="123:abc", api_id=1, api_hash="a" * 32, admin_id=0, state_dir="../../etc")
     with pytest.raises(BootstrapError):
         plan.validate()
-    plan = BootstrapPlan(token="123:abc\nOBHODUNIT", api_id=1, admin_id=0)
+    plan = BootstrapPlan(token="123:abc\nOBHODUNIT", api_id=1, api_hash="a" * 32, admin_id=0)
     with pytest.raises(BootstrapError):
         plan.validate()
     plan = BootstrapPlan(token="123:abc", api_id=1, admin_id=0, api_hash="x\nOBHODENV\nrm -rf /")
     with pytest.raises(BootstrapError):
         plan.validate()
-    BootstrapPlan(token="123:abc", api_id=1, admin_id=7).validate()
+    BootstrapPlan(token="123:abc", api_id=1, api_hash="a" * 32, admin_id=7).validate()
 
 
 def test_bootstrap_script_quotes_the_directories() -> None:
     from BOT.bootstrap import BootstrapPlan, install_script
 
-    plan = BootstrapPlan(token="123:abc", api_id=1, admin_id=7)
+    plan = BootstrapPlan(token="123:abc", api_id=1, api_hash="a" * 32, admin_id=7)
     script = install_script(plan, "deps")
     assert "ROOT=/opt/obhod" in script
     assert "STATE=/var/lib/obhod" in script
@@ -528,6 +531,7 @@ def test_the_ui_has_no_credential_fields(tmp_path: Path) -> None:
 def test_a_state_file_cannot_add_a_credential(tmp_path: Path) -> None:
     path = tmp_path / "state.json"
     path.write_text(json.dumps({"ssh": {"host": "203.0.113.10", "password": "pw", "port": 2222}}), encoding="utf-8")
+    path.chmod(0o600)
     ssh = Store(path).load().ssh
     assert ssh.port == 2222
     assert "password" not in ssh.to_dict()
@@ -539,7 +543,7 @@ def test_the_installer_has_no_remote_host() -> None:
 
     with pytest.raises(TypeError):
         BootstrapPlan(host="203.0.113.10", token="123:abc", api_id=1, admin_id=7)
-    plan = BootstrapPlan(token="123:abc", api_id=1, api_hash="x", admin_id=7)
+    plan = BootstrapPlan(token="123:abc", api_id=1, api_hash="a" * 32, admin_id=7)
     plan.validate()
     with pytest.raises(BootstrapError):
         plan.install_dir = "/opt/../etc"

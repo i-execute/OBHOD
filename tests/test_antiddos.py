@@ -28,7 +28,7 @@ def test_the_table_is_syntactically_shaped() -> None:
 def test_every_counter_rule_is_counted() -> None:
     body = antiddos.nft_table(antiddos.Policy())
     assert body.count("counter") >= 8
-    assert "ip saddr @" + antiddos.SET_SYN + " counter drop" in body
+    assert "ip saddr . tcp dport @" + antiddos.SET_SYN + " counter drop" in body
 
 
 def test_the_policy_never_lets_a_bad_number_through() -> None:
@@ -68,12 +68,9 @@ def test_a_newline_in_the_port_field_breaks_nothing() -> None:
     assert "evil" not in antiddos.nft_table(policy)
 
 
-def test_the_sysctl_file_is_sane() -> None:
-    text = antiddos.sysctl_text(antiddos.Policy())
-    assert "net.ipv4.tcp_syncookies = 1" in text
-    assert "net.ipv4.tcp_max_syn_backlog = 8192" in text
-    assert "net.core.somaxconn = 4096" in text
-    assert all(" = " in line for line in text.strip().splitlines())
+def test_guard_does_not_preview_global_sysctl_mutations() -> None:
+    assert antiddos.sysctl_values(antiddos.Policy()) == {}
+    assert antiddos.sysctl_text(antiddos.Policy()) == ""
 
 
 def test_the_policy_survives_a_state_round_trip(tmp_path: Path) -> None:
@@ -98,7 +95,8 @@ def test_a_broken_state_value_does_not_crash(tmp_path: Path) -> None:
 
 
 def test_a_calm_box_is_ok() -> None:
-    assert status(pps=100, conntrack=10, conntrack_max=1000, table=True).level() == "ok"
+    assert status(pps=100, conntrack=10, conntrack_max=1000, table=True, live_rkn_consistency="matched").level() == "ok"
+    assert status(pps=100, conntrack=10, conntrack_max=1000, table=True).level() == "warn"
 
 
 def test_a_missing_table_is_bad() -> None:
@@ -234,12 +232,12 @@ def test_turn_scan_allow_entries_are_rendered_only_for_a_live_freeturn_port_and_
     assert "5.143.224.2" in table
     assert "5.143.224.0/24" in table
     assert "85.217.140.0/24" not in table
-    assert "ip saddr @turn_allow_v4 udp dport { 56123 } accept" in table
+    assert "ip saddr @turn_allow_v4 udp dport @freeturn_ports accept" in table
     assert "ip saddr @turn_allow_v4 accept" not in table
     assert "ip saddr @rkn_allow_v4 accept" not in table
     blocked_peer = antiddos.Policy(turn_allow=["5.143.224.2"], freeturn_ports=[56123], manual_bans=["5.143.224.2"]).normalise()
     blocked_table = antiddos.nft_table(blocked_peer, rkn_v4=[], rkn_v6=[])
-    assert blocked_table.index("ip saddr @manual_ban_v4 counter drop") < blocked_table.index("ip saddr @turn_allow_v4 udp dport { 56123 } accept")
+    assert blocked_table.index("ip saddr @manual_ban_v4 counter drop") < blocked_table.index("ip saddr @turn_allow_v4 udp dport @freeturn_ports accept")
 
 
 def test_modat_is_rejected_from_every_rkn_exemption_form() -> None:
@@ -262,8 +260,10 @@ def test_live_random_freeturn_port_is_excluded_from_udp_detector() -> None:
     state = FtState(installed=True, running=True, listening=True, listen_ports=[port], config=FtConfig(listen_port=port))
     policy = antiddos.Policy(ports=[443, port], freeturn_ports=state.active_listen_ports()).normalise()
     table = antiddos.nft_table(policy, rkn_v4=[], rkn_v6=[])
-    assert "udp dport != { %d } ip saddr @udp_flood counter drop" % port in table
-    assert "udp dport { 443 } update @udp_flood" in table
+    assert "set freeturn_ports { type inet_service; elements = { %d }; }" % port in table
+    assert "set udp_detector_ports { type inet_service; elements = { 443 }; }" in table
+    assert "udp dport @udp_detector_ports ip saddr . udp dport @udp_flood counter drop" in table
+    assert "udp dport @udp_detector_ports update @udp_meter" in table
 
 
 def test_exposure_hint_names_the_worst_thing_first() -> None:

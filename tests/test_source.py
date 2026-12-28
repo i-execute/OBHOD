@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import io
 import pathlib
+import re
 import tokenize
 import unicodedata
 
@@ -77,7 +78,7 @@ def test_no_emoji_or_long_dashes() -> None:
     assert offenders == []
 
 
-STRINGS_FILE = ROOT / "BOT" / "strings.py"
+STRINGS_FILES = {ROOT / "BOT" / "strings.py", *(ROOT / "BOT" / "catalogs").glob("*.py")}
 
 
 def test_text_is_non_ascii_only_in_the_catalog() -> None:
@@ -92,7 +93,7 @@ def test_text_is_non_ascii_only_in_the_catalog() -> None:
                     continue
                 if char in ALLOWED_PUNCT:
                     continue
-                if path == STRINGS_FILE:
+                if path in STRINGS_FILES:
                     continue
                 offenders.append(f"{path.relative_to(ROOT)}:{number}: {hex(code)} {unicodedata.name(char, '?')}")
     assert offenders == []
@@ -100,20 +101,21 @@ def test_text_is_non_ascii_only_in_the_catalog() -> None:
 
 def test_catalog_holds_cyrillic_and_cjk_only() -> None:
     offenders: list[str] = []
-    for number, line in enumerate(STRINGS_FILE.read_text(encoding="utf-8").splitlines(), start=1):
-        for char in line:
-            code = ord(char)
-            if code < 128 or char in ALLOWED_PUNCT:
-                continue
-            if 0x0400 <= code <= 0x04FF:
-                continue
-            if 0x4E00 <= code <= 0x9FFF:
-                continue
-            if 0x3000 <= code <= 0x303F:
-                continue
-            if 0xFF00 <= code <= 0xFFEF:
-                continue
-            offenders.append(f"{number}: {hex(code)} {unicodedata.name(char, '?')}")
+    for path in sorted(STRINGS_FILES):
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            for char in line:
+                code = ord(char)
+                if code < 128 or char in ALLOWED_PUNCT:
+                    continue
+                if 0x0400 <= code <= 0x04FF:
+                    continue
+                if 0x4E00 <= code <= 0x9FFF:
+                    continue
+                if 0x3000 <= code <= 0x303F:
+                    continue
+                if 0xFF00 <= code <= 0xFFEF:
+                    continue
+                offenders.append(f"{path.relative_to(ROOT)}:{number}: {hex(code)} {unicodedata.name(char, '?')}")
     assert offenders == []
 
 
@@ -134,8 +136,9 @@ def test_no_todo_markers() -> None:
         if not path.is_file():
             continue
         text = path.read_text(encoding="utf-8")
+        without_templates = "\n".join(re.sub(r"-X{6,}(?=[\\\"\'\s)]|$)", "-template", line) if "mktemp" in line else line for line in text.splitlines())
         for marker in markers:
-            if marker in text:
+            if marker in (without_templates if marker == "X" * 3 else text):
                 offenders.append(f"{path.relative_to(ROOT)}: {marker}")
     assert offenders == []
 
@@ -157,7 +160,7 @@ def test_raise_messages_are_english() -> None:
     assert offenders == []
 
 
-FREE_TURN_FILES = {"freeturn.py", "freeturn_agent.py", "ftpanel.py", "ftscreens.py", "traffic.py", "commands.py", "app.py", "test_commands.py", "test_home_inline_and_autoprotection.py"}
+FREE_TURN_FILES = {"freeturn.py", "freeturn_agent.py", "ftpanel.py", "ftscreens.py", "traffic.py", "commands.py", "app.py", "test_commands.py", "test_home_inline_and_autoprotection.py", "test_freeturn_tproxy.py"}
 FREE_TURN_PREFIXES = ("FT_", "FLD_FT_", "FLH_FT_", "CORE_", "NAV_FREETURN")
 
 
@@ -170,7 +173,7 @@ def test_no_non_post_quantum_names() -> None:
         if path.name in FREE_TURN_FILES:
             continue
         text = path.read_text(encoding="utf-8")
-        if path.name == "strings.py":
+        if path in STRINGS_FILES:
             for number, line in enumerate(text.splitlines(), 1):
                 stripped = line.strip()
                 if stripped.startswith(FREE_TURN_PREFIXES):

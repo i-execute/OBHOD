@@ -34,9 +34,10 @@ def test_individual_source_cache_survives_partial_failure_and_disable(tmp_path: 
         return ["37.9.14.0/24"]
 
     monkeypatch.setattr(antiddos, "_download_source_lines", partial)
-    v4, _, ok, errors = antiddos.fetch_rkn_subnets(cache_path=cache)
-    assert ok == 1 and len(errors) == 1 and "(cached)" in errors[0]
-    assert "5.143.224.0/24" in v4 and "37.9.14.0/24" in v4 and "37.9.13.0/24" not in v4
+    previous = cache.read_bytes()
+    with pytest.raises(antiddos.DDoSerror, match="existing protection retained"):
+        antiddos.fetch_rkn_subnets(cache_path=cache)
+    assert cache.read_bytes() == previous
     v4, _, _, errors = antiddos.fetch_rkn_subnets(cache_path=cache, disabled_sources=[sources[0][1]])
     assert not errors and v4 == ["37.9.14.0/24"]
     with pytest.raises(antiddos.DDoSerror):
@@ -50,16 +51,39 @@ def test_exception_validation_and_clear_are_transmitted() -> None:
     assert "--rkn_exceptions=37.9.13.54 tcp 443;::1 udp 53" in guard.ddos_argv("install", policy)
     assert "--manual_bans=" in guard.ddos_argv("install", antiddos.Policy())
     table = antiddos.nft_table(policy, rkn_v4=["37.9.13.0/24"], rkn_v6=[])
-    assert "ip saddr 37.9.13.54 tcp dport 443 return" in table
-    assert "jump rkn_check" in table
+    assert "ip saddr 37.9.13.54 tcp dport 443 accept" in table
+    assert table.index("ip saddr 37.9.13.54 tcp dport 443 accept") < table.index("ip saddr @rkn_v4 counter drop")
+    assert "jump rkn_check" not in table
 
 
 def test_agent_timer_validates_and_is_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     m = agent()
     flags = {"dir": str(tmp_path), "systemctl": "/bin/true", "mode": "calendar", "value": "18:30,06:00,06:00"}
-    (tmp_path / "obhod-rkn-update.service").write_text("[Service]\nType=oneshot\nExecStart=/bin/true\n")
+    (tmp_path / "obhod-rkn-update.service").write_text("[Unit]\nDescription=OBHOD RKN source update\n[Service]\nExecStart=/opt/obhod/venv/bin/python -m BOT.rkn_update --scheduled\n")
     calls: list[list[str]] = []
-    monkeypatch.setattr(m, "run", lambda argv, timeout=60: (calls.append(argv) or (0, "", "")))
+    actual = {"active": False, "enabled": False}
+    def run(argv, timeout=60):
+        calls.append(argv)
+        op = argv[1]
+        if op == "is-active":
+            return (0, "active", "") if actual["active"] else (3, "inactive", "")
+        if op == "is-enabled":
+            return (0, "enabled", "") if actual["enabled"] else (1, "disabled" if (tmp_path / "obhod-rkn-update.timer").exists() else "not-found", "")
+        if op == "enable":
+            actual["enabled"] = True
+            if "--now" in argv:
+                actual["active"] = True
+        if op == "disable":
+            actual["enabled"] = False
+            if "--now" in argv:
+                actual["active"] = False
+        if op == "restart":
+            actual["active"] = True
+        if op == "stop":
+            actual["active"] = False
+        return 0, "", ""
+    monkeypatch.setattr(m, "run", run)
+    assert m.schedule_status(flags)["absent"]
     result = m.schedule_set(flags)
     assert result["active"] and result["value"] == "06:00,18:30"
     body = (tmp_path / "obhod-rkn-update.timer").read_text()
@@ -71,6 +95,23 @@ def test_agent_timer_validates_and_is_idempotent(tmp_path: Path, monkeypatch: py
     with pytest.raises(m.DDosError):
         m.schedule_set(flags)
     assert (tmp_path / "obhod-rkn-update.timer").read_text() == body
+    config = tmp_path / "rkn_schedule.json"
+    old = config.read_bytes()
+    write = m.write_atomic
+    def failed(path, data, *args):
+        if str(path) == str(config) and '"value": "24"' in data:
+            raise OSError("disk failure")
+        return write(path, data, *args)
+    monkeypatch.setattr(m, "write_atomic", failed)
+    with pytest.raises(OSError):
+        m.schedule_set({**flags, "mode": "hours", "value": "24"})
+    assert config.read_bytes() == old
+    assert (tmp_path / "obhod-rkn-update.timer").read_text() == body
+    assert actual["active"] and actual["enabled"]
+    assert m.schedule_set({**flags, "mode": "off"})["confirmed"]
+    assert not actual["active"] and not actual["enabled"]
+    assert not m.schedule_status(flags)["absent"]
+
 
 
 def test_logs_are_bounded_and_selector_is_not_injectable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -107,10 +148,11 @@ def test_timer_update_uses_cached_sources_and_refuses_stale_policy(tmp_path: Pat
     calls = []
     def call(args, **kwargs):
         calls.append((args, kwargs))
-        if args[-1] == "status":
-            data = {"installed": True, "enabled": True, "table": True, "policy": antiddos.Policy().to_dict(), "policy_sha256": "a" * 64}
-            return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True, "data": data}).encode())
-        return SimpleNamespace(returncode=0, stdout=b'{"ok":true}')
+        data = {"installed": True, "enabled": True, "table": True, "table_inspection": "present", "rkn_enabled": True,
+                "saved_policy_consistency": "matched", "live_rate_consistency": "matched", "live_rkn_consistency": "matched", "policy": antiddos.Policy().to_dict(), "policy_sha256": "a" * 64}
+        if args[-1] != "status":
+            data.update(rkn_v4_count=1, rkn_v6_count=0)
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"ok": True, "data": data}).encode())
     monkeypatch.setattr(rkn_update.subprocess, "run", call)
     assert rkn_update.main() == 0
     assert "--rkn_zhex=-" in calls[1][0] and "--expected_policy_sha=" + "a" * 64 in calls[1][0]
@@ -585,7 +627,7 @@ def test_disable_refuses_to_report_success_when_table_might_remain(tmp_path: Pat
     monkeypatch.setattr(m, "run", lambda argv, timeout=60: (1, "", "permission denied"))
     with pytest.raises(m.DDosError) as error:
         m.disable(flags)
-    assert error.value.code == "backup_failed"
+    assert error.value.code == "snapshot_failed"
     monkeypatch.setattr(m, "run", lambda argv, timeout=60: ((1, "", "No such file") if argv[1] == "delete" else (0, "table ip unrelated\n", "")))
     assert m.disable(flags) == {"disabled": True}
     monkeypatch.setattr(m, "run", lambda argv, timeout=60: ((1, "", "denied") if argv[1] == "delete" else (0, "table inet obhod_ddos\n", "")))
@@ -734,7 +776,7 @@ def test_live_journal_stream_terminates_process_and_validates_selector(tmp_path:
 
     script = tmp_path / "journalctl"
     pidfile = tmp_path / "pid"
-    event = json.dumps({"MESSAGE": "OBHOD-RKN-v4: SRC=5.143.224.2 DPT=443"})
+    event = json.dumps({"_TRANSPORT": "kernel", "MESSAGE": "OBHOD-RKN-v4: SRC=5.143.224.2 DPT=443"})
     script.write_text("#!/usr/bin/env python3\nimport os,time\nopen(%r,'w').write(str(os.getpid()))\nprint(%r, flush=True)\ntime.sleep(60)\n" % (str(pidfile), event))
     script.chmod(0o755)
     monkeypatch.setattr(rkn_live.shutil, "which", lambda name: str(script))
@@ -1625,7 +1667,7 @@ def test_sets_update_restores_saved_file_after_write_error(tmp_path: Path, monke
             raise m.DDosError("fs", "error after rename", "fs")
         return result
     monkeypatch.setattr(m, "write_atomic", fail_once)
-    monkeypatch.setattr(m, "nft_checkpoint", lambda *args: "table inet obhod_ddos { set rkn_v4 { } }")
+    monkeypatch.setattr(m, "nft_checkpoint", lambda *args: "table inet obhod_ddos { chain obhod_ddos_v2 { } set rkn_v4 { } }")
     monkeypatch.setattr(m, "persist_firewall_backup", lambda *args: str(tmp_path / "backup.nft"))
     monkeypatch.setattr(m, "run", lambda argv, timeout=60: ((0, "", "") if argv[1:2] == ["-c"] else pytest.fail("must not load rules")))
     with pytest.raises(m.DDosError) as exc:
@@ -1713,8 +1755,8 @@ def test_pending_policy_transaction_is_warning_even_without_installed_rules() ->
 
 def test_purge_removes_policy_recovery_journal() -> None:
     script = (ROOT / "Storage" / "obhod_install.sh").read_text()
-    purge = script[script.index('say "stopping systemd services"'):]
-    assert "/etc/obhod/.policy-transaction.json" in purge
+    purge = script.split("\ncmd_nuke() {\n", 1)[1].split("\nis_caller_process() {\n", 1)[0]
+    assert any(line.strip().startswith("rm -f ") and "/etc/obhod/.policy-transaction.json" in line for line in purge.splitlines())
 
 
 def test_policy_comparison_ignores_source_configuration_and_order_only() -> None:
@@ -1778,7 +1820,7 @@ def test_rkn_sync_rejects_stale_policy_before_touching_cache(tmp_path: Path, mon
         assert exc.value.code == "stale_policy" and cache.read_text() == "old cache"
     monkeypatch.setattr(m, "status", lambda flags: {})
     result = m.rkn_sync({**flags, "rkn_zhex": encoded, "expected_policy_sha": m.policy_digest(policy)})
-    assert result["notice"] == "rkn lists synced" and "5.143.224.0/24" in cache.read_text()
+    assert result["notice"] == "rkn source cache staged; firewall unchanged" and "5.143.224.0/24" in cache.read_text()
 
 
 @pytest.mark.parametrize("kind", ["missing", "mismatch", "pending", "unknown", "bad_digest", "different"])

@@ -11,7 +11,7 @@ from BOT import i18n, xscreens
 from BOT.panel import PanelError, XrayPanel, host_port, parse_port, state_report
 from BOT.ui import code
 from BOT.scan import ScanResult
-from BOT.xray import FINGERPRINTS, SUB_SEGMENT_LEN, XrayState, config_json, new_inbound
+from BOT.xray import DEFAULT_NETWORK, FINGERPRINTS, SUB_SEGMENT_LEN, XrayState, config_json, new_inbound
 from BOT.xrayrpc import XrayError as RpcError
 from tests.fakes import FakeControl, FakeGuard, make_bot, make_inbound
 
@@ -56,6 +56,13 @@ def mock_fresh_public_reality_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 def select_test_target(item: XrayPanel) -> None:
     item.picked_dest = "93.184.216.34:443"
     item.picked_sni = "example.com"
+
+
+def test_new_inbound_flows_default_to_xhttp(tmp_path: Path) -> None:
+    item, _bot = panel(tmp_path)
+    assert item.wiz_network == DEFAULT_NETWORK
+    run(item.route(1, 0, "xr:custom"))
+    assert item.draft["network"] == DEFAULT_NETWORK
 
 
 def test_next_port_skips_used(tmp_path: Path) -> None:
@@ -292,23 +299,6 @@ def test_show_links_and_subscription(tmp_path: Path) -> None:
     assert item.sub_rows()[0][1] == path
 
 
-def test_serverless_subscription_row_is_translated_in_all_languages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from BOT import serverless
-
-    item, bot = panel(tmp_path)
-    item.tgcloud_token = "app123456:" + "A" * 32
-    monkeypatch.setattr(serverless, "validate_subscription", lambda token, url, expected: list(expected))
-    bot.state.xray.add(make_inbound("reality", "raw", 443))
-    bot.state.xray.sub_address = "203.0.113.10"
-    bot.state.xray.tgcloud_app_id = "123456"
-    for language in i18n.LANGUAGES:
-        bot.state.language = language
-        rows = item.sub_rows()
-        assert len(rows) == 2
-        assert rows[1][0] == i18n.t("TGCLOUD_SUB", language)
-        assert rows[1][2].endswith(rows[1][1])
-
-
 def test_subs_apply_pushes_registry(tmp_path: Path) -> None:
     item, bot = panel(tmp_path)
     inbound = new_inbound("vless", 443, "raw", "reality")
@@ -494,7 +484,7 @@ def test_xray_subscription_tag_persists_and_only_changes_header(tmp_path: Path) 
     assert "OBHOD_TAG=Frankfurt-1" in bot.cfg.env_path.read_text(encoding="utf-8")
     registry = bot.state.xray.sub_registry("203.0.113.10", [], title=item.subscription_title())
     entry = next(iter(registry["entries"].values()))
-    assert entry["title"] == "OBHOD Frankfurt-1"
+    assert entry["title"] == "[PROXY OFF] OBHOD Frankfurt-1"
     assert entry["links"] == [original_link]
 
 
@@ -958,7 +948,8 @@ def test_the_tunnel_check_reports_the_funnel(tmp_path: Path) -> None:
     run(item.tunnel_action(1, 0, "status"))
     html = bot.rendered[-1].to_html()
     assert "obhod.tail1234.ts.net" in html
-    assert i18n.t("DOM_READY") in html
+    assert i18n.t("DOM_LISTENER_UNVERIFIED") in html
+    assert i18n.t("DOM_READY") not in html
 
 
 def test_tailscale_address_is_persisted_separately_from_public_subscription_ip(tmp_path: Path) -> None:
@@ -1054,6 +1045,60 @@ def test_the_tailscale_key_is_stored_privately_and_never_in_the_state(tmp_path: 
         item.set_field("xr_tunnel_key", "-", "ssh-rsa AAAAB3NzaC1yc2E")
 
 
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo", "world-readable"])
+def test_unsafe_tunnel_key_files_are_never_loaded_or_replaced(tmp_path: Path, kind: str) -> None:
+    import os
+
+    item, bot = panel(tmp_path)
+    path = item.key_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = "".join(("ts", "key-auth-", "a" * 32))
+    replacement = "".join(("ts", "key-auth-", "b" * 32))
+    target = tmp_path / "untouched-secret"
+    target.write_text(key, encoding="utf-8")
+    target.chmod(0o600)
+    if kind == "symlink":
+        path.symlink_to(target)
+    elif kind == "hardlink":
+        os.link(target, path)
+    elif kind == "fifo":
+        os.mkfifo(path, 0o600)
+    else:
+        path.write_text(key, encoding="utf-8")
+        path.chmod(0o644)
+    item.tunnel_key = key
+    bot.tunnel_key = key
+    assert item.load_tunnel_key() == ""
+    with pytest.raises(PanelError):
+        item.set_field("xr_tunnel_key", "-", replacement)
+    with pytest.raises(PanelError):
+        item.set_field("xr_tunnel_key", "-", "")
+    assert item.tunnel_key == bot.tunnel_key == key
+    assert target.read_text(encoding="utf-8") == key
+    assert path.exists()
+
+
+def test_failed_atomic_tunnel_key_update_preserves_previous_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    item, bot = panel(tmp_path)
+    first = "".join(("ts", "key-auth-", "a" * 32))
+    second = "".join(("ts", "key-auth-", "b" * 32))
+    item.set_field("xr_tunnel_key", "-", first)
+    path = item.key_path()
+
+    def fail(*args, **kwargs):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(PanelError):
+        item.set_field("xr_tunnel_key", "-", second)
+    assert item.tunnel_key == bot.tunnel_key == item.load_tunnel_key() == first
+    assert path.read_text(encoding="utf-8") == first
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert not list(path.parent.glob(".tunnel.key.*"))
+
 def test_the_tunnel_up_needs_a_key_before_it_runs(tmp_path: Path) -> None:
     from BOT import i18n
 
@@ -1106,11 +1151,10 @@ def test_the_key_arrives_through_the_inline_button_and_never_through_a_message(t
     assert key not in entry["title"]
     assert entry["description"] == i18n.t("INL_SAVE_DESC", bot.state.language)
     body = entry["input_message_content"]["message_text"]
-    assert body == inline.MARKER
+    assert inline.proxy_marker_id(body) == entry["id"]
     assert key not in body
-    _, kind, index, payload = inline.consume_pending()
-    value = inline.value_from_payload(token, kind, index, payload, bot.state.language)
-    assert value == key
+    assert inline.consume_proxy_result(entry["id"], "%s %s" % (token, key)) == (token, key)
+    assert inline.consume_proxy_result(entry["id"]) is None
 
 
 def test_only_stable_fingerprints_can_be_selected_for_new_profiles(tmp_path: Path) -> None:
@@ -1126,42 +1170,35 @@ def test_only_stable_fingerprints_can_be_selected_for_new_profiles(tmp_path: Pat
             item.set_field("xr_fingerprint", str(inbound.id), name)
 
 
-def test_serverless_link_is_hidden_and_error_is_visible_when_external_check_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from BOT import serverless
 
+@pytest.mark.parametrize("language", i18n.LANGUAGES)
+def test_tailscale_only_provider_is_translated_and_verifies(tmp_path: Path, monkeypatch, language) -> None:
     item, bot = panel(tmp_path)
+    bot.state.language = language
     bot.state.xray.add(make_inbound("reality", "raw", 443))
     bot.state.xray.sub_address = "203.0.113.10"
-    bot.state.xray.tgcloud_app_id = "123456"
-    item.tgcloud_token = "app123456:" + "A" * 32
+    bot.state.xray.tunnel_host = "obhod.tail1234.ts.net"
+    bot.state.xray.tunnel_enabled = True
+    bot.state.xray.sub_enabled = True
     checks = []
 
-    def invalid(token: str, url: str, expected: list[str]) -> list[str]:
-        checks.append(url)
-        raise serverless.ServerlessError("stale or incomplete remote content")
+    def verify(url, links, title=""):
+        checks.append((url, list(links), title))
+        return list(links)
 
-    monkeypatch.setattr(serverless, "validate_subscription", invalid)
+    monkeypatch.setattr("BOT.panel.subs.validate_public_subscription", verify)
     rows = item.sub_rows()
-    assert checks and len(checks) == 1
-    assert not any(row[0] == i18n.t("TGCLOUD_SUB", "en") for row in rows)
-    assert rows[-1][0] == "__TGCLOUD_VERIFY_ERROR__"
+    assert len(rows) == 1
+    assert rows[0][0] == i18n.t("XR_SUBS_ALL", language)
+    assert rows[0][2].startswith("https://obhod.tail1234.ts.net/")
+    assert rows[0][2].endswith(rows[0][1])
+    good, errors = asyncio.run(item.check_public_subscriptions())
+    assert good == ["Tailscale"]
+    assert errors == []
+    assert len(checks) == 1
+    assert checks[0][0] == rows[0][2]
+    assert checks[0][1] == item.sub_bundle().links
+    assert checks[0][2] == item.sub_bundle().title
     html = xscreens.subs_screen(item.view(), rows).to_html()
-    assert i18n.t("TGCLOUD_VERIFY_FAILED", "en") in html
-    assert "app123456.tgcloud.ai/" not in html
-
-
-def test_serverless_external_validation_runs_for_each_screen_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from BOT import serverless
-
-    item, bot = panel(tmp_path)
-    bot.state.xray.add(make_inbound("reality", "raw", 443))
-    bot.state.xray.sub_address = "203.0.113.10"
-    bot.state.xray.tgcloud_app_id = "123456"
-    item.tgcloud_token = "app123456:" + "A" * 32
-    checks = []
-    monkeypatch.setattr(serverless, "validate_subscription", lambda token, url, links: checks.append(url) or list(links))
-
-    first = item.sub_rows()
-    second = item.sub_rows()
-    assert len(checks) == 2
-    assert first[1][2] == second[1][2]
+    for obsolete in ("tgcloud.ai", "xr_tgcloud_key", "serverless", "BotFather"):
+        assert obsolete not in html

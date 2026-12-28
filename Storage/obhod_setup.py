@@ -10,6 +10,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -31,12 +32,12 @@ INLINE_WARN_TEXT = "THE BOT IS ALIVE AND WILL BE CONFIGURED, BUT ENABLE INLINE M
 
 
 def probe_bot_inline(token: str, timeout: float = 5.0) -> tuple[bool, bool | None, str]:
-    tok = str(token or "").strip()
-    if not tok or ":" not in tok or "dry-run-sample" in tok:
+    tok = str(token or "")
+    if tok != tok.strip() or not TOKEN_RE.fullmatch(tok) or not 1 <= int(tok.split(":", 1)[0]) < 2**52 or "dry-run-sample" in tok:
         return False, None, ""
     url = "https://api.telegram.org/bot%s/getMe" % tok
-    req = urllib.request.Request(url, headers={"User-Agent": "obhod-setup/2"})
     try:
+        req = urllib.request.Request(url, headers={"User-Agent": "obhod-setup/2"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read(32768).decode("utf-8", "replace"))
     except Exception:
@@ -54,7 +55,10 @@ ESC_TIMEOUT = 0.15
 SEQ_TIMEOUT = 0.25
 CRLF_TIMEOUT = 0.015
 SECRET_ENV = ("BOT_TOKEN", "API_HASH")
-TOKEN_RE = re.compile(r"^[0-9]{5,}:[A-Za-z0-9_-]{30,}$")
+CREDENTIAL_NAMES = ("BOT_TOKEN", "API_ID", "API_HASH", "ADMIN_ID")
+INSTALL_OVERRIDES = dict(zip(CREDENTIAL_NAMES, ("OBHOD_INSTALL_TOKEN", "OBHOD_INSTALL_API_ID", "OBHOD_INSTALL_API_HASH", "OBHOD_INSTALL_ADMIN_ID")))
+MAX_ENV_BYTES = 1048576
+TOKEN_RE = re.compile(r"^[0-9]{5,16}:[A-Za-z0-9_-]{30,180}$")
 HASH_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 ANSI_RE = re.compile("\033\\[[0-?]*[ -/]*[@-~]")
 SGR_PART_RE = re.compile("(\033\\[[0-9;?]*m)")
@@ -63,6 +67,45 @@ CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 def glyph(code: str) -> str:
     return chr(int(code, 16))
+
+
+
+def managed_xray_services(directory: Path) -> list[str]:
+    names = []
+    for path in [directory / "xray.service", *sorted(directory.glob("obhod-xray-*.service"))]:
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            info = path.stat()
+            if path.resolve() != path or info.st_uid not in (0, os.getuid()) or info.st_nlink != 1 or info.st_mode & 0o022 or info.st_size > 65536:
+                continue
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            continue
+        rows = set(lines)
+        executables = [row.lstrip() for row in lines if re.match(r"^\s*Exec[A-Za-z]*\s*=", row)]
+        if path.name == "xray.service":
+            required = {
+                "Description=Xray Service",
+                "Documentation=https://github.com/XTLS/Xray-core",
+                "Environment=XRAY_LOCATION_ASSET=/usr/local/share/xray",
+                "Environment=GODEBUG=multipathtcp=0",
+                "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE",
+            }
+            if required <= rows and executables == ["ExecStart=/usr/local/bin/xray run -c /usr/local/etc/xray/config.json"]:
+                names.append(path.name)
+            continue
+        ident = re.fullmatch(r"obhod-xray-([1-9][0-9]*)[.]service", path.name)
+        if not ident:
+            continue
+        number = ident.group(1)
+        directory_name = "/etc/obhod/xray/inbounds/inbound-" + number
+        expected = ["ExecStartPre=/bin/mkdir -p /var/log/obhod/xray/inbound-" + number, "ExecStart=/usr/local/bin/xray run -c " + directory_name + "/config.json"]
+        if ("WorkingDirectory=" + directory_name in rows
+            and executables == expected
+            and any(re.fullmatch(r"Description=OBHOD Xray Inbound #" + number + r"( \([A-Za-z0-9._ -]+\))?", row) for row in rows)):
+            names.append(path.name)
+    return names
 
 
 class g:
@@ -374,11 +417,9 @@ def pad(text: str, limit: int) -> str:
 def mask_secret(name: str, value: str) -> str:
     if not value:
         return "missing"
-    if name == "BOT_TOKEN" and ":" in value:
+    if name == "BOT_TOKEN" and re.match(r"^[0-9]{1,16}:", value):
         return value.split(":", 1)[0] + ":****"
-    if len(value) <= 8:
-        return "****"
-    return value[:4] + "****" + value[-4:]
+    return "****"
 
 
 def write(text: str = "") -> None:
@@ -612,11 +653,6 @@ class KeyReader:
             return False
         self.buf.extend(chunk)
         return True
-
-    def has_buffered(self) -> bool:
-        if self.buf:
-            return True
-        return self._fill(0.0)
 
     def _parse_csi(self) -> str:
         idx = 2
@@ -939,8 +975,9 @@ class Menu:
         if current and current.description:
             lines.append(frame_line("", limit, tone))
             lines.append(frame_rule(limit, tone, dashed=True))
-            desc_line = paint(g.rail, theme.accent) + " " + paint(current.description, theme.muted)
-            lines.append(frame_line(desc_line, limit, tone))
+            for idx, part in enumerate(wrap(current.description, limit - 8)):
+                desc_line = (paint(g.rail, theme.accent) if idx == 0 else " ") + " " + paint(part, theme.muted)
+                lines.append(frame_line(desc_line, limit, tone))
         lines.append(frame_rule(limit, tone, dashed=False))
         if limit < 64:
             footer = keycap(g.up + g.down, "move") + " " + keycap("Space", "pick") + " " + keycap("Enter", "ok") + " " + keycap("Esc", "quit")
@@ -1006,7 +1043,7 @@ class Menu:
                         self.selected = self.index
                         space_used = True
                     elif key == "enter":
-                        if not space_used:
+                        if not space_used and not getattr(self, "require_space", False):
                             self.selected = self.index
                         box.finalize(self._compact_summary(False))
                         return self.selected
@@ -1162,15 +1199,15 @@ class Field:
         return paint(mask_secret(self.name, value) if self.secret else value, theme.text)
 
     def check(self) -> str:
-        if CONTROL_RE.search(self.value) or ANSI_RE.search(self.value) or "=" in self.value:
+        if CONTROL_RE.search(self.value) or ANSI_RE.search(self.value) or any(char in self.value for char in "\n\r\t") or "=" in self.value:
             return "contains a forbidden character"
-        if self.name == "BOT_TOKEN" and not TOKEN_RE.match(self.value):
+        if self.name == "BOT_TOKEN" and (not TOKEN_RE.fullmatch(self.value) or not 1 <= int(self.value.split(":", 1)[0]) < 2**52):
             return "must look like 123456:ABC-DEF"
-        if self.name == "API_ID" and not (self.value.isdigit() and int(self.value) > 0):
+        if self.name == "API_ID" and not (re.fullmatch(r"[0-9]{1,10}", self.value) and 1 <= int(self.value) <= 2147483647):
             return "must be a positive number"
-        if self.name == "API_HASH" and not HASH_RE.match(self.value):
+        if self.name == "API_HASH" and not HASH_RE.fullmatch(self.value):
             return "must be 32 hex characters"
-        if self.name == "ADMIN_ID" and not (self.value.isdigit() and int(self.value) >= 0):
+        if self.name == "ADMIN_ID" and not (re.fullmatch(r"[0-9]{1,16}", self.value) and 0 <= int(self.value) < 2**52):
             return "must be a number"
         if self.name in ("PREFIX", "STATE_DIR", "ENV_FILE") and not self.value.strip().startswith("/"):
             return "must be an absolute path starting with /"
@@ -1431,9 +1468,11 @@ class Setup:
         self.keep_creds = True
         self.purge_all = False
         self.dry_run = False
-        self.credentials = {"BOT_TOKEN": "", "API_ID": "", "API_HASH": "", "ADMIN_ID": ""}
+        self.credentials = dict.fromkeys(CREDENTIAL_NAMES, "")
+        self.credential_sources: dict[str, str] = {}
         self.notes: list[str] = []
         self.started = time.time()
+        self.installer_started = False
         self.limit = width()
 
     def apply_dev_defaults(self, enabled: bool) -> None:
@@ -1442,12 +1481,7 @@ class Setup:
         dev_env = home + "/.obhod/etc/obhod.env"
         dev_state = home + "/.obhod/state"
         if enabled:
-            if self.prefix == DEFAULT_PREFIX:
-                self.prefix = dev_prefix
-            if self.env_file == DEFAULT_ENV:
-                self.env_file = dev_env
-            if self.state_dir == DEFAULT_STATE:
-                self.state_dir = dev_state
+            self.prefix, self.env_file, self.state_dir = dev_prefix, dev_env, dev_state
         else:
             if self.prefix == dev_prefix:
                 self.prefix = DEFAULT_PREFIX
@@ -1467,22 +1501,24 @@ class Setup:
     def probe_xray(self) -> tuple[bool, str]:
         if self.dev:
             return True, "managed in bot (local dev mode)"
-        state = ""
+        units = managed_xray_services(Path("/etc/systemd/system"))
+        active = 0
         if shutil.which("systemctl"):
-            try:
-                res = subprocess.run(
-                    ["systemctl", "is-active", "xray.service"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                state = (res.stdout or "").strip()
-            except (OSError, subprocess.SubprocessError):
-                state = ""
-        if state == "active":
-            return True, "active (/usr/local/bin/xray)"
+            for name in units:
+                try:
+                    res = subprocess.run(
+                        ["systemctl", "is-active", name],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    active += int((res.stdout or "").strip() == "active")
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        if units:
+            return True, "%d/%d daemons active" % (active, len(units))
         if os.path.isfile("/usr/local/bin/xray"):
-            return True, "installed (%s, auto-checked on apply)" % (state or "stopped")
+            return True, "installed (no managed daemons found)"
         return True, "not installed yet (install in bot)"
 
     def probe_freeturn(self) -> tuple[bool, str]:
@@ -1528,7 +1564,7 @@ class Setup:
             except (OSError, subprocess.SubprocessError):
                 pass
         if os.path.isdir("/opt/free-turn-proxy") or os.path.isfile("/etc/systemd/system/free-turn-proxy.service"):
-            return True, "installed (%s%s, auto-healed)" % (state or "stopped", tun)
+            return True, "installed (%s%s)" % (state or "stopped", tun)
         return True, "not installed yet (install in bot)"
 
     def probe_obhod(self) -> tuple[bool, str]:
@@ -1559,10 +1595,11 @@ class Setup:
         _ok_x, x_note = self.probe_xray()
         _ok_f, f_note = self.probe_freeturn()
         o_style = theme.badge_ok if o_note.startswith("active") else (theme.badge_warn if o_note.startswith("installed") else theme.chip)
-        x_style = theme.badge_ok if x_note.startswith("active") else (theme.badge_warn if x_note.startswith("installed") else theme.chip)
+        x_ratio = re.fullmatch(r"([0-9]+)/([0-9]+) daemons active", x_note)
+        x_style = (theme.badge_ok if x_ratio and x_ratio.group(1) == x_ratio.group(2) else theme.badge_warn) if x_ratio else (theme.badge_ok if x_note.startswith("active") else (theme.badge_warn if x_note.startswith("installed") else theme.chip))
         f_style = theme.badge_ok if f_note.startswith("active") else (theme.badge_warn if f_note.startswith("installed") else theme.chip)
         o_short = "active" if o_note.startswith("active") else ("installed" if o_note.startswith("installed") else "new")
-        x_short = "active" if x_note.startswith("active") else ("installed" if x_note.startswith("installed") else "in-bot")
+        x_short = (x_ratio.group(1) + "/" + x_ratio.group(2) + " active") if x_ratio else ("active" if x_note.startswith("active") else ("installed" if x_note.startswith("installed") else "in-bot"))
         f_short = "active" if f_note.startswith("active") else ("installed" if f_note.startswith("installed") else "in-bot")
         return (
             pill("OBHOD: " + o_short, o_style)
@@ -1601,18 +1638,6 @@ class Setup:
         ]
         panel("target server", rows, self.limit, theme.frame)
 
-    def step_bar(self, current: int, total: int, label: str) -> str:
-        dots = []
-        for idx in range(1, total + 1):
-            if idx < current:
-                dots.append(paint(g.fill, theme.good))
-            elif idx == current:
-                dots.append(paint(g.radio_on, theme.accent, theme.bold))
-            else:
-                dots.append(paint(g.ring, theme.subtle))
-        chain = paint(g.h, theme.subtle).join(dots)
-        return chain + "  " + paint("step %d/%d" % (current, total), theme.muted) + paint(" " + g.half + " " + label, theme.accent)
-
     def progress(self, done: int, total: int, label: str) -> str:
         total = max(1, total)
         done = max(0, min(done, total))
@@ -1628,12 +1653,13 @@ class Setup:
             paint("1", theme.accent, theme.bold) + paint(" " + g.half + " ", theme.muted) + paint("Control Center", theme.title),
             [
                 RadioOption("install", "Quick Install / Self-Heal", "One-step install or repair of OBHOD while preserving Xray-core & FreeTurn", tag_install),
-                RadioOption("update", "Quick Update & Repair", "Refresh BOT, remote agents, and Python venv while healing Xray-core & FreeTurn", "fast" if installed else ""),
+                RadioOption("update", "Quick Update & Repair", "Refresh BOT and Python runtime while preserving existing Xray-core & FreeTurn routes", "fast" if installed else ""),
                 RadioOption("status", "Health & Status", "Immediately inspect obhod.service, Xray-core, FreeTurn (ft-wg0), config, and venv"),
                 RadioOption("service", "Service Control", "Restart, start, stop, or read recent journal logs of obhod.service"),
                 RadioOption("custom", "Custom / Advanced Setup", "Configure dry-run preview, ~/.obhod dev mode, custom paths, credentials, or clean rebuild"),
+                RadioOption("credentials", "Change Telegram Credentials", "Change bot token, API settings or owner ID through a transactional setup; keep routing state"),
                 RadioOption("uninstall", "Uninstall OBHOD Only", "Remove obhod.service and /opt/obhod while keeping Xray-core & FreeTurn intact"),
-                RadioOption("nuke", "Full Wipe (Delete Everything)", "Completely remove OBHOD, Xray-core, FreeTurn, configs, keys, state, logs, units, and obhod CLI", "danger"),
+                RadioOption("nuke", "Full Wipe (Owned Resources)", "Remove OBHOD and verified owned VPN services, config, keys and state; unrelated resources remain.", "danger"),
             ],
             subtitle="Use Up/Down arrows to move, Space to mark your choice, and Enter to run.",
             step_note=paint("main menu", theme.muted),
@@ -1645,6 +1671,11 @@ class Setup:
         if picked == "custom":
             self.action = "install"
             self.quick = False
+            return True
+        if picked == "credentials":
+            self.action = "install"
+            self.quick = True
+            self.keep_creds = False
             return True
         self.action = picked
         self.quick = True
@@ -1670,26 +1701,26 @@ class Setup:
         sub = Menu(
             paint("2", theme.accent, theme.bold) + paint(" " + g.half + " ", theme.muted) + paint("Uninstall OBHOD Panel", theme.title),
             [
-                RadioOption("keep", "Remove OBHOD panel only (keep state & keys)", "Delete obhod.service and /opt/obhod; keep obhod.env, state, Xray-core & FreeTurn", "safe"),
-                RadioOption("purge", "Remove OBHOD panel + delete credentials & state", "Also delete obhod.env and /var/lib/obhod (Xray-core & FreeTurn binaries remain)"),
-                RadioOption("cancel", "Cancel", "Exit without changing anything"),
+                RadioOption("cancel", "Cancel", "Exit without changing anything", "safe default"),
+                RadioOption("keep", "Uninstall OBHOD; keep state and keys", "Remove OBHOD only. Preserve obhod.env, state, Xray-core & FreeTurn routes."),
             ],
-            subtitle="Select how OBHOD should be uninstalled.",
+            subtitle="Uninstall keeps credentials and routing state. Use guarded Full Wipe for permanent deletion.",
             step_note=paint("uninstall", theme.muted),
         )
         idx = sub.ask(0)
         if idx < 0 or sub.items[idx].key == "cancel":
             return False
-        self.purge_all = sub.items[idx].key == "purge"
+        self.purge_all = False
         return True
 
     def confirm_nuke(self) -> bool:
         self.limit = width()
         targets = [
-            mark(BAD) + " " + paint("OBHOD panel: obhod.service, /opt/obhod, /opt/obhod-src, /etc/obhod, /var/lib/obhod, /var/log/obhod, /usr/local/bin/obhod", theme.text),
-            mark(BAD) + " " + paint("Xray-core: xray.service, /usr/local/bin/xray, /usr/local/etc/xray, /usr/local/share/xray, /var/log/xray", theme.text),
-            mark(BAD) + " " + paint("FreeTurn: free-turn-proxy, docker container, ft-wg0 tunnel, /opt/free-turn-proxy, sysctl & firewall rules", theme.text),
-            mark(BAD) + " " + paint("Security drop-ins: obhod-honeypot, fail2ban obhod jails, 99-obhod.conf sshd drop-in, /root/.goygram", theme.text),
+            mark(BAD) + " " + paint("OBHOD panel, credentials, state and logs", theme.text),
+            mark(BAD) + " " + paint("Verified owned Xray units and files", theme.text),
+            mark(BAD) + " " + paint("Verified FreeTurn, ft-wg0 and proxy guards", theme.text),
+            mark(BAD) + " " + paint("Owned security rules and service units", theme.text),
+            paint("Unrelated services and firewall rules are preserved.", theme.muted),
         ]
         panel("full system wipe targets", targets, self.limit, theme.bad, pill("DESTRUCTIVE", theme.badge_bad))
         if not has_tty():
@@ -1698,12 +1729,13 @@ class Setup:
             paint("!", theme.bad, theme.bold) + paint(" " + g.half + " ", theme.muted) + paint("Confirm Full Wipe", theme.title),
             [
                 RadioOption("cancel", "Cancel - keep everything untouched", "Abort immediately without deleting any services, keys, or files", "safe default"),
-                RadioOption("wipe", "Yes - wipe OBHOD, Xray-core & FreeTurn completely", "Stop all units and permanently delete every binary, config, key, log, and directory above", "destructive"),
+                RadioOption("wipe", "Yes - wipe owned OBHOD resources", "Stop and permanently delete verified owned services, credentials and state. Unrelated resources stay.", "destructive"),
                 RadioOption("preview", "Preview wipe command only (dry run)", "Show the exact command that would execute without deleting anything", "dry run"),
             ],
-            subtitle="Press Down + Space + Enter to confirm permanent deletion of everything.",
+            subtitle="Select with Space, then confirm with Enter. Cancel is the safe default.",
             step_note=paint("danger", theme.bad),
         )
+        sub.require_space = True
         idx = sub.ask(0)
         if idx < 0 or sub.items[idx].key == "cancel":
             return False
@@ -1778,7 +1810,7 @@ class Setup:
         self.purge_all = bool(picked.get("purge_all", False))
         if picked.get("reinstall", False) or self.purge_all:
             self.action = "reinstall"
-        else:
+        elif self.action != "update":
             self.action = "install"
         if self.purge_all:
             self.keep_creds = False
@@ -1803,17 +1835,24 @@ class Setup:
                     choices=self.python_choices,
                 )
             )
+        if self.dev:
+            self.apply_dev_defaults(True)
+            for field, value in zip(fields[:3], (self.prefix, self.env_file, self.state_dir)):
+                field.value = value
         editor = FieldEditor(
             paint("3", theme.accent, theme.bold) + paint(" " + g.half + " ", theme.muted) + paint("Target Paths & Runtime", theme.title),
             fields,
-            subtitle="Press Enter to accept these paths, or highlight any row and press Space to customize it.",
+            subtitle="DEV always uses $HOME/.obhod; only the Python interpreter can change." if self.dev else "Press Enter to accept these paths, or highlight any row and press Space to customize it.",
             step_note=paint("step 3", theme.muted),
         )
         if not editor.ask():
             return False
-        self.prefix = fields[0].value
-        self.env_file = fields[1].value
-        self.state_dir = fields[2].value
+        if self.dev:
+            self.apply_dev_defaults(True)
+        else:
+            self.prefix = fields[0].value
+            self.env_file = fields[1].value
+            self.state_dir = fields[2].value
         if len(fields) > 3:
             self.python = fields[3].value
         return True
@@ -1841,14 +1880,13 @@ class Setup:
         return True, "%s (%s.%s)" % (binary, version[:-2], version[-2:])
 
     def check_network(self) -> tuple[bool, str]:
-        if self.skip_deps:
-            return True, "skipped (offline option selected)"
+        if self.skip_deps or self.dev or self.dry_run or not has_tty():
+            return True, "skipped (offline preview / local mode)"
         import urllib.request
 
-        probes = (
-            ("github", "https://github.com/"),
-            ("pypi", os.environ.get("PIP_INDEX_URL", "https://pypi.org/simple/").rstrip("/") + "/goygram/"),
-        )
+        probes = [("github", "https://github.com/")]
+        if os.environ.get("PIP_INDEX_URL", "https://pypi.org/simple/").rstrip("/") == "https://pypi.org/simple":
+            probes.append(("pypi", "https://pypi.org/simple/telethon/"))
         good = 0
         started = time.time()
         for name, url in probes:
@@ -1861,7 +1899,7 @@ class Setup:
                 self.notes.append("%s is not reachable: %s" % (name, type(exc).__name__))
         elapsed = time.time() - started
         if good == len(probes):
-            return True, "github and pypi in %.1fs" % elapsed
+            return True, "public package mirrors reachable in %.1fs" % elapsed
         if good:
             return True, "only %d of %d hosts responded, install may be slow" % (good, len(probes))
         return False, "no network access to github or pypi"
@@ -1916,20 +1954,44 @@ class Setup:
 
     def read_env_file(self) -> dict[str, str]:
         values: dict[str, str] = {}
+        path = Path(self.env_file)
         try:
-            text = Path(self.env_file).read_text(encoding="utf-8")
-        except OSError:
+            if not path.is_absolute() or path.resolve(strict=False) != path:
+                return values
+            for parent in path.parents:
+                if not parent.exists():
+                    continue
+                meta = parent.lstat()
+                if not stat.S_ISDIR(meta.st_mode) or meta.st_uid not in (0, os.getuid()) or (meta.st_mode & 0o022 and not meta.st_mode & stat.S_ISVTX):
+                    return values
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022 or info.st_size > MAX_ENV_BYTES:
+                    return values
+                raw = stream.read(MAX_ENV_BYTES + 1)
+            if len(raw) > MAX_ENV_BYTES:
+                return values
+            text = raw.decode("utf-8")
+        except (OSError, UnicodeError, RuntimeError):
             return values
-        for raw in text.splitlines():
-            stripped = raw.strip()
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("export "):
+                stripped = stripped[7:].lstrip()
             if not stripped or stripped.startswith("#") or "=" not in stripped:
                 continue
             name, value = stripped.split("=", 1)
-            values[name.strip()] = value.strip().strip('"').strip("'")
+            name = name.strip()
+            if name in CREDENTIAL_NAMES and name in values:
+                return {}
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            values[name] = value
         return values
 
     def warn_if_inline_disabled(self, token: str) -> None:
-        if self.dry_run:
+        if self.dry_run or self.dev or not has_tty():
             return
         alive, supports, uname = probe_bot_inline(token)
         if alive and supports is False:
@@ -1943,21 +2005,30 @@ class Setup:
 
     def read_credentials(self) -> bool:
         if self.action not in ("install", "reinstall"):
-            saved_tok = self.read_env_file().get("BOT_TOKEN", "")
-            if saved_tok:
-                self.warn_if_inline_disabled(saved_tok)
             return True
         existing = {} if self.purge_all else self.read_env_file()
-        for name in ("BOT_TOKEN", "API_ID", "API_HASH", "ADMIN_ID"):
-            env_val = os.environ.get(name, "") or os.environ.get("OBHOD_" + name.removeprefix("BOT_"), "")
-            self.credentials[name] = existing.get(name, "") or env_val or self.credentials.get(name, "")
+        for name in CREDENTIAL_NAMES:
+            if self.credential_sources.get(name) == "entered":
+                continue
+            override = INSTALL_OVERRIDES[name]
+            if override in os.environ:
+                value, source = os.environ[override], "override"
+            else:
+                env_val = os.environ.get(name, "") or os.environ.get("OBHOD_" + name.removeprefix("BOT_"), "")
+                saved = existing.get(name, "")
+                if saved and Field(name, name, False, saved).check():
+                    saved = ""
+                if saved and self.keep_creds:
+                    value, source = saved, "saved"
+                else:
+                    value, source = (env_val, "environment") if env_val else (saved, "saved")
+            self.credentials[name] = value
+            self.credential_sources[name] = source
         if self.dry_run and not has_tty():
-            self.credentials = {
-                "BOT_TOKEN": self.credentials["BOT_TOKEN"] or ("123456:" + "A" * 30),
-                "API_ID": self.credentials["API_ID"] or "123456",
-                "API_HASH": self.credentials["API_HASH"] or ("0" * 32),
-                "ADMIN_ID": self.credentials["ADMIN_ID"] or "777000",
-            }
+            sample = {"BOT_TOKEN": "123456:" + "A" * 30, "API_ID": "123456", "API_HASH": "0" * 32, "ADMIN_ID": "777000"}
+            for name in CREDENTIAL_NAMES:
+                if not self.credentials[name]:
+                    self.credentials[name] = sample[name]
         fields = [
             Field("BOT_TOKEN", "bot token", True, self.credentials["BOT_TOKEN"], "Token from @BotFather (format 123456:ABC-DEF...)"),
             Field("API_ID", "api_id", False, self.credentials["API_ID"], "Numeric app api_id from my.telegram.org"),
@@ -1965,18 +2036,19 @@ class Setup:
             Field("ADMIN_ID", "admin id", False, self.credentials["ADMIN_ID"], "Numeric Telegram user ID of the bot owner"),
         ]
         all_valid = all(not f.check() and bool(f.value) for f in fields)
-        if self.keep_creds and all_valid:
+        interactive = has_tty()
+        if all_valid and (self.keep_creds or not interactive):
             rows = [
                 mark(OK) + " " + fact("bot token", mask_secret("BOT_TOKEN", self.credentials["BOT_TOKEN"])),
                 mark(OK) + " " + fact("api_id", self.credentials["API_ID"]),
                 mark(OK) + " " + fact("api_hash", mask_secret("API_HASH", self.credentials["API_HASH"])),
                 mark(OK) + " " + fact("admin id", self.credentials["ADMIN_ID"]),
             ]
-            section(5, "Telegram Credentials", rows, theme.good, "reused")
+            section(5, "Telegram Credentials", rows, theme.good, "validated")
             self.warn_if_inline_disabled(self.credentials["BOT_TOKEN"])
             return True
-        if not has_tty() and not all_valid:
-            self.notes.append("interactive terminal is required to enter Telegram credentials")
+        if not interactive:
+            self.notes.append("provide valid credential overrides or use an interactive terminal")
             section(5, "Telegram Credentials", [mark(BAD) + " " + paint("missing valid credentials and no interactive tty", theme.bad)], theme.bad)
             return False
         sub = "Secrets stay masked and never enter shell history. Highlight a row with Up/Down, press Space to type or paste, and Enter when all four are ready."
@@ -1990,44 +2062,27 @@ class Setup:
         if not editor.ask():
             return False
         for field in fields:
+            if field.value != self.credentials[field.name]:
+                self.credential_sources[field.name] = "entered"
             self.credentials[field.name] = field.value
         self.warn_if_inline_disabled(self.credentials["BOT_TOKEN"])
         return True
 
-    def write_env_file(self) -> bool:
-        if self.dry_run or self.action not in ("install", "reinstall"):
-            return True
-        path = Path(self.env_file)
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            keep: list[str] = []
-            if path.is_file() and not self.purge_all:
-                managed = {"BOT_TOKEN", "API_ID", "API_HASH", "ADMIN_ID", "OBHOD_STATE_DIR"}
-                for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-                    stripped = line.strip()
-                    if not stripped or stripped.startswith("#") or "=" not in stripped:
-                        continue
-                    key = stripped.split("=", 1)[0].strip()
-                    if key not in managed:
-                        keep.append(stripped)
-            body = [
-                "BOT_TOKEN=" + self.credentials["BOT_TOKEN"],
-                "API_ID=" + self.credentials["API_ID"],
-                "API_HASH=" + self.credentials["API_HASH"],
-                "ADMIN_ID=" + self.credentials["ADMIN_ID"],
-                "OBHOD_STATE_DIR=" + self.state_dir,
-                *keep,
-            ]
-            tmp = path.with_suffix(".env.tmp")
-            handle = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                stream.write("\n".join(body) + "\n")
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, path)
-        except OSError as exc:
-            self.notes.append("the config %s could not be written: %s" % (path, exc.strerror or exc))
-            return False
-        return True
+    def installer_environment(self) -> dict[str, str]:
+        env = dict(os.environ)
+        for name in CREDENTIAL_NAMES:
+            env.pop(name, None)
+            env.pop("OBHOD_" + name.removeprefix("BOT_"), None)
+            env.pop("OBHOD_" + name, None)
+            env.pop(INSTALL_OVERRIDES[name], None)
+        if self.action in ("install", "reinstall"):
+            for name in CREDENTIAL_NAMES:
+                env[INSTALL_OVERRIDES[name]] = self.credentials[name]
+        env["OBHOD_NO_UI"] = "0" if COLOR else "1"
+        env["OBHOD_STATE_DIR"] = self.state_dir
+        env["OBHOD_CALLER_PID"] = str(os.getpid())
+        env["TERM"] = os.environ.get("TERM", "xterm-256color")
+        return env
 
     def installer_argv(self) -> list[str]:
         installer = Path(__file__).resolve().parent / "obhod_install.sh"
@@ -2070,7 +2125,7 @@ class Setup:
         if self.action in ("install", "update", "reinstall"):
             rows.append(fact("python", self.python))
             rows.append(fact("deps", "skipped" if self.skip_deps else "venv + requirements"))
-            cores_plan = "wiped (--purge-all)" if self.purge_all else "Xray-core & FreeTurn kept + auto-healed"
+            cores_plan = "purge only if no managed routing resources remain" if self.purge_all else "Xray-core & FreeTurn routes preserved"
             rows.append(fact("cores", cores_plan))
         if self.action in ("install", "reinstall"):
             rows.append(fact("token", mask_secret("BOT_TOKEN", self.credentials["BOT_TOKEN"])))
@@ -2108,11 +2163,7 @@ class Setup:
         args = self.installer_argv()
         stream_direct = self.action in ("status", "service")
         started = time.time()
-        env = dict(os.environ)
-        env["OBHOD_NO_UI"] = "0" if COLOR else "1"
-        env["OBHOD_STATE_DIR"] = self.state_dir
-        env["OBHOD_CALLER_PID"] = str(os.getpid())
-        env["TERM"] = os.environ.get("TERM", "xterm-256color")
+        env = self.installer_environment()
         is_remove = self.action in ("uninstall", "nuke")
         if self.action == "nuke":
             step_badge = "!"
@@ -2145,7 +2196,9 @@ class Setup:
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
+                start_new_session=True,
             )
+            self.installer_started = True
         except OSError as exc:
             self.notes.append("the installer did not start: %s" % exc)
             section(3 if is_remove else 7, sec_title, [mark(BAD) + " " + paint("the installer did not start", theme.bad)], theme.bad)
@@ -2211,16 +2264,20 @@ class Setup:
                     _render_live()
                 else:
                     write("  " + clean)
+        except KeyboardInterrupt:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+                process.wait(timeout=45)
+            except ProcessLookupError:
+                pass
+            except subprocess.TimeoutExpired:
+                self.notes.append("installer is still restoring or shutting down; wait before running another operation")
+                return 2
+            return 130
         finally:
             show_cursor()
         reader.join(timeout=1.0)
         code = process.wait()
-        if self.action == "uninstall" and self.purge_all and code == 0:
-            shutil.rmtree(self.state_dir, ignore_errors=True)
-            try:
-                os.remove(self.env_file)
-            except OSError:
-                pass
         elapsed = time.time() - started
         if code != 0:
             rows = [mark(BAD) + " " + paint("exit code %d after %.1fs" % (code, elapsed), theme.bad, theme.bold), ""]
@@ -2250,6 +2307,9 @@ class Setup:
         return 0
 
     def run(self) -> int:
+        if not has_tty() and not any(name in os.environ for name in INSTALL_OVERRIDES.values()) and not self.dry_run:
+            panel("interactive setup required", [paint("Run obhod in a terminal, or use explicit installer credential overrides for automation.", theme.muted)], width(), theme.warn)
+            return 2
         self.banner()
         if not self.ask_action():
             self.finish(130)
@@ -2329,10 +2389,6 @@ class Setup:
             )
             self.finish(0)
             return 0
-        if not self.write_env_file():
-            section(7, "Config", [mark(BAD) + " " + paint("config file could not be written, see notes below", theme.bad)], theme.bad)
-            self.finish(2)
-            return 2
         code = self.run_installer()
         self.finish(code)
         return code
@@ -2355,12 +2411,12 @@ class Setup:
             if self.action == "nuke":
                 rows = [
                     paint(g.check + " Full wipe complete: OBHOD, Xray-core & FreeTurn removed", theme.good, theme.bold),
-                    paint("all units, binaries, configs, state directories, logs, and /usr/local/bin/obhod were deleted", theme.muted),
+                    paint("verified owned resources were removed; unrelated units and rules were preserved", theme.muted),
                 ]
             elif self.action == "uninstall":
                 rows = [
                     paint(g.check + " OBHOD has been removed", theme.good, theme.bold),
-                    paint("state and credentials were " + ("deleted" if self.purge_all else "preserved on disk"), theme.muted),
+                    paint("state and credentials were preserved on disk", theme.muted),
                 ]
             elif self.action in ("status", "service"):
                 rows = [paint(g.check + " operation finished in %.1fs" % elapsed, theme.good, theme.bold)]
@@ -2373,7 +2429,8 @@ class Setup:
             panel("done in %.1fs" % elapsed, rows, self.limit, theme.good)
             return
         if code == 130:
-            panel("cancelled", [paint("setup was cancelled, nothing on the system was modified", theme.warn)], self.limit, theme.warn)
+            message = "installer was interrupted; verify its rollback result before continuing" if self.installer_started else "setup was cancelled, nothing on the system was modified"
+            panel("cancelled", [paint(message, theme.warn)], self.limit, theme.warn)
             return
         rows = [paint(g.cross + " setup stopped before completion", theme.bad, theme.bold)]
         if self.notes:

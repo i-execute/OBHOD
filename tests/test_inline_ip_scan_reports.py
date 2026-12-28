@@ -5,7 +5,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from goygram import GoyGram
+from telethon.tl import functions, types
+from BOT.telegram import TelethonTransport
 
 from BOT import i18n, ipscan
 from BOT.app import Bot
@@ -57,22 +58,28 @@ def test_cymru_lookup_parses_the_same_asn_data_as_the_manual_command(monkeypatch
     }
 
 
-def test_real_goygram_instance_never_triggers_dynamic_method_crash(
+def test_native_telethon_inline_report_uses_serializable_requests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bot = Bot(make_config(tmp_path), control=FakeControl(), guard=FakeGuard())
-    real_app = GoyGram(
+    real_app = TelethonTransport(
         bot_token="123456:" + "A" * 20,
         api_id=12345,
         api_hash="0" * 32,
+        state_dir=tmp_path,
+        session_name="test",
     )
-    mt_captured: list[tuple[str, dict[str, Any]]] = []
+    real_app._auth = True
+    monkeypatch.setattr(real_app.client, "is_connected", lambda: True)
+    mt_captured: list[functions.messages.EditInlineBotMessageRequest] = []
 
-    async def fake_mt_req(act: str, **kw: Any) -> dict[str, Any]:
-        mt_captured.append((act, dict(kw)))
-        return {"_": "boolTrue"}
+    async def fake_request(req: Any) -> bool:
+        assert isinstance(req, functions.messages.EditInlineBotMessageRequest)
+        assert len(bytes(req)) > 80
+        mt_captured.append(req)
+        return True
 
-    monkeypatch.setattr(real_app.core, "mt_req", fake_mt_req)
+    monkeypatch.setattr(real_app, "_inline_request", fake_request)
     bot.app = real_app
     bot.state.language = "ru"
 
@@ -114,19 +121,23 @@ def test_real_goygram_instance_never_triggers_dynamic_method_crash(
         data="ipscan:run:203.0.113.55",
         raw={"raw_update": {"_": "updateInlineBotCallbackQuery", "user_id": 7, "msg_id": mt_msg_id, "data": b"ipscan:run:203.0.113.55"}},
     )
-    run(bot.on_callback(cb_evt))
+    async def dispatch() -> None:
+        await bot.on_callback(cb_evt)
+        await bot.idle()
+
+    try:
+        run(dispatch())
+    finally:
+        real_app._auth = False
+        real_app.client.session.close()
     assert len(mt_captured) == 2
 
-    act1, kw1 = mt_captured[0]
-    assert act1 == "messages.editInlineBotMessage"
-    assert kw1["id"] == mt_msg_id
-    assert kw1["rich_message"]["_"] == "inputRichMessageHTML"
-    assert i18n.t("IPSCAN_SCANNING_TITLE", "ru") in kw1["rich_message"]["html"]
-    assert "reply_markup" not in kw1
-
-    act2, kw2 = mt_captured[1]
-    assert act2 == "messages.editInlineBotMessage"
-    rep_html = kw2["rich_message"]["html"]
+    req1, req2 = mt_captured
+    assert req1.id.id == 1001 and req1.id.owner_id == 7
+    assert isinstance(req1.rich_message, types.InputRichMessageHTML)
+    assert i18n.t("IPSCAN_SCANNING_TITLE", "ru") in req1.rich_message.html
+    assert not req1.reply_markup.rows
+    rep_html = req2.rich_message.html
     checker = Checker()
     checker.feed(rep_html)
     checker.close()
@@ -134,11 +145,12 @@ def test_real_goygram_instance_never_triggers_dynamic_method_crash(
     assert checker.stack == []
     assert "443/TLS" in rep_html
     assert "verdict" not in rep_html.lower()
-    rows = kw2["reply_markup"]["rows"]
-    assert len(rows) == 1 and len(rows[0]["buttons"]) == 1
-    only_btn = rows[0]["buttons"][0]
-    assert only_btn["text"] == i18n.t("IPSCAN_BTN_OTHER", "ru")
-    assert only_btn["type"] == {"_": "inlineButtonTypeSwitchInline", "query": "", "same_peer": True}
+    rows = req2.reply_markup.rows
+    assert len(rows) == 1 and len(rows[0].buttons) == 1
+    only_btn = rows[0].buttons[0]
+    assert only_btn.text == i18n.t("IPSCAN_BTN_OTHER", "ru")
+    assert isinstance(only_btn.type, types.InlineButtonTypeSwitchInline)
+    assert only_btn.type.query == "" and only_btn.type.same_peer is True
 
 
 def test_inline_card_is_rich_with_zero_hosting_info_and_single_start_button(
@@ -225,27 +237,22 @@ def test_no_ip_caching_across_inline_queries_or_changing_server_ip(
     assert rep2["ip"] == "203.0.113.77"
 
 
-def test_hybrid_mt_failure_falls_back_to_bot_api_packed_inline_id(
-    tmp_path: Path,
-) -> None:
+def test_native_inline_edit_accepts_old_inline_id_and_reports_failure(tmp_path: Path) -> None:
     bot = Bot(make_config(tmp_path), control=FakeControl(), guard=FakeGuard())
     app = FakeApp()
-    app.bot = object()
-
-    async def failing_mt_req(method: str, **kw: Any) -> dict[str, Any]:
-        raise RuntimeError("DC_MIGRATE_ERROR")
-
-    setattr(app, "mt_req", failing_mt_req)
     bot.app = app
-
     mt_id = {"_": "inputBotInlineMessageID64", "dc_id": 2, "owner_id": 7, "id": 88, "access_hash": 1234567890123}
     packed = bot.pack_inline_id(mt_id)
     assert bot.unpack_inline_id(packed) == mt_id
+    assert run(bot.edit_inline_rich(packed, ipscan.scanning_screen("8.8.8.8", "ru"))) is True
+    assert len(app.inline_edits) == 1
+    saved = app.inline_edits[0]
+    assert saved["id"].owner_id == 7 and saved["id"].id == 88
+    assert i18n.t("IPSCAN_SCANNING_TITLE", "ru") in saved["rich"].to_html()
 
-    ok = run(bot.edit_inline_rich(mt_id, ipscan.scanning_screen("8.8.8.8", "ru")))
-    assert ok is True
-    assert len(app.bot_calls) == 1
-    meth, payload = app.bot_calls[0]
-    assert meth == "editMessageText"
-    assert payload["inline_message_id"] == packed
-    assert i18n.t("IPSCAN_SCANNING_TITLE", "ru") in payload["rich_message"]["html"]
+    async def failing_edit(*args: Any, **kwargs: Any) -> bool:
+        raise RuntimeError("DC_MIGRATE_ERROR")
+
+    app.edit_inline_rich = failing_edit
+    assert run(bot.edit_inline_rich(mt_id, ipscan.scanning_screen("8.8.8.8", "ru"))) is False
+    assert len(app.inline_edits) == 1

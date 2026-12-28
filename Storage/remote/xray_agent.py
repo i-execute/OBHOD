@@ -1,5 +1,9 @@
 import base64
+import errno
+import fcntl
 import hashlib
+import hmac
+import http.client
 import io
 import ipaddress
 import json
@@ -7,6 +11,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -176,20 +181,49 @@ def read_config():
         return {}
     try:
         with open(CONF, "r", encoding="utf-8") as handle:
-            return json.load(handle)
+            value = json.load(handle)
+            return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
 def listen_ports(config):
     ports = []
+    entries = config.get("inbounds")
+    for inbound in entries if isinstance(entries, list) else []:
+        if not isinstance(inbound, dict):
+            continue
+        port = inbound.get("port")
+        if type(port) is int and 1 <= port <= 65535 and port not in ports:
+            ports.append(port)
+    return ports
+
+
+def exposed_listener_ports(config):
+    ports = []
     for inbound in config.get("inbounds") or []:
         if not isinstance(inbound, dict):
             continue
         port = inbound.get("port")
-        if isinstance(port, int) and port not in ports:
+        if type(port) is not int or not 1 <= port <= 65535:
+            continue
+        listen = str(inbound.get("listen") or "").strip().strip("[]")
+        if listen.startswith(("/", "@")) or listen.lower().rstrip(".") == "localhost":
+            continue
+        try:
+            address = ipaddress.ip_address(listen)
+            if address.is_loopback or (getattr(address, "ipv4_mapped", None) is not None and address.ipv4_mapped.is_loopback):
+                continue
+        except ValueError:
+            pass
+        if port not in ports:
             ports.append(port)
     return ports
+
+
+def added_listener_ports(config, previous):
+    existing = set(exposed_listener_ports(previous))
+    return [port for port in exposed_listener_ports(config) if port not in existing]
 
 
 def port_open(port):
@@ -214,70 +248,83 @@ def pid_file():
     return os.path.join(STATE, "xray.pid")
 
 
-def pid_state():
-    target = pid_file()
-    if not os.path.isfile(target):
-        return "inactive"
+def process_matches(pid, config_path):
+    if pid <= 0:
+        return False
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as handle:
+            if handle.read().rsplit(b")", 1)[-1].lstrip()[:1] == b"Z":
+                return False
+        with open("/proc/%d/cmdline" % pid, "rb") as handle:
+            argv = handle.read().split(b"\0")
+        expected = os.fsencode(config_path)
+        core = os.fsencode(CORE)
+        return core in argv and any(argv[index:index + 2] == [b"-c", expected] for index in range(len(argv)))
+    except (OSError, ValueError):
+        return False
+
+
+def read_pid(target):
     try:
         with open(target, "r", encoding="utf-8") as handle:
-            pid = int(handle.read().strip() or 0)
+            return int(handle.read().strip() or 0)
     except (OSError, ValueError):
-        return "inactive"
-    if pid <= 0:
-        return "inactive"
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return "inactive"
-    return "active"
+        return 0
+
+
+def pid_state():
+    return "active" if process_matches(read_pid(pid_file()), CONF) else "inactive"
 
 
 def write_state(pid):
-    if not os.path.isdir(STATE):
-        os.makedirs(STATE, exist_ok=True)
-    with open(pid_file(), "w", encoding="utf-8") as handle:
-        handle.write(str(pid))
+    write_bytes_atomic(pid_file(), str(pid).encode("utf-8"), 0o600)
+
+
+def stop_pid_file(target, config_path):
+    pid = read_pid(target)
+    for sig, attempts in ((signal.SIGTERM, 30), (signal.SIGKILL, 10)):
+        if not process_matches(pid, config_path):
+            break
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            break
+        for _ in range(attempts):
+            if not process_matches(pid, config_path):
+                break
+            time.sleep(0.1)
+    if process_matches(pid, config_path):
+        raise ScriptError("stop_failed", "the Xray daemon did not stop", "stop")
+    try:
+        os.unlink(target)
+    except FileNotFoundError:
+        pass
+
+
+def systemctl_checked(action, unit="", timeout=60):
+    argv = ["systemctl", action] + ([unit] if unit else [])
+    try:
+        code, text = run(argv, timeout=timeout)
+    except ScriptError as exc:
+        raise ScriptError(exc.code, "systemctl %s failed" % action, "service") from None
+    if code != 0:
+        raise ScriptError("service_failed", "systemctl %s failed" % action, "service")
+    return text
 
 
 def stop_core():
     if has_systemd() and os.path.isfile(UNIT):
-        run(["systemctl", "stop", "xray.service"], timeout=90)
+        systemctl_checked("stop", "xray.service", timeout=90)
         return
-    target = pid_file()
-    if not os.path.isfile(target):
-        return
-    try:
-        with open(target, "r", encoding="utf-8") as handle:
-            pid = int(handle.read().strip() or 0)
-    except (OSError, ValueError):
-        pid = 0
-    if pid > 0:
-        try:
-            os.kill(pid, 15)
-            for _ in range(40):
-                try:
-                    os.kill(pid, 0)
-                except OSError:
-                    break
-                time.sleep(0.25)
-        except OSError:
-            pass
-    try:
-        os.unlink(target)
-    except OSError:
-        pass
+    stop_pid_file(pid_file(), CONF)
 
 
 def start_core():
     if has_systemd():
         write_unit()
-        run(["systemctl", "daemon-reload"], timeout=60)
-        code, text = run(["systemctl", "enable", "xray.service"], timeout=90)
-        if code != 0:
-            note("enable: " + text[:200])
-        code, text = run(["systemctl", "restart", "xray.service"], timeout=120)
-        if code != 0:
-            raise ScriptError("start_failed", "systemctl restart: " + text[:400], "start")
+        systemctl_checked("daemon-reload")
+        systemctl_checked("enable", "xray.service", timeout=90)
+        systemctl_checked("restart", "xray.service", timeout=120)
         return
     if not os.path.isdir(STATE):
         os.makedirs(STATE, exist_ok=True)
@@ -285,7 +332,9 @@ def start_core():
     env = dict(os.environ)
     env["XRAY_LOCATION_ASSET"] = SHARE
     env["GODEBUG"] = GODEBUG
-    with open(log_path, "ab") as log:
+    fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "ab") as log:
         proc = subprocess.Popen(
             [CORE, "run", "-c", CONF],
             stdout=log,
@@ -294,7 +343,16 @@ def start_core():
             start_new_session=True,
             env=env,
         )
-    write_state(proc.pid)
+    try:
+        write_state(proc.pid)
+    except (OSError, ScriptError):
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        raise
     time.sleep(0.8)
     if proc.poll() is not None:
         raise ScriptError("start_failed", "the core exited right after the start", "start")
@@ -568,6 +626,150 @@ def mptcp_warnings(state):
     return out
 
 
+def release_file_identity(path, missing_ok=False):
+    if os.path.realpath(path) != os.path.abspath(path):
+        raise ScriptError("unpack_failed", "a managed core path contains a symbolic link", "unpack")
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+        raise ScriptError("unpack_failed", "a managed core path is not a private owned regular file", "unpack")
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def release_config_paths():
+    return [CONF, *[inb_conf_path(ident) for ident in list_inbound_ids()],
+            path_of("/etc/obhod/freeturn-socks/config.json")]
+
+
+def validate_release_candidate(binary, assets, version):
+    env = dict(os.environ, XRAY_LOCATION_ASSET=assets, GODEBUG=GODEBUG)
+    try:
+        check = subprocess.run([binary, "version"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+        versions = [line.split()[1] for line in check.stdout.decode("utf-8", "replace").splitlines()
+                    if line.startswith("Xray ") and len(line.split()) >= 2]
+        if check.returncode != 0 or not versions or versions[0].lstrip("v") != version.lstrip("v"):
+            raise ScriptError("start_failed", "the staged core version does not match the requested release", "verify")
+        configs = {}
+        for path in release_config_paths():
+            metadata = release_file_identity(path, missing_ok=True)
+            configs[path] = metadata
+            if metadata is None:
+                continue
+            status, _, _ = strict_route_json(path)
+            if status != "valid":
+                raise ScriptError("config_invalid", "an existing managed configuration cannot be validated", "verify")
+            result = subprocess.run([binary, "run", "-test", "-c", path], cwd=os.path.dirname(path), env=env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+            if result.returncode != 0:
+                kind = "FreeTurn" if path.endswith("/freeturn-socks/config.json") else "Xray"
+                raise ScriptError("config_invalid", "the staged core rejected an existing %s configuration; reapply it on the current core first" % kind, "verify")
+        if set(configs) != set(release_config_paths()) or any(release_file_identity(path, missing_ok=True) != identity for path, identity in configs.items()):
+            raise ScriptError("config_invalid", "a managed configuration changed during core validation", "verify")
+        return configs
+    except (OSError, subprocess.SubprocessError):
+        raise ScriptError("start_failed", "the staged core could not be verified", "verify") from None
+
+
+def install_release_archive(archive, version):
+    import contextlib
+
+    targets = {CORE: "xray"}
+    for extra in ("geoip.dat", "geosite.dat"):
+        for folder in (SHARE, os.path.dirname(CORE)):
+            targets[os.path.join(folder, extra)] = extra
+    with contextlib.ExitStack() as stack:
+        bundle = stack.enter_context(zipfile.ZipFile(archive))
+        members = {}
+        for name in bundle.namelist():
+            leaf = name.rstrip("/").split("/")[-1]
+            if leaf in ("xray", "geoip.dat", "geosite.dat") and not name.endswith("/"):
+                if leaf in members:
+                    raise ScriptError("unpack_failed", "the archive has duplicate release members", "unpack")
+                members[leaf] = name
+        if set(members) != {"xray", "geoip.dat", "geosite.dat"}:
+            raise ScriptError("unpack_failed", "the archive lacks required core files", "unpack")
+        originals = {target: release_file_identity(target, missing_ok=True) for target in targets}
+        staging = {}
+        keep_backups = [False]
+        def cleanup_stage(path):
+            if not keep_backups[0]:
+                shutil.rmtree(path, ignore_errors=True)
+
+        for folder in sorted({os.path.dirname(target) for target in targets}):
+            if os.path.realpath(folder) != os.path.abspath(folder):
+                raise ScriptError("unpack_failed", "a managed core directory contains a symbolic link", "unpack")
+            os.makedirs(folder, exist_ok=True)
+            staging[folder] = tempfile.mkdtemp(prefix=".obhod-core-", dir=folder)
+            stack.callback(cleanup_stage, staging[folder])
+        candidates, backups = {}, {}
+        for target, leaf in targets.items():
+            stage = staging[os.path.dirname(target)]
+            candidate = os.path.join(stage, leaf)
+            with bundle.open(members[leaf]) as source, open(candidate, "xb") as handle:
+                shutil.copyfileobj(source, handle, 1 << 20)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(candidate, 0o755 if leaf == "xray" else 0o644)
+            candidates[target] = candidate
+            if originals[target] is not None:
+                backup = candidate + ".previous"
+                shutil.copy2(target, backup, follow_symlinks=False)
+                previous = os.stat(target, follow_symlinks=False)
+                saved = os.stat(backup, follow_symlinks=False)
+                if (previous.st_uid, previous.st_gid) != (saved.st_uid, saved.st_gid):
+                    os.chown(backup, previous.st_uid, previous.st_gid, follow_symlinks=False)
+                with open(backup, "rb") as handle:
+                    os.fsync(handle.fileno())
+                backups[target] = backup
+        configs = validate_release_candidate(candidates[CORE], staging[SHARE], version)
+        if any(release_file_identity(target, missing_ok=True) != identity for target, identity in originals.items()):
+            raise ScriptError("unpack_failed", "a managed core file changed during validation", "unpack")
+        if set(configs) != set(release_config_paths()) or any(release_file_identity(path, missing_ok=True) != identity for path, identity in configs.items()):
+            raise ScriptError("config_invalid", "a managed configuration changed before core publication", "verify")
+        committed = []
+        try:
+            for target in [item for item in targets if item != CORE] + [CORE]:
+                os.replace(candidates[target], target)
+                committed.append(target)
+            for folder in staging:
+                fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            installed = core_version()
+            if installed.lstrip("v") != version.lstrip("v"):
+                raise ScriptError("start_failed", "the installed core version could not be verified", "verify")
+        except (OSError, ScriptError):
+            failed = False
+            for target in reversed(committed):
+                try:
+                    if target in backups:
+                        os.replace(backups[target], target)
+                    else:
+                        os.unlink(target)
+                except OSError:
+                    failed = True
+            for folder in staging:
+                try:
+                    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    failed = True
+            if failed:
+                keep_backups[0] = True
+                raise ScriptError("unpack_failed", "core publication failed and rollback could not be confirmed; private backups retained", "unpack") from None
+            raise
+        return installed
+
+
 def install_core(version, url, sha256, force):
     if not SAFE_VERSION.match(str(version or "")):
         raise ScriptError("bad_arg", "the version tag is malformed", "download")
@@ -612,36 +814,9 @@ def install_core(version, url, sha256, force):
                 )
             note("the digest matches")
         try:
-            with zipfile.ZipFile(archive) as bundle:
-                member = None
-                for name in bundle.namelist():
-                    if name.rstrip("/").split("/")[-1] == "xray":
-                        member = name
-                        break
-                if member is None:
-                    raise ScriptError("unpack_failed", "the archive has no xray binary", "unpack")
-                target_dir = os.path.dirname(CORE)
-                if not os.path.isdir(target_dir):
-                    os.makedirs(target_dir, exist_ok=True)
-                with bundle.open(member) as source, open(CORE, "wb") as handle:
-                    shutil.copyfileobj(source, handle, 1 << 20)
-                for extra in ("geoip.dat", "geosite.dat"):
-                    for name in bundle.namelist():
-                        if name.rstrip("/").split("/")[-1] == extra:
-                            payload = bundle.read(name)
-                            for folder in (SHARE, os.path.dirname(CORE)):
-                                if not os.path.isdir(folder):
-                                    os.makedirs(folder, exist_ok=True)
-                                with open(os.path.join(folder, extra), "wb") as handle:
-                                    handle.write(payload)
-        except zipfile.BadZipFile as exc:
-            raise ScriptError("unpack_failed", "the archive is damaged: %s" % exc, "unpack")
-        except OSError as exc:
-            raise ScriptError("unpack_failed", "the unpack failed: %s" % exc, "unpack")
-    os.chmod(CORE, 0o755)
-    installed = core_version()
-    if not installed:
-        raise ScriptError("start_failed", "the core does not answer version", "verify")
+            installed = install_release_archive(archive, version)
+        except (zipfile.BadZipFile, OSError, ValueError):
+            raise ScriptError("unpack_failed", "the release could not be staged or installed safely", "unpack") from None
     note("the core is installed: " + installed)
     return {"version": installed, "core_path": CORE, "downloaded": True, "sha256": sha256_file(CORE)}
 
@@ -651,11 +826,31 @@ def test_config(payload):
         raise ScriptError("config_missing", "no configuration was supplied", "config")
     if not os.path.isfile(CORE):
         raise ScriptError("not_installed", "the core is not installed", "config")
+    try:
+        body = json.loads(payload.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return False, "the configuration is not json"
+    protected = config_has_socks_password(body)
     with tempfile.TemporaryDirectory() as tmp:
         target = os.path.join(tmp, "config.json")
-        with open(target, "wb") as handle:
+        log = body.get("log") if isinstance(body, dict) else None
+        if isinstance(log, dict):
+            for field in ("access", "error"):
+                value = log.get(field)
+                if isinstance(value, str) and value.lower() != "none":
+                    log[field] = os.path.join(tmp, field + ".log")
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as handle:
             handle.write(payload)
-        code, text = run([CORE, "run", "-test", "-c", target], timeout=60)
+        try:
+            code, text = run([CORE, "run", "-test", "-c", target], timeout=60)
+        except ScriptError as exc:
+            if protected:
+                raise ScriptError(exc.code, "the SOCKS5 configuration check failed", "config") from None
+            raise
+    if protected:
+        text = "Configuration OK." if code == 0 else "the core rejected the SOCKS5 configuration"
     return code == 0, text
 
 
@@ -671,7 +866,12 @@ def write_bytes_atomic(target, payload, mode=0o644):
             os.fsync(fh.fileno())
         os.chmod(tmp, mode)
         os.replace(tmp, target)
-    except OSError:
+        dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
         if os.path.exists(tmp):
             try:
                 os.unlink(tmp)
@@ -786,20 +986,94 @@ def prepare_log_files(config):
         prepared.add(raw_path)
 
 
-def write_config(payload):
+def socks_credentials(config):
+    found = set()
+    if not isinstance(config, dict):
+        return found
+    outbounds = config.get("outbounds")
+    if not isinstance(outbounds, list):
+        return found
+    for outbound in outbounds:
+        if not isinstance(outbound, dict) or outbound.get("protocol") != "socks":
+            continue
+        settings = outbound.get("settings")
+        if not isinstance(settings, dict):
+            continue
+        entries = [settings]
+        servers = settings.get("servers")
+        for server in servers if isinstance(servers, list) else []:
+            if isinstance(server, dict):
+                users = server.get("users")
+                entries.extend(item for item in (users if isinstance(users, list) else []) if isinstance(item, dict))
+        for entry in entries:
+            password = entry.get("pass")
+            if isinstance(password, str) and password:
+                found.add(password)
+    return found
+
+
+def config_has_socks_password(config):
+    return bool(socks_credentials(config))
+
+
+def redact_text(text, secrets):
+    patterns = set()
+    for value in secrets:
+        patterns.update((value, json.dumps(value, ensure_ascii=True)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]))
+    for pattern in sorted(patterns, key=len, reverse=True):
+        if pattern:
+            text = text.replace(pattern, "[redacted]")
+    return text
+
+
+def snapshot_file(target):
+    try:
+        with open(target, "rb") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+
+
+def snapshot_config(payload):
+    if not payload:
+        return {}
+    try:
+        body = json.loads(payload.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def restore_file(target, previous, mode):
+    if previous is None:
+        if os.path.lexists(target):
+            try:
+                os.unlink(target)
+            except FileNotFoundError:
+                pass
+    else:
+        write_bytes_atomic(target, previous, mode)
+
+
+def checked_config(payload):
     if not payload:
         raise ScriptError("config_missing", "no configuration was supplied", "config")
-    try:
-        config = json.loads(payload.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        raise ScriptError("config_invalid", "the configuration is not json", "config") from None
-    if not isinstance(config, dict) or not config.get("inbounds"):
+    config = snapshot_config(payload)
+    if not config.get("inbounds"):
         raise ScriptError("config_invalid", "the configuration has no inbound", "config")
     ok, text = test_config(payload)
     if not ok:
-        raise ScriptError("config_invalid", text[:600] or "the core rejected the configuration", "config")
+        message = "the core rejected the SOCKS5 configuration" if config_has_socks_password(config) else text[:600] or "the core rejected the configuration"
+        raise ScriptError("config_invalid", message, "config")
+    return config
+
+
+def write_config(payload):
+    config = checked_config(payload)
     prepare_log_files(config)
-    backup_config()
+    previous = snapshot_file(CONF)
+    if previous is not None:
+        write_bytes_atomic(CONF + ".bak", previous, 0o600)
     write_bytes_atomic(CONF, payload, 0o600)
     note("the configuration is written")
     return config
@@ -868,50 +1142,15 @@ def inb_daemon_state(ident):
         code, text = run(["systemctl", "is-active", inb_unit_name(ident)], timeout=15)
         token = text.strip().splitlines()[0] if text.strip() else ""
         return token or "inactive"
-    pid_path = inb_pid_path(ident)
-    if not os.path.isfile(pid_path):
-        return "inactive"
-    try:
-        with open(pid_path, "r", encoding="utf-8") as handle:
-            pid = int(handle.read().strip() or 0)
-    except (OSError, ValueError):
-        return "inactive"
-    if pid <= 0:
-        return "inactive"
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return "inactive"
-    return "active"
+    return "active" if process_matches(read_pid(inb_pid_path(ident)), inb_conf_path(ident)) else "inactive"
 
 
 def stop_inbound_daemon(ident):
     unit_file = inb_unit_path(ident)
     if has_systemd() and os.path.isfile(unit_file):
-        run(["systemctl", "stop", inb_unit_name(ident)], timeout=60)
-        run(["systemctl", "disable", inb_unit_name(ident)], timeout=60)
-    pid_path = inb_pid_path(ident)
-    if os.path.isfile(pid_path):
-        try:
-            with open(pid_path, "r", encoding="utf-8") as handle:
-                pid = int(handle.read().strip() or 0)
-        except (OSError, ValueError):
-            pid = 0
-        if pid > 0:
-            try:
-                os.kill(pid, 15)
-                for _ in range(30):
-                    try:
-                        os.kill(pid, 0)
-                    except OSError:
-                        break
-                    time.sleep(0.2)
-            except OSError:
-                pass
-        try:
-            os.unlink(pid_path)
-        except OSError:
-            pass
+        systemctl_checked("stop", inb_unit_name(ident))
+        systemctl_checked("disable", inb_unit_name(ident))
+    stop_pid_file(inb_pid_path(ident), inb_conf_path(ident))
 
 
 def write_inbound_unit(ident, remark=""):
@@ -960,17 +1199,17 @@ def start_inbound_daemon(ident, remark=""):
     os.makedirs(s_dir, mode=0o700, exist_ok=True)
     if has_systemd():
         write_inbound_unit(ident, remark)
-        run(["systemctl", "daemon-reload"], timeout=60)
-        run(["systemctl", "enable", inb_unit_name(ident)], timeout=60)
-        code, text = run(["systemctl", "restart", inb_unit_name(ident)], timeout=90)
-        if code != 0:
-            raise ScriptError("start_failed", "systemctl restart %s: %s" % (inb_unit_name(ident), text[:400]), "start")
+        systemctl_checked("daemon-reload")
+        systemctl_checked("enable", inb_unit_name(ident))
+        systemctl_checked("restart", inb_unit_name(ident), timeout=90)
         return
     log_path = os.path.join(s_dir, "xray.log")
     env = dict(os.environ)
     env["XRAY_LOCATION_ASSET"] = SHARE
     env["GODEBUG"] = GODEBUG
-    with open(log_path, "ab") as log_fh:
+    fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "ab") as log_fh:
         proc = subprocess.Popen(
             [CORE, "run", "-c", inb_conf_path(ident)],
             stdout=log_fh,
@@ -979,7 +1218,16 @@ def start_inbound_daemon(ident, remark=""):
             start_new_session=True,
             env=env,
         )
-    write_bytes_atomic(inb_pid_path(ident), str(proc.pid).encode("utf-8"), 0o600)
+    try:
+        write_bytes_atomic(inb_pid_path(ident), str(proc.pid).encode("utf-8"), 0o600)
+    except (OSError, ScriptError):
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        raise
     time.sleep(0.8)
     if proc.poll() is not None:
         raise ScriptError("start_failed", "the inbound daemon exited right after start", "start")
@@ -989,7 +1237,7 @@ def stop_legacy_monolith():
     if os.path.isfile(UNIT) or os.path.isfile(pid_file()):
         stop_core()
         if has_systemd() and os.path.isfile(UNIT):
-            run(["systemctl", "disable", "xray.service"], timeout=60)
+            systemctl_checked("disable", "xray.service")
 
 
 def read_inbound_config(ident):
@@ -998,12 +1246,279 @@ def read_inbound_config(ident):
         return {}
     try:
         with open(target, "r", encoding="utf-8") as handle:
-            return json.load(handle)
+            value = json.load(handle)
+            return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def state_report():
+def strict_route_json(path):
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError()
+            result[key] = value
+        return result
+
+    def reject_constant(value):
+        raise ValueError()
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as handle:
+            metadata = os.fstat(handle.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 16 * 1024 * 1024:
+                return "invalid", {}, None
+            raw = handle.read(16 * 1024 * 1024 + 1)
+            final = os.fstat(handle.fileno())
+            if len(raw) != metadata.st_size or final.st_mtime_ns != metadata.st_mtime_ns or final.st_ctime_ns != metadata.st_ctime_ns:
+                return "ambiguous", {}, None
+        current = os.stat(path, follow_symlinks=False)
+        if (current.st_dev, current.st_ino, current.st_ctime_ns, current.st_mtime_ns) != (metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns, metadata.st_mtime_ns):
+            return "ambiguous", {}, None
+        parsed = json.loads(raw, object_pairs_hook=pairs, parse_constant=reject_constant)
+        if not isinstance(parsed, dict):
+            return "invalid", {}, None
+        return "valid", parsed, metadata
+    except FileNotFoundError:
+        return "missing", {}, None
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return "invalid", {}, None
+
+
+def route_fingerprint(outbound):
+    settings = outbound.get("settings")
+    if not isinstance(settings, dict) or set(settings) - {"address", "port", "user", "pass"}:
+        return ""
+    if set(outbound) != {"protocol", "settings", "tag"}:
+        return ""
+    host, port = settings.get("address"), settings.get("port")
+    user, password = settings.get("user", ""), settings.get("pass", "")
+    if not isinstance(host, str) or not 1 <= len(host) <= 253 or type(port) is not int or not 1 <= port <= 65535:
+        return ""
+    if not isinstance(user, str) or not isinstance(password, str) or bool(user) != bool(password):
+        return ""
+    try:
+        if any(len(part.encode()) > 255 or any(ord(char) < 32 or ord(char) == 127 for char in part) for part in (user, password)):
+            return ""
+    except UnicodeError:
+        return ""
+    try:
+        address = ipaddress.ip_address(host)
+        if address.is_unspecified or address.is_multicast or "%" in host:
+            return ""
+        host = str(address)
+    except ValueError:
+        if ":" in host or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", host):
+            return ""
+        if any(not label or len(label) > 63 or label.startswith("-") or label.endswith("-") for label in host.split(".")):
+            return ""
+    payload = {"host": host, "port": port, "auth": bool(user)}
+    return sha256_bytes(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode())
+
+
+def inspect_egress_route(tag, port, rules, outbounds, proofs=None):
+    route = {"tag": tag, "port": port, "mode": "ambiguous", "outbound_id": None, "endpoint_fingerprint": ""}
+    targets = {entry["tag"]: entry for entry in outbounds}
+    ipv6_blocked = private_blocked = bittorrent_blocked = udp_blocked = False
+    for rule in rules:
+        selector = rule.get("inboundTag")
+        if selector is not None:
+            if not isinstance(selector, list) or not selector or not all(isinstance(item, str) for item in selector):
+                return route
+            if tag not in selector:
+                continue
+        if rule.get("type", "field") != "field" or "balancerTag" in rule:
+            return route
+        target = targets.get(rule.get("outboundTag"))
+        if target is None:
+            return route
+        kind = target.get("protocol")
+        conditions = set(rule) - {"type", "inboundTag", "outboundTag", "ruleTag"}
+        if kind == "blackhole":
+            if not conditions:
+                route["mode"] = "blocked"
+                return route
+            if conditions == {"ip"} and rule.get("ip") == ["::/0"]:
+                ipv6_blocked = True
+            if conditions == {"ip"} and rule.get("ip") == ["geoip:private"]:
+                private_blocked = True
+            if conditions == {"protocol"} and rule.get("protocol") == ["bittorrent"]:
+                bittorrent_blocked = True
+            if conditions == {"network"} and rule.get("network") == "udp" and selector == [tag]:
+                udp_blocked = True
+            continue
+        if conditions:
+            return route
+        if kind == "freedom":
+            if target["tag"].startswith("obhod-fallback-"):
+                match = re.fullmatch(r"obhod-fallback-([1-9][0-9]{0,5})", target["tag"])
+                settings = target.get("settings")
+                if (not match or int(match[1]) > 100000 or selector != [tag] or outbounds[0].get("protocol") != "blackhole"
+                        or set(target) != {"protocol", "settings", "tag", "streamSettings"}
+                        or not all((ipv6_blocked, private_blocked, bittorrent_blocked)) or not isinstance(settings, dict)
+                        or settings != {"finalRules": [{"action": "block", "ip": ["geoip:private", "::/0"]}, {"action": "allow"}]}
+                        or target.get("streamSettings") != {"sockopt": {"domainStrategy": "ForceIPv4"}}):
+                    return route
+                route.update(mode="direct", outbound_id=int(match[1]), guarded=True)
+                return route
+            route["mode"] = "direct"
+            return route
+        if kind != "socks" or selector != [tag] or outbounds[0].get("protocol") != "blackhole":
+            return route
+        match = re.fullmatch(r"obhod-socks5-([1-9][0-9]{0,5})", target["tag"])
+        fingerprint = route_fingerprint(target)
+        if not match or int(match[1]) > 100000 or not fingerprint or not all((ipv6_blocked, private_blocked, bittorrent_blocked)):
+            return route
+        ident = int(match[1])
+        route.update(mode="proxy", outbound_id=ident, endpoint_fingerprint=fingerprint)
+        if proofs is not None:
+            proof = proofs.get(str(ident))
+            valid = False
+            if proof is not None:
+                settings = target["settings"]
+                host = settings["address"]
+                try:
+                    host = str(ipaddress.ip_address(host))
+                except ValueError:
+                    pass
+                payload = json.dumps([proof["nonce"], ident, tag, port, host, settings["port"], settings.get("user", ""), settings.get("pass", ""), udp_blocked], ensure_ascii=True, separators=(",", ":")).encode("ascii")
+                valid = hmac.compare_digest(sha256_bytes(payload), proof["digest"])
+            route["endpoint_verified"] = valid
+        return route
+    first = outbounds[0].get("protocol")
+    if first in ("freedom", "blackhole"):
+        route["mode"] = "direct" if first == "freedom" else "blocked"
+    return route
+
+
+def classify_egress_config(config, single=False, proofs=None):
+    if not isinstance(config, dict):
+        return "invalid", []
+    entries = client_inbounds(config)
+    outbounds = config.get("outbounds")
+    routing = config.get("routing")
+    if isinstance(routing, dict) and routing.get("script") not in (None, ""):
+        return "ambiguous", []
+    rules = routing.get("rules") if isinstance(routing, dict) else None
+    if entries is None or len(entries) > 4096 or (single and len(entries) != 1) or not isinstance(outbounds, list) or not outbounds or len(outbounds) > 8192 or not isinstance(rules, list) or len(rules) > 32768:
+        return "invalid", []
+    if not all(isinstance(item, dict) and isinstance(item.get("tag"), str) and item["tag"] for item in outbounds):
+        return "invalid", []
+    if len({item["tag"] for item in outbounds}) != len(outbounds) or not all(isinstance(item, dict) for item in rules):
+        return "invalid", []
+    secrets = socks_credentials(config)
+    for outbound in outbounds:
+        if outbound.get("protocol") == "socks" and isinstance(outbound.get("settings"), dict):
+            username = outbound["settings"].get("user")
+            if isinstance(username, str) and username:
+                secrets.add(username)
+    tags, routes = set(), []
+    for entry in entries:
+        tag, port = entry.get("tag"), entry.get("port")
+        if not isinstance(tag, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", tag) or any(secret == tag or (len(secret) >= 8 and secret in tag) for secret in secrets):
+            return "invalid", []
+        if tag in tags or type(port) is not int or not 1 <= port <= 65535:
+            return "invalid", []
+        tags.add(tag)
+        try:
+            route = inspect_egress_route(tag, port, rules, outbounds, proofs)
+            if route["mode"] == "proxy" and routing.get("domainStrategy", "AsIs") != "AsIs":
+                route.update(mode="ambiguous", outbound_id=None, endpoint_fingerprint="")
+                route.pop("endpoint_verified", None)
+            routes.append(route)
+        except (TypeError, ValueError):
+            return "invalid", []
+    proxy_ids = [route["outbound_id"] for route in routes if route["mode"] == "proxy"]
+    if len(set(proxy_ids)) != len(proxy_ids):
+        return "ambiguous", []
+    return "ambiguous" if any(route["mode"] == "ambiguous" for route in routes) else "valid", routes
+
+
+def probe_autostart(unit, unit_path):
+    if not has_systemd() or not os.path.lexists(unit_path):
+        return False
+    try:
+        _, value = run(["systemctl", "is-enabled", unit], timeout=15)
+    except (OSError, ScriptError):
+        return None
+    token = value.strip()
+    if token in {"disabled", "masked", "masked-runtime"}:
+        return False
+    if token in {"enabled", "enabled-runtime", "linked", "linked-runtime", "alias", "indirect", "static", "generated"}:
+        return True
+    return None
+
+
+def process_identity_for_config(pid, config_path):
+    if pid <= 0:
+        return None
+    root = "/proc/%d" % pid
+    with open(root + "/stat", "rb") as handle:
+        fields = handle.read().rsplit(b")", 1)[1].split()
+    if fields[0] == b"Z":
+        return None
+    with open(root + "/cmdline", "rb") as handle:
+        argv = handle.read().split(b"\0")
+    expected = [os.fsencode(CORE), b"run", b"-c", os.fsencode(config_path), b""]
+    if argv != expected or not os.path.samefile(root + "/exe", CORE):
+        return None
+    return int(fields[19])
+
+
+def active_config_matches_process(config_path, unit, pid_path, metadata):
+    def current_pid():
+        if has_systemd():
+            code, value = run(["systemctl", "show", "--property=MainPID", "--value", unit], timeout=15)
+            return int(value.strip()) if code == 0 else 0
+        return read_pid(pid_path)
+
+    try:
+        pid = current_pid()
+        identity = process_identity_for_config(pid, config_path)
+        if identity is None:
+            return False
+        tick = 1 / os.sysconf("SC_CLK_TCK")
+        start = identity * tick
+        boot = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+        if max(metadata.st_mtime_ns, metadata.st_ctime_ns) / 1e9 > boot + start + tick:
+            return False
+        current = os.stat(config_path, follow_symlinks=False)
+        return ((current.st_dev, current.st_ino, current.st_ctime_ns, current.st_mtime_ns)
+                == (metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns, metadata.st_mtime_ns)
+                and current_pid() == pid and process_identity_for_config(pid, config_path) == identity)
+    except (OSError, ValueError, IndexError, ScriptError):
+        return False
+
+
+def egress_service_evidence(config_path, unit, unit_path, pid_path, state, single=False, quarantined=False, proofs=None):
+    try:
+        status = state()
+    except (OSError, ScriptError):
+        status = "unknown"
+    if status not in {"active", "inactive", "absent", "failed", "activating", "deactivating", "reloading"}:
+        status = "unknown"
+    autostart = probe_autostart(unit, unit_path)
+    config_status, parsed, metadata = strict_route_json(config_path)
+    routes = []
+    if config_status == "valid":
+        config_status, routes = classify_egress_config(parsed, single, proofs)
+        if status == "active" and not active_config_matches_process(config_path, unit, pid_path, metadata):
+            config_status = "ambiguous"
+        if status != "active" or config_status != "valid":
+            for route in routes:
+                route.pop("endpoint_verified", None)
+    return {"status": status, "autostart": autostart, "quarantined": quarantined, "config": config_status, "routes": routes}
+
+
+def egress_report(daemon_ids, proofs=None):
+    legacy = egress_service_evidence(CONF, "xray.service", UNIT, pid_file(), unit_state, quarantined=os.path.lexists(legacy_quarantine_path()), proofs=proofs)
+    daemons = {str(ident): egress_service_evidence(inb_conf_path(ident), inb_unit_name(ident), inb_unit_path(ident), inb_pid_path(ident), lambda: inb_daemon_state(ident), single=True, proofs=proofs) for ident in daemon_ids}
+    return {"legacy": legacy, "daemons": daemons}
+
+
+def state_report(proofs=None):
     daemon_ids = list_inbound_ids()
     if daemon_ids:
         ports = []
@@ -1037,6 +1552,7 @@ def state_report():
             "service": service,
             "unit": any(os.path.isfile(inb_unit_path(i)) for i in daemon_ids),
             "daemons": daemon_map,
+            "egress": egress_report(daemon_ids, proofs),
             "systemd": has_systemd(),
             "arch": machine(),
             "asset": asset_for(machine()),
@@ -1059,13 +1575,14 @@ def state_report():
         "config_path": CONF,
         "config_exists": os.path.isfile(CONF),
         "config_digest": config_digest(),
-        "inbounds": len(config.get("inbounds") or []),
+        "inbounds": len(config["inbounds"]) if isinstance(config.get("inbounds"), list) else 0,
         "port": ports[0] if ports else 0,
         "ports": ports,
         "listening": listening,
         "service": service,
         "unit": os.path.isfile(UNIT),
         "daemons": {},
+        "egress": egress_report([], proofs),
         "systemd": has_systemd(),
         "arch": machine(),
         "asset": asset_for(machine()),
@@ -1124,7 +1641,36 @@ def version_of(flags):
     return version
 
 
+def read_endpoint_proofs():
+    def strict_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError()
+            result[key] = value
+        return result
+    try:
+        raw = sys.stdin.buffer.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            raise ValueError()
+        proofs = json.loads(raw.decode("ascii"), object_pairs_hook=strict_pairs)
+        if not isinstance(proofs, dict) or not 1 <= len(proofs) <= 4096:
+            raise ValueError()
+        for ident, proof in proofs.items():
+            if (not re.fullmatch(r"[1-9][0-9]{0,5}", ident) or int(ident) > 100000 or not isinstance(proof, dict)
+                    or set(proof) != {"nonce", "digest"} or not isinstance(proof["nonce"], str) or not re.fullmatch(r"[0-9a-f]{32}", proof["nonce"])
+                    or not isinstance(proof["digest"], str) or not re.fullmatch(r"[0-9a-f]{64}", proof["digest"])):
+                raise ValueError()
+        return proofs
+    except (OSError, ValueError, UnicodeError, RecursionError, TypeError, AttributeError):
+        raise ScriptError("bad_arg", "invalid route verification request", "args") from None
+
+
 def cmd_probe(flags, rest):
+    if "egress_proof" in flags:
+        if flags["egress_proof"] != "-" or rest:
+            raise ScriptError("bad_arg", "invalid route verification request", "args")
+        return state_report(read_endpoint_proofs()), None
     return state_report(), None
 
 
@@ -1180,6 +1726,111 @@ def cmd_install(flags, rest):
     return data, None
 
 
+def service_enabled(unit):
+    if not has_systemd():
+        return False
+    code, text = run(["systemctl", "is-enabled", unit], timeout=15)
+    return code == 0 and text.strip() in {"enabled", "enabled-runtime"}
+
+
+def wait_healthy(state, config, timeout=12):
+    deadline = time.monotonic() + timeout
+    while True:
+        status = state()
+        if status == "active" and config_ports_open(config):
+            return True
+        if status in {"failed", "absent"} or time.monotonic() >= deadline:
+            return False
+        time.sleep(0.35)
+
+
+def config_ports_open(config):
+    for inbound in config.get("inbounds") or []:
+        if not isinstance(inbound, dict) or type(inbound.get("port")) is not int:
+            continue
+        port = inbound["port"]
+        listen = str(inbound.get("listen") or "")
+        if listen in {"", "0.0.0.0", "127.0.0.1"}:
+            if not port_open(port):
+                return False
+            continue
+        if listen == "::":
+            listen = "::1"
+        try:
+            with socket.create_connection((listen, port), timeout=1.5):
+                pass
+        except OSError:
+            return False
+    return True
+
+
+def restore_runtime(conf, unit, unit_name, previous_config, previous_backup, previous_unit, previous_active, previous_enabled, stop, start, state):
+    restored = True
+    unit_changed = previous_unit is not None or os.path.isfile(unit)
+    try:
+        stop()
+        if has_systemd() and os.path.isfile(unit):
+            systemctl_checked("disable", unit_name)
+    except (OSError, ScriptError, subprocess.SubprocessError):
+        restored = False
+    for target, previous, mode in ((conf, previous_config, 0o600), (conf + ".bak", previous_backup, 0o600), (unit, previous_unit, 0o644)):
+        try:
+            restore_file(target, previous, mode)
+        except OSError:
+            restored = False
+    if not restored:
+        return False
+    try:
+        if has_systemd() and unit_changed:
+            systemctl_checked("daemon-reload")
+            if previous_unit is not None:
+                systemctl_checked("enable" if previous_enabled else "disable", unit_name)
+                if previous_active:
+                    systemctl_checked("restart", unit_name, timeout=90)
+        elif previous_active and previous_config is not None:
+            start()
+        if previous_active and not wait_healthy(state, snapshot_config(previous_config)):
+            restored = False
+    except (OSError, ScriptError, subprocess.SubprocessError):
+        restored = False
+    return restored
+
+
+def apply_failure(exc, restored, protected):
+    code = exc.code if isinstance(exc, ScriptError) else "start_failed"
+    stage = exc.stage if isinstance(exc, ScriptError) else "start"
+    detail = exc.message if isinstance(exc, ScriptError) else "the Xray configuration could not be applied"
+    if protected:
+        detail = "the SOCKS5 configuration could not be applied"
+    detail += "; the previous configuration is restored" if restored else "; rollback did not fully restore the previous runtime"
+    return ScriptError(code, detail, stage)
+
+
+def legacy_quarantine_path():
+    return os.path.join(STATE, "legacy.start-blocked")
+
+
+def require_legacy_start_allowed(stage):
+    if os.path.lexists(legacy_quarantine_path()):
+        raise ScriptError("legacy_quarantined", "the legacy Xray runtime is blocked after an uncertain route rollback; apply a verified full configuration first", stage)
+
+
+def quarantine_legacy_start():
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    write_bytes_atomic(legacy_quarantine_path(), b"blocked after uncertain route rollback\n", 0o600)
+
+
+def clear_legacy_quarantine():
+    path = legacy_quarantine_path()
+    if os.path.lexists(path):
+        os.unlink(path)
+        folder = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+
+
 def cmd_apply(flags, rest):
     payload = payload_of(flags, "config_b64")
     if not payload:
@@ -1196,31 +1847,53 @@ def cmd_apply(flags, rest):
             str(flags.get("fallback_url", "")),
             str(flags.get("fallback_sha256", "")),
         )
-    config = write_config(payload)
-    if not flag_on(flags.get("no_restart"), False):
-        stop_core()
-        start_core()
-        ports = listen_ports(config)
-        deadline = time.time() + 12
-        while time.time() < deadline:
-            if all(port_open(port) for port in ports):
-                break
-            time.sleep(0.4)
+    config = checked_config(payload)
+    restart = not flag_on(flags.get("no_restart"), False)
+    if not restart:
+        require_legacy_start_allowed("config")
+    prepare_log_files(config)
+    previous_config = snapshot_file(CONF)
+    previous_backup = snapshot_file(CONF + ".bak")
+    previous_unit = snapshot_file(UNIT)
+    quarantined = os.path.lexists(legacy_quarantine_path())
+    previous_active = unit_state() == "active" and not quarantined
+    previous_enabled = service_enabled("xray.service") if previous_unit is not None and not quarantined else False
+    previous_body = snapshot_config(previous_config)
+    protected = config_has_socks_password(config) or config_has_socks_password(previous_body)
+    proxy_change = (config.get("outbounds") != previous_body.get("outbounds") or config.get("routing") != previous_body.get("routing")) and any(item.get("protocol") == "socks" for body in (config, previous_body) for item in (body.get("outbounds") or []) if isinstance(item, dict))
+    if previous_active and not restart and proxy_change:
+        raise ScriptError("config_invalid", "a SOCKS5 routing change requires restart", "config")
+    try:
+        if restart:
+            stop_core()
+        if previous_config is not None:
+            write_bytes_atomic(CONF + ".bak", previous_config, 0o600)
+        write_bytes_atomic(CONF, payload, 0o600)
+        if restart:
+            start_core()
+            if not wait_healthy(unit_state, config):
+                raise ScriptError("start_failed", "the Xray service did not become healthy", "start")
+            ports = added_listener_ports(config, previous_body)
+            if ports:
+                open_ufw_ports(ports)
         data = state_report()
-        failure = ""
-        if data["service"] not in ("active", "unknown") and has_systemd():
-            failure = "the service is not active: " + str(data["service"])
-        elif ports and not data["listening"]:
-            failure = "the ports did not open: " + str(ports)
-        if failure:
-            if restore_config(CONF + ".bak"):
-                stop_core()
-                start_core()
-                raise ScriptError("start_failed", failure + ", the previous configuration is restored", "start")
-            raise ScriptError("start_failed", failure, "start")
-        open_ufw_ports(ports)
-    else:
-        data = state_report()
+    except (ScriptError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        if restart:
+            restored = restore_runtime(CONF, UNIT, "xray.service", previous_config, previous_backup, previous_unit, previous_active, previous_enabled, stop_core, start_core, unit_state)
+        else:
+            restored = True
+            for target, previous in ((CONF, previous_config), (CONF + ".bak", previous_backup)):
+                try:
+                    restore_file(target, previous, 0o600)
+                except OSError:
+                    restored = False
+        raise apply_failure(exc, restored, protected) from None
+    if restart:
+        try:
+            clear_legacy_quarantine()
+        except OSError:
+            note("the verified new configuration is active, but the start quarantine could not be cleared")
+    data["legacy_start_quarantined"] = os.path.lexists(legacy_quarantine_path())
     data["applied"] = True
     data["config_digest"] = sha256_bytes(payload)
     if install:
@@ -1249,10 +1922,17 @@ def open_ufw_ports(ports):
 def cmd_test(flags, rest):
     payload = payload_of(flags, "config_b64")
     ok, text = test_config(payload)
+    try:
+        config = json.loads(payload.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        config = {}
+    if config_has_socks_password(config):
+        text = "Configuration OK." if ok else "the core rejected the SOCKS5 configuration"
     return {"valid": ok, "output": text[:4000]}, None
 
 
 def cmd_restart(flags, rest):
+    require_legacy_start_allowed("restart")
     if not os.path.isfile(CORE):
         raise ScriptError("not_installed", "the core is not installed", "restart")
     if not os.path.isfile(CONF):
@@ -1263,17 +1943,78 @@ def cmd_restart(flags, rest):
     return state_report(), None
 
 
+def verify_stopped_disabled(unit_path, unit_name, state):
+    if state() not in {"inactive", "failed", "absent"}:
+        raise ScriptError("stop_failed", "the Xray runtime did not stop", "stop")
+    if has_systemd() and os.path.isfile(unit_path):
+        _, text = run(["systemctl", "is-enabled", unit_name], timeout=15)
+        if text.strip() not in {"disabled", "masked", "masked-runtime"}:
+            raise ScriptError("stop_failed", "the Xray service could still start after reboot", "stop")
+
+
 def cmd_stop(flags, rest):
+    disable = flag_on(flags.get("disable"), False)
+    quarantine_failed = False
+    if disable:
+        try:
+            quarantine_legacy_start()
+        except OSError:
+            quarantine_failed = True
     stop_core()
-    return state_report(), None
+    if disable:
+        if has_systemd() and os.path.isfile(UNIT):
+            systemctl_checked("disable", "xray.service")
+        verify_stopped_disabled(UNIT, "xray.service", unit_state)
+        if quarantine_failed:
+            raise ScriptError("stop_failed", "the legacy service stopped but the persistent start quarantine could not be saved", "stop")
+    data = state_report()
+    if disable:
+        data["legacy_stopped"] = True
+        data["legacy_disabled"] = True
+    return data, None
 
 
 def cmd_start(flags, rest):
+    require_legacy_start_allowed("start")
     if not os.path.isfile(CORE):
         raise ScriptError("not_installed", "the core is not installed", "start")
     start_core()
     time.sleep(0.6)
     return state_report(), None
+
+
+def client_inbounds(config):
+    if not isinstance(config, dict):
+        return None
+    entries = config.get("inbounds")
+    if not isinstance(entries, list) or not entries or not all(isinstance(item, dict) for item in entries):
+        return None
+    api = config.get("api")
+    api_tag = api.get("tag") if isinstance(api, dict) else None
+    return [item for item in entries if not (api_tag and item.get("tag") == api_tag and item.get("protocol") in ("dokodemo-door", "tunnel") and item.get("listen") in ("127.0.0.1", "::1"))]
+
+
+def same_client_inbound(left, right):
+    old_tag, new_tag = left.get("tag"), right.get("tag")
+    if isinstance(old_tag, str) and old_tag and isinstance(new_tag, str) and new_tag:
+        return old_tag == new_tag and left.get("protocol") == right.get("protocol")
+    return all(left.get(field) == right.get(field) for field in ("port", "listen", "protocol"))
+
+
+def require_safe_legacy_migration(config, legacy_status, legacy_enabled, explicit=False):
+    if legacy_status in {"activating", "reloading", "deactivating", "unknown"}:
+        raise ScriptError("legacy_migration_required", "the legacy Xray runtime state is uncertain; retry after it settles", "config")
+    if not legacy_enabled and legacy_status != "active":
+        return
+    if os.path.lexists(legacy_quarantine_path()):
+        raise ScriptError("legacy_quarantined", "the blocked legacy runtime requires a verified full configuration before migration", "config")
+    if explicit:
+        return
+    previous, requested = client_inbounds(read_config()), client_inbounds(config)
+    if previous is not None and requested is not None and len(requested) == 1:
+        if not previous or (len(previous) == 1 and same_client_inbound(previous[0], requested[0])):
+            return
+    raise ScriptError("legacy_migration_required", "legacy Xray still owns other or unidentified inbounds; apply its full configuration or perform a deliberate migration", "config")
 
 
 def cmd_inbound_apply(flags, rest):
@@ -1293,45 +2034,74 @@ def cmd_inbound_apply(flags, rest):
             str(flags.get("fallback_url", "")),
             str(flags.get("fallback_sha256", "")),
         )
-    try:
-        config = json.loads(payload.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        raise ScriptError("config_invalid", "the configuration is not json", "config") from None
-    if not isinstance(config, dict) or not config.get("inbounds"):
+    config = snapshot_config(payload)
+    if not config.get("inbounds"):
         raise ScriptError("config_invalid", "the configuration has no inbound", "config")
-    c_dir = inb_conf_dir(ident)
-    l_dir = inb_log_dir(ident)
-    s_dir = inb_state_dir(ident)
-    os.makedirs(c_dir, mode=0o700, exist_ok=True)
-    os.makedirs(s_dir, mode=0o700, exist_ok=True)
+    c_dir, l_dir, s_dir = inb_conf_dir(ident), inb_log_dir(ident), inb_state_dir(ident)
+    c_path, unit_path, unit_name = inb_conf_path(ident), inb_unit_path(ident), inb_unit_name(ident)
+    backup_path = c_path + ".bak"
     inbound_log_paths(config, ident)
     final_payload = json.dumps(config, ensure_ascii=False, indent=2).encode("utf-8")
-    ok, text = test_config(final_payload)
-    if not ok:
-        raise ScriptError("config_invalid", text[:600] or "the core rejected the configuration", "config")
-    prepare_log_files(config)
-    stop_legacy_monolith()
-    stop_inbound_daemon(ident)
-    c_path = inb_conf_path(ident)
-    if os.path.isfile(c_path):
-        try:
-            with open(c_path, "rb") as prev_fh:
-                write_bytes_atomic(c_path + ".bak", prev_fh.read(), 0o600)
-        except OSError:
-            pass
-    write_bytes_atomic(c_path, final_payload, 0o600)
-    start_inbound_daemon(ident, remark)
-    ports = listen_ports(config)
-    deadline = time.time() + 12
-    while time.time() < deadline:
-        if all(port_open(port) for port in ports):
-            break
-        time.sleep(0.35)
-    open_ufw_ports(ports)
-    data = state_report()
+    checked_config(final_payload)
+    previous_config = snapshot_file(c_path)
+    previous_backup = snapshot_file(backup_path)
+    previous_unit = snapshot_file(unit_path)
+    previous_active = inb_daemon_state(ident) == "active"
+    previous_enabled = service_enabled(unit_name) if previous_unit is not None else False
+    legacy_status = unit_state()
+    legacy_active = legacy_status == "active"
+    legacy_enabled = service_enabled("xray.service") if os.path.isfile(UNIT) else False
+    require_safe_legacy_migration(config, legacy_status, legacy_enabled, explicit=flag_on(flags.get("migrate_legacy"), False))
+    new_directories = [folder for folder in (c_dir, l_dir, s_dir) if not os.path.isdir(folder)]
+    protected = config_has_socks_password(config) or config_has_socks_password(snapshot_config(previous_config))
+    try:
+        os.makedirs(c_dir, mode=0o700, exist_ok=True)
+        os.makedirs(l_dir, mode=0o750, exist_ok=True)
+        os.makedirs(s_dir, mode=0o700, exist_ok=True)
+        prepare_log_files(config)
+    except (ScriptError, OSError, ValueError, subprocess.SubprocessError):
+        for folder in new_directories:
+            if os.path.isdir(folder):
+                shutil.rmtree(folder, ignore_errors=True)
+        raise
+    legacy_stopped = False
+    try:
+        if legacy_active or legacy_enabled:
+            legacy_stopped = True
+            stop_legacy_monolith()
+        stop_inbound_daemon(ident)
+        if previous_config is not None:
+            write_bytes_atomic(backup_path, previous_config, 0o600)
+        write_bytes_atomic(c_path, final_payload, 0o600)
+        start_inbound_daemon(ident, remark)
+        if not wait_healthy(lambda: inb_daemon_state(ident), config):
+            raise ScriptError("start_failed", "the Xray inbound did not become healthy", "start")
+        ports = added_listener_ports(config, snapshot_config(previous_config))
+        if ports:
+            open_ufw_ports(ports)
+        data = state_report()
+    except (ScriptError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        restored = restore_runtime(c_path, unit_path, unit_name, previous_config, previous_backup, previous_unit, previous_active, previous_enabled, lambda: stop_inbound_daemon(ident), lambda: start_inbound_daemon(ident), lambda: inb_daemon_state(ident))
+        if legacy_stopped:
+            try:
+                if has_systemd():
+                    if legacy_active:
+                        systemctl_checked("restart", "xray.service", timeout=120)
+                    systemctl_checked("enable" if legacy_enabled else "disable", "xray.service")
+                elif legacy_active:
+                    start_core()
+                if legacy_active and not wait_healthy(unit_state, read_config()):
+                    restored = False
+            except (ScriptError, OSError, subprocess.SubprocessError):
+                restored = False
+        if restored:
+            for folder in new_directories:
+                if os.path.isdir(folder):
+                    shutil.rmtree(folder, ignore_errors=True)
+        raise apply_failure(exc, restored, protected) from None
     data["applied"] = True
     data["inbound_id"] = ident
-    data["unit_name"] = inb_unit_name(ident)
+    data["unit_name"] = unit_name
     data["conf_dir"] = c_dir
     data["log_dir"] = l_dir
     return data, None
@@ -1340,6 +2110,7 @@ def cmd_inbound_apply(flags, rest):
 def cmd_inbound_stop(flags, rest):
     ident = valid_inbound_id(flags.get("id"))
     stop_inbound_daemon(ident)
+    verify_stopped_disabled(inb_unit_path(ident), inb_unit_name(ident), lambda: inb_daemon_state(ident))
     data = state_report()
     data["inbound_id"] = ident
     return data, None
@@ -1348,17 +2119,15 @@ def cmd_inbound_stop(flags, rest):
 def cmd_inbound_remove(flags, rest):
     ident = valid_inbound_id(flags.get("id"))
     stop_inbound_daemon(ident)
+    verify_stopped_disabled(inb_unit_path(ident), inb_unit_name(ident), lambda: inb_daemon_state(ident))
     unit_file = inb_unit_path(ident)
     if os.path.isfile(unit_file):
-        try:
-            os.unlink(unit_file)
-        except OSError:
-            pass
+        os.unlink(unit_file)
         if has_systemd():
-            run(["systemctl", "daemon-reload"], timeout=60)
+            systemctl_checked("daemon-reload")
     for folder in (inb_conf_dir(ident), inb_log_dir(ident), inb_state_dir(ident)):
         if os.path.isdir(folder):
-            shutil.rmtree(folder, ignore_errors=True)
+            shutil.rmtree(folder)
     data = state_report()
     data["inbound_id"] = ident
     return data, None
@@ -1387,7 +2156,16 @@ def cmd_logs(flags, rest):
     if not lines and os.path.isfile(log_path):
         with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
             lines = handle.read().splitlines()[-tail:]
-    return {"lines": lines[-tail:]}, None
+    protected = set()
+    paths = [CONF, CONF + ".bak"]
+    for ident in daemon_ids:
+        paths.extend((inb_conf_path(ident), inb_conf_path(ident) + ".bak"))
+    for path in paths:
+        try:
+            protected.update(socks_credentials(snapshot_config(snapshot_file(path))))
+        except OSError:
+            return {"lines": ["Xray logs unavailable while credentials cannot be verified"]}, None
+    return {"lines": [redact_text(line, protected) for line in lines[-tail:]]}, None
 
 
 def cmd_x25519(flags, rest):
@@ -1684,36 +2462,129 @@ def write_sub_unit(server, registry, port):
             "",
         ]
     )
-    with open(unit, "w", encoding="utf-8") as handle:
-        handle.write(body)
+    write_atomic(unit, body, 0o644)
     return unit
 
 
-def stop_sub():
-    unit = sub_paths()[2]
-    if has_systemd():
-        run(["systemctl", "stop", "obhod-sub.service"], timeout=60)
-        run(["systemctl", "disable", "obhod-sub.service"], timeout=60)
+def sub_process_pid(pid_file, server):
+    try:
+        descriptor = os.open(pid_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o022 or info.st_size > 64:
+                return 0
+            pid = int(handle.read())
+        if pid <= 1:
+            return 0
+        with open("/proc/%d/cmdline" % pid, "rb") as handle:
+            argv = handle.read(64 * 1024).split(b"\0")
+        return pid if len(argv) >= 2 and argv[1] == os.fsencode(server) else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def subscription_port_closed(port):
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(1.5)
+            return sock.connect_ex(("127.0.0.1", int(port))) == errno.ECONNREFUSED
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def stop_sub(expected_port=0):
+    server, registry, unit = sub_paths()
+    unit_present = os.path.lexists(unit)
+    port = configured_sub_port(unit)
+    if unit_present:
+        body = read_subscription_file(unit, 64 * 1024, private=False).decode("utf-8", "replace")
+        starts = [line for line in body.splitlines() if line.startswith("ExecStart=")]
+        if (not port or len(starts) != 1 or not starts[0].endswith(" " + server)
+                or "Environment=OBHOD_SUB_REGISTRY=" + registry not in body.splitlines()):
+            raise ScriptError("stop_failed", "the subscription service file is not trusted", "sub")
+    port = port or configured_backend() or expected_port
     pid_file = os.path.join(STATE, "sub.pid")
+    if os.path.islink(pid_file):
+        raise ScriptError("stop_failed", "the subscription PID file is not trusted", "sub")
+    systemd = has_systemd()
+    if systemd and unit_present:
+        code, _text = run(["systemctl", "stop", "obhod-sub.service"], timeout=60)
+        if code != 0:
+            raise ScriptError("stop_failed", "systemd could not stop the subscription service", "sub")
+    pid = sub_process_pid(pid_file, server)
+    if pid:
+        try:
+            os.kill(pid, 15)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            raise ScriptError("stop_failed", "the subscription process could not be stopped", "sub") from None
+    deadline = time.monotonic() + 6
+    while True:
+        active = False
+        if systemd:
+            _code, text = run(["systemctl", "is-active", "obhod-sub.service"], timeout=30)
+            active = text.strip().lower() not in {"inactive", "failed", "unknown", "not-found", "dead"}
+        process = sub_process_pid(pid_file, server)
+        closed = subscription_port_closed(port) if port else True
+        if not active and not process and closed:
+            break
+        if time.monotonic() >= deadline:
+            raise ScriptError("stop_failed", "the subscription service is still active or its stop could not be confirmed", "sub")
+        time.sleep(0.2)
+    if systemd and unit_present:
+        code, _text = run(["systemctl", "disable", "obhod-sub.service"], timeout=60)
+        if code != 0:
+            raise ScriptError("stop_failed", "systemd could not disable the stopped subscription service", "sub")
     if os.path.isfile(pid_file):
-        try:
-            with open(pid_file, "r", encoding="utf-8") as handle:
-                pid = int(handle.read().strip() or 0)
-            if pid > 0:
-                os.kill(pid, 15)
-        except (OSError, ValueError):
-            pass
-        try:
-            os.unlink(pid_file)
-        except OSError:
-            pass
-    if os.path.isfile(unit):
-        try:
-            os.unlink(unit)
-        except OSError:
-            pass
-        if has_systemd():
+        os.unlink(pid_file)
+    if unit_present:
+        os.unlink(unit)
+        if systemd:
             run(["systemctl", "daemon-reload"], timeout=60)
+
+
+def sub_listener_revision(port):
+    if not port:
+        return None
+    connection = http.client.HTTPConnection("127.0.0.1", int(port), timeout=1.5)
+    try:
+        connection.request("GET", "/health")
+        response = connection.getresponse()
+        if response.status != 200 or response.getheader("Server", "").strip() != "obhod-sub/1" or response.read(64) != b"ok\n":
+            return None
+        return response.getheader("X-OBHOD-Server-Revision", "")
+    except (OSError, http.client.HTTPException):
+        return None
+    finally:
+        connection.close()
+
+
+def sub_revision(server):
+    body = read_subscription_file(server, 1024 * 1024, private=False)
+    return hashlib.sha256(body).hexdigest() if body else ""
+
+
+def read_subscription_file(target, maximum, private=True):
+    try:
+        descriptor = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink not in {0, 1} or info.st_size > maximum or info.st_mode & (0o077 if private else 0o022):
+                return b""
+            body = handle.read(maximum + 1)
+            return body if len(body) <= maximum else b""
+    except OSError:
+        return b""
+
+
+def configured_sub_port(unit):
+    try:
+        body = read_subscription_file(unit, 64 * 1024, private=False).decode("utf-8")
+    except UnicodeDecodeError:
+        return 0
+    ports = re.findall(r"^Environment=OBHOD_SUB_PORT=([0-9]{1,5})$", body, re.M)
+    return int(ports[0]) if len(ports) == 1 and 1 <= int(ports[0]) <= 65535 and int(ports[0]) not in {80, 443} else 0
 
 
 def sub_state(port):
@@ -1721,19 +2592,20 @@ def sub_state(port):
     entries = 0
     if os.path.isfile(registry):
         try:
-            with open(registry, "r", encoding="utf-8") as handle:
-                body = json.load(handle)
-            entries = len(body.get("entries") or {})
-        except (OSError, ValueError):
+            body = json.loads(read_subscription_file(registry, 64 * 1024 * 1024))
+            values = body.get("entries")
+            entries = len(values) if isinstance(values, dict) else 0
+        except (OSError, ValueError, AttributeError):
             entries = 0
-    listening = port_open(int(port)) if port else False
+    revision = sub_listener_revision(port) if configured_sub_port(unit) == port else None
+    listening = bool(port and revision is not None)
     service = "inactive"
     if has_systemd():
         code, text = run(["systemctl", "is-active", "obhod-sub.service"], timeout=30)
         service = text.strip() or "unknown"
     else:
         pid_file = os.path.join(STATE, "sub.pid")
-        service = "active" if os.path.isfile(pid_file) else "inactive"
+        service = "active" if sub_process_pid(pid_file, server) else "inactive"
     return {
         "installed": os.path.isfile(server),
         "registry": registry if os.path.isfile(registry) else "",
@@ -1742,6 +2614,7 @@ def sub_state(port):
         "port": int(port or 0),
         "listening": bool(listening),
         "service": service,
+        "revision": revision or "",
         "systemd": has_systemd(),
     }
 
@@ -1772,14 +2645,13 @@ def start_sub(port, registry):
             start_new_session=True,
             env=env,
         )
-    with open(os.path.join(STATE, "sub.pid"), "w", encoding="utf-8") as handle:
-        handle.write(str(proc.pid))
+    write_atomic(os.path.join(STATE, "sub.pid"), str(proc.pid), 0o600)
     time.sleep(0.8)
     if proc.poll() is not None:
         raise ScriptError("start_failed", "the subscription server exited right after the start", "sub")
 
 
-SUB_DOMAIN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}(\.[a-z0-9-]{1,63}){2,4}(?::(?:[1-9][0-9]{3,4}))?$")
+SUB_DOMAIN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}(\.[a-z0-9-]{1,63}){2,4}(?::(?:443|8443|10000))?$")
 
 
 def sub_domain(flags):
@@ -1787,7 +2659,7 @@ def sub_domain(flags):
     if not host:
         raise ScriptError("no_domain", "the subscription needs a public domain, bring the tunnel up first", "sub")
     bare = host.split(":", 1)[0]
-    if not SUB_DOMAIN_RE.match(host) or bare.replace(".", "").isdigit():
+    if not SUB_DOMAIN_RE.fullmatch(host) or not bare.endswith(".ts.net") or (":" in host and host.rsplit(":", 1)[1] not in {"443", "8443", "10000"}):
         raise ScriptError("bad_arg", "the subscription domain is not valid", "sub")
     return host
 
@@ -1795,14 +2667,31 @@ def sub_domain(flags):
 def cmd_sub_install(flags, rest):
     sub_domain(flags)
     payload = payload_of(flags, "server_b64")
-    if not payload:
-        raise ScriptError("bad_arg", "the subscription server body is required", "sub")
+    if not payload or len(payload) > 1024 * 1024:
+        raise ScriptError("bad_arg", "the subscription server body is missing or too large", "sub")
     server, registry, unit = sub_paths()
     if not os.path.isdir(os.path.dirname(server)):
         os.makedirs(os.path.dirname(server), exist_ok=True)
-    with open(server, "wb") as handle:
-        handle.write(payload)
-    os.chmod(server, 0o755)
+    try:
+        compile(payload, server, "exec")
+        text = payload.decode("utf-8")
+    except (SyntaxError, UnicodeDecodeError):
+        raise ScriptError("bad_arg", "the subscription server source is invalid", "sub") from None
+    if os.path.islink(server):
+        raise ScriptError("bad_arg", "the subscription server path is a symbolic link", "sub")
+    if os.path.isfile(server):
+        previous = read_subscription_file(server, 1024 * 1024, private=False)
+        if not previous:
+            raise ScriptError("bad_arg", "the previous subscription server is not a trusted source file", "sub")
+        if previous == payload:
+            return sub_state(int(str(flags.get("port", "2096")))), None
+        backup = server + ".bak"
+        if os.path.islink(backup):
+            raise ScriptError("bad_arg", "the subscription server backup path is a symbolic link", "sub")
+        loaded = sub_listener_revision(configured_sub_port(unit))
+        if not os.path.isfile(backup) or loaded == hashlib.sha256(previous).hexdigest():
+            write_atomic(backup, previous.decode("utf-8"), 0o600)
+    write_atomic(server, text, 0o755)
     note("the subscription server is written")
     return sub_state(int(str(flags.get("port", "2096")))), None
 
@@ -1830,44 +2719,93 @@ def write_atomic(target, payload, mode=0o600):
 
 
 def cmd_sub_sync(flags, rest):
-    sub_domain(flags)
+    domain = sub_domain(flags)
     payload = payload_of(flags, "registry_b64")
     if not payload:
         raise ScriptError("bad_arg", "the subscription registry is required", "sub")
     server, registry, unit = sub_paths()
-    if not os.path.isfile(server):
+    if not os.path.isfile(server) or os.path.islink(server):
         raise ScriptError("not_installed", "the subscription server is not installed", "sub")
     try:
         body = json.loads(payload.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        raise ScriptError("bad_arg", "the subscription registry is not json", "sub") from None
-    port = int(str(flags.get("port", body.get("port", 2096))))
-    if not 1 <= port <= 65535:
-        raise ScriptError("bad_arg", "the port must be between 1 and 65535", "sub")
-    if os.path.islink(registry):
-        raise ScriptError("bad_arg", "the registry path is a symbolic link", "sub")
-    write_atomic(registry, json.dumps(body, ensure_ascii=False, sort_keys=True), 0o600)
+        if not isinstance(body, dict) or not isinstance(body.get("entries"), dict):
+            raise ValueError()
+        port = int(str(flags.get("port", body.get("port", 2096))))
+    except (ValueError, UnicodeDecodeError, TypeError):
+        raise ScriptError("bad_arg", "the subscription registry or port is invalid", "sub") from None
+    if not 1 <= port <= 65535 or port in {80, 443}:
+        raise ScriptError("bad_arg", "the subscription backend port is invalid", "sub")
+    if os.path.islink(registry) or os.path.islink(unit):
+        raise ScriptError("bad_arg", "the subscription registry or service path is a symbolic link", "sub")
+    body["port"] = port
+    body["public_base"] = "https://" + domain.removesuffix(":443")
+    for key, entry in body["entries"].items():
+        if not re.fullmatch(r"[A-Za-z0-9_-]{64}", key) or not isinstance(entry, dict) or not isinstance(entry.get("key"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{64}", entry["key"]):
+            raise ScriptError("bad_arg", "the subscription registry has an invalid keyed entry", "sub")
+        entry["path"] = "/" + key + "/" + entry["key"]
+    new_body = json.dumps(body, ensure_ascii=False, sort_keys=True)
     state = sub_state(port)
-    if state["installed"] and state["listening"] and int(state["port"]) == port and os.path.isfile(unit):
+    expected_revision = sub_revision(server)
+    if not expected_revision:
+        raise ScriptError("bad_arg", "the subscription server is not a trusted source file", "sub")
+    own_port = configured_sub_port(unit)
+    if state["listening"] and state["service"] == "active" and own_port == port and state["revision"] == expected_revision:
+        write_atomic(registry, new_body, 0o600)
+        if os.path.isfile(server + ".bak"):
+            os.unlink(server + ".bak")
         note("the subscription registry is rewritten, the service keeps running")
-        return state, None
-    stop_sub()
-    deadline = time.time() + 6
-    while time.time() < deadline and port_open(port):
-        time.sleep(0.3)
-    if port_open(port):
-        raise ScriptError(
-            "port_busy",
-            "port %d is held by another service, the subscription server was not restarted, pick another port" % port,
-            "sub",
-        )
-    write_sub_unit(server, registry, port)
-    start_sub(port, registry)
-    deadline = time.time() + 10
-    while time.time() < deadline and not port_open(port):
-        time.sleep(0.3)
+        return sub_state(port), None
+    if own_port != port and port_open(port):
+        raise ScriptError("port_busy", "the subscription backend port is held by another service", "sub")
+    previous = None
+    if os.path.isfile(registry):
+        descriptor = os.open(registry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_size > 64 * 1024 * 1024:
+                raise ScriptError("bad_arg", "the subscription registry is not a trusted file", "sub")
+            previous = handle.read()
+    stopped = False
+    try:
+        stop_sub()
+        stopped = True
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline and port_open(port):
+            time.sleep(0.3)
+        if port_open(port):
+            raise ScriptError("port_busy", "the subscription backend port remains busy", "sub")
+        write_atomic(registry, new_body, 0o600)
+        write_sub_unit(server, registry, port)
+        start_sub(port, registry)
+        deadline = time.monotonic() + 10
+        final = sub_state(port)
+        while time.monotonic() < deadline and not (final["listening"] and final["revision"] == expected_revision):
+            time.sleep(0.3)
+            final = sub_state(port)
+        if not final["listening"] or final["revision"] != expected_revision:
+            raise ScriptError("start_failed", "the subscription listener did not confirm the installed revision", "sub")
+    except (OSError, ScriptError):
+        if not stopped:
+            raise
+        stop_sub()
+        if previous is not None:
+            write_atomic(registry, previous, 0o600)
+            backup = server + ".bak"
+            if own_port:
+                if os.path.isfile(backup) and not os.path.islink(backup):
+                    with open(backup, "r", encoding="utf-8") as handle:
+                        last_source = handle.read()
+                    write_atomic(server, last_source, 0o755)
+                write_sub_unit(server, registry, own_port)
+                if not port_open(own_port):
+                    start_sub(own_port, registry)
+        elif os.path.isfile(registry):
+            os.unlink(registry)
+        raise
+    if os.path.isfile(server + ".bak"):
+        os.unlink(server + ".bak")
     note("the subscription registry is written")
-    return sub_state(port), None
+    return final, None
 
 
 def cmd_sub_status(flags, rest):
@@ -1875,8 +2813,11 @@ def cmd_sub_status(flags, rest):
 
 
 def cmd_sub_stop(flags, rest):
-    stop_sub()
-    return sub_state(int(str(flags.get("port", "2096")))), None
+    port = int(str(flags.get("port", "2096")))
+    if not 1 <= port <= 65535 or port in {80, 443}:
+        raise ScriptError("bad_arg", "the subscription backend port is invalid", "sub")
+    stop_sub(port)
+    return sub_state(port), None
 
 
 TUNNEL_KEY_RE = re.compile(
@@ -1891,7 +2832,7 @@ TUNNEL_HOST_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 TUNNEL_FQDN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}(\.[a-z0-9-]{1,63}){1,4}(?::[0-9]{2,5})?$")
 TUNNEL_CODENAME_RE = re.compile(r"^[a-z]{2,16}$")
 TUNNEL_URL_RE = re.compile(r"https://[A-Za-z0-9.-]+\.ts\.net(?::[0-9]{2,5})?")
-TUNNEL_FUNNEL_PORTS = (8443, 10000)
+TUNNEL_FUNNEL_PORTS = (443, 8443, 10000)
 TAILSCALE_INSTALL_URL = "https://tailscale.com/install.sh"
 TAILSCALE_DNS_ADMIN_URL = "https://login.tailscale.com/admin/dns"
 AUTOFUNNEL_UNIT = "obhod-ts-autofunnel"
@@ -1947,6 +2888,144 @@ def pick_funnel_url(text, prefer_port=0):
             if item.endswith(suffix):
                 return item
     return candidates[0]
+
+
+def funnel_config(found):
+    code, text = run_host([found, "funnel", "status", "--json"], timeout=30)
+    if code != 0:
+        raise ScriptError("internal", "the tunnel mapping could not be verified", "tunnel")
+    try:
+        body = json.loads(text)
+    except ValueError:
+        raise ScriptError("internal", "the tunnel mapping response is invalid", "tunnel") from None
+    if body is None:
+        return {}
+    if not isinstance(body, dict) or any(value is not None and not isinstance(value, dict) for name, value in body.items() if name in {"TCP", "Web", "AllowFunnel"}):
+        raise ScriptError("internal", "the tunnel mapping response is invalid", "tunnel")
+    return body
+
+
+def loopback_proxy_port(proxy):
+    if not isinstance(proxy, str):
+        return 0
+    match = re.fullmatch(r"(?:[0-9]{1,5}|(?:http://)?(?:127\.0\.0\.1|localhost):[0-9]{1,5}/?)", proxy)
+    port_match = re.search(r"([0-9]{1,5})/?$", proxy) if match else None
+    return int(port_match.group(1)) if port_match and 1 <= int(port_match.group(1)) <= 65535 else 0
+
+
+def parsed_funnel_routes(body):
+    web = body.get("Web") or {}
+    allow = body.get("AllowFunnel") or {}
+    tcp = body.get("TCP") or {}
+    if not all(isinstance(item, dict) for item in (web, allow, tcp)):
+        return {}
+    routes = {}
+    for host_port, row in web.items():
+        host, sep, raw_port = str(host_port).rpartition(":")
+        if not sep or not raw_port.isdigit() or not host.endswith(".ts.net") or not TUNNEL_FQDN_RE.fullmatch(host):
+            continue
+        external = int(raw_port)
+        if external not in TUNNEL_FUNNEL_PORTS:
+            continue
+        handlers = row.get("Handlers") if isinstance(row, dict) else None
+        root = handlers.get("/") if isinstance(handlers, dict) and set(handlers) == {"/"} else None
+        proxy = root.get("Proxy") if isinstance(root, dict) and set(root) == {"Proxy"} else None
+        backend = loopback_proxy_port(proxy)
+        listener = tcp.get(str(external))
+        https = isinstance(listener, dict) and listener.get("HTTPS") is True
+        if external in routes:
+            routes[external] = {"host": "", "backend": 0, "public": False}
+        else:
+            routes[external] = {"host": host, "backend": backend, "public": allow.get(host_port) is True and https}
+    return routes
+
+
+def occupied_funnel_ports(body):
+    found = set(parsed_funnel_routes(body))
+    tcp = body.get("TCP") or {}
+    if isinstance(tcp, dict):
+        found.update(int(port) for port in tcp if str(port).isdigit())
+    web = body.get("Web") or {}
+    if isinstance(web, dict):
+        found.update(int(host.rpartition(":")[2]) for host in web if isinstance(host, str) and host.rpartition(":")[2].isdigit())
+    return found
+
+
+def shared_subscription_mapping(body, backends):
+    parsed = parsed_funnel_routes(body)
+    web = body.get("Web") or {}
+    if not isinstance(web, dict):
+        return True
+    for host_port, row in web.items():
+        handlers = row.get("Handlers") if isinstance(row, dict) else None
+        root = handlers.get("/") if isinstance(handlers, dict) else None
+        backend = loopback_proxy_port(root.get("Proxy")) if isinstance(root, dict) else 0
+        if backend not in backends:
+            continue
+        _, sep, raw_port = str(host_port).rpartition(":")
+        external = int(raw_port) if sep and raw_port.isdigit() else 0
+        if parsed.get(external, {}).get("backend") != backend:
+            return True
+    return False
+
+
+def managed_funnel_url(body, backend, preferred=0):
+    routes = parsed_funnel_routes(body)
+    for port in ([preferred] if preferred else sorted(routes)):
+        row = routes.get(port)
+        if row and row["backend"] == backend and backend and row["public"]:
+            return "https://%s%s" % (row["host"], "" if port == 443 else ":%d" % port)
+    return ""
+
+
+def tunnel_marker_path():
+    return os.path.join(STATE, "sub-tunnel.json")
+
+
+def saved_tunnel_marker():
+    target = tunnel_marker_path()
+    try:
+        data = json.loads(read_subscription_file(target, 4096))
+        if not isinstance(data, dict):
+            return {}
+        port, https_port = data.get("port"), data.get("https_port")
+        if type(port) is not int or not 1 <= port <= 65535 or port in {80, 443} or type(https_port) is not int or https_port not in TUNNEL_FUNNEL_PORTS:
+            return {}
+        return {"port": port, "https_port": https_port}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def remember_tunnel_mapping(backend, external):
+    target = tunnel_marker_path()
+    if os.path.islink(target):
+        raise ScriptError("bad_arg", "the subscription tunnel marker is a symbolic link", "tunnel")
+    write_atomic(target, json.dumps({"port": backend, "https_port": external}, sort_keys=True), 0o600)
+
+
+def configured_backend():
+    _, registry, unit = sub_paths()
+    port = configured_sub_port(unit)
+    if port:
+        return port
+    try:
+        value = json.loads(read_subscription_file(registry, 64 * 1024 * 1024)).get("port", 0)
+        if type(value) is int and 1 <= value <= 65535 and value not in {80, 443}:
+            return value
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return saved_tunnel_marker().get("port", 0)
+
+
+def adopt_funnel_mapping(state, config, backend, external=0):
+    candidate = managed_funnel_url(config, backend, external)
+    actual_host = str(state.get("hostname") or "").lower().rstrip(".")
+    valid = candidate and urllib.parse.urlsplit(candidate).hostname == actual_host and state.get("backend") == "Running" and not state.get("expired")
+    state["url"] = candidate if valid else ""
+    state["funnel"] = bool(state["url"])
+    state["backend_port"] = int(backend) if valid else 0
+    state["https_port"] = (urllib.parse.urlsplit(candidate).port or 443) if valid else 0
+    return state
 
 
 TAILSCALE_STABLE_JSON_URL = "https://pkgs.tailscale.com/stable/?mode=json"
@@ -2245,13 +3324,12 @@ def tunnel_state(prefer_port=0):
                     out["key_expiry"] = raw_exp[:32]
     if out["backend"] == "Running":
         out["public_ip"] = detect_netcheck_ip(found)
-    code, text = run_host([found, "funnel", "status"], timeout=30)
-    if code == 0 and text:
-        chosen_url = pick_funnel_url(text, prefer_port)
-        if chosen_url:
-            out["url"] = chosen_url
-            out["funnel"] = True
-    return out
+    try:
+        mapping = funnel_config(found)
+    except ScriptError:
+        return out
+    marker = saved_tunnel_marker()
+    return adopt_funnel_mapping(out, mapping, marker.get("port") or configured_backend(), prefer_port or marker.get("https_port", 0))
 
 
 def cmd_tunnel_status(flags, rest):
@@ -2441,17 +3519,44 @@ def start_funnel_autofinish(found, https_port, port):
     if run is not _ORIG_RUN:
         return
     stop_funnel_autofinish()
-    loop_script = (
-        'ts="$1"; hp="$2"; lp="$3"; i=0; '
-        'while [ "$i" -lt 100 ]; do '
-        '"$ts" serve --bg --https="$hp" "http://127.0.0.1:$lp" >/dev/null 2>&1 || true; '
-        'if "$ts" funnel --bg --https="$hp" "http://127.0.0.1:$lp" >/dev/null 2>&1; then '
-        'if "$ts" funnel status 2>/dev/null | grep -q "ts\\.net"; then exit 0; fi; '
-        'fi; '
-        'i=$((i + 1)); sleep 3; '
-        'done'
-    )
-    shell_argv = ["/bin/sh", "-c", loop_script, "obhod-autofunnel", str(found), str(int(https_port)), str(int(port))]
+    loop_script = """import json, re, subprocess, sys, time
+ts, hp, lp = sys.argv[1:]
+def status():
+    result = subprocess.run([ts, "funnel", "status", "--json"], capture_output=True, text=True, timeout=30)
+    if result.returncode:
+        raise RuntimeError()
+    return json.loads(result.stdout) or {}
+def mapping(data):
+    web, tcp, allowed = data.get("Web") or {}, data.get("TCP") or {}, data.get("AllowFunnel") or {}
+    matching = [(host, row) for host, row in web.items() if host.rpartition(":")[2] == hp]
+    if not matching:
+        return False if hp not in tcp else None
+    if len(matching) != 1:
+        return None
+    host, row = matching[0]
+    handlers = row.get("Handlers") or {}
+    handler = handlers.get("/") or {}
+    if set(handlers) != {"/"} or set(handler) != {"Proxy"}:
+        return None
+    target = handler["Proxy"]
+    valid = {lp, "localhost:" + lp, "127.0.0.1:" + lp}
+    valid |= {"http://" + value for value in valid if ":" in value}
+    if not isinstance(target, str) or target.rstrip("/") not in valid:
+        return None
+    return allowed.get(host) is True and (tcp.get(hp) or {}).get("HTTPS") is True
+for _ in range(100):
+    try:
+        current = mapping(status())
+        if current is None or current is True:
+            break
+        result = subprocess.run([ts, "funnel", "--bg", "--https=" + hp, "http://127.0.0.1:" + lp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        if result.returncode == 0 and mapping(status()) is True:
+            break
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+        break
+    time.sleep(3)
+"""
+    shell_argv = [sys.executable, "-c", loop_script, str(found), str(int(https_port)), str(int(port))]
     systemd_bin = shutil.which("systemd-run")
     if has_systemd() and systemd_bin:
         cmd = [
@@ -2480,20 +3585,90 @@ def start_funnel_autofinish(found, https_port, port):
             return
         except (OSError, subprocess.TimeoutExpired):
             pass
+
+
+TUNNEL_AUTH_TEMP_RE = re.compile(r"\.tailscale-auth-[a-z0-9_]{8}")
+TUNNEL_AUTH_TEMP_AGE = 900
+TUNNEL_AUTH_TEMP_SCAN = 256
+TUNNEL_AUTH_TEMP_REMOVE = 32
+
+
+def tunnel_auth_directory():
+    folder = os.path.abspath(os.path.dirname(INB_STATE_ROOT))
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    if os.path.realpath(folder) != folder:
+        raise ScriptError("internal", "the private Tailscale credential directory is unsafe", "tunnel")
+    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    info = os.fstat(directory)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        os.close(directory)
+        raise ScriptError("internal", "the private Tailscale credential directory is unsafe", "tunnel")
+    return folder, directory
+
+
+def cleanup_stale_tunnel_authorizations(directory, now=None):
+    current = time.time() if now is None else float(now)
+    removed = 0
+    with os.scandir(directory) as entries:
+        for index, entry in enumerate(entries):
+            if index >= TUNNEL_AUTH_TEMP_SCAN or removed >= TUNNEL_AUTH_TEMP_REMOVE:
+                break
+            if not TUNNEL_AUTH_TEMP_RE.fullmatch(entry.name):
+                continue
+            try:
+                info = os.stat(entry.name, dir_fd=directory, follow_symlinks=False)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                        or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                        or not 0 <= info.st_size <= 512
+                        or current - max(info.st_mtime, info.st_ctime) <= TUNNEL_AUTH_TEMP_AGE):
+                    continue
+                os.unlink(entry.name, dir_fd=directory)
+                removed += 1
+            except OSError:
+                continue
+    return removed
+
+
+def run_tunnel_authorization(found, key, extra_flags, force_reauth):
+    folder, directory = tunnel_auth_directory()
     try:
-        subprocess.Popen(
-            shell_argv,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except OSError:
-        pass
+        cleanup_stale_tunnel_authorizations(directory)
+        descriptor, filename = tempfile.mkstemp(prefix=".tailscale-auth-", dir=folder)
+    finally:
+        os.close(directory)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(key.encode("utf-8"))
+            stream.flush()
+        command = [found, "up", "--auth-key=file:" + filename]
+        if force_reauth:
+            command.append("--force-reauth")
+        command.extend(extra_flags)
+        return run_host(command, timeout=180)
+    except ScriptError as exc:
+        raise ScriptError(exc.code, "the Tailscale authorization command failed", "tunnel") from None
+    except Exception:
+        raise ScriptError("internal", "the Tailscale authorization command failed", "tunnel") from None
+    finally:
+        try:
+            os.unlink(filename)
+        except FileNotFoundError:
+            pass
 
 
 def cmd_tunnel_up(flags, rest):
     raw_key = str(flags.get("key", "") or "").strip()
+    if str(flags.get("key_stdin", "") or "") == "1":
+        if raw_key:
+            raise ScriptError("bad_arg", "the Tailscale credential source is ambiguous", "tunnel")
+        raw = sys.stdin.buffer.read(513)
+        if not raw or len(raw) > 512:
+            raise ScriptError("bad_arg", "the Tailscale credential input is invalid", "tunnel")
+        try:
+            raw_key = raw.decode("utf-8").strip()
+        except UnicodeError:
+            raise ScriptError("bad_arg", "the Tailscale credential input is invalid", "tunnel") from None
     key = extract_tailnet_key(raw_key)
     if raw_key and not key:
         if TUNNEL_API_KEY_RE.search(raw_key):
@@ -2509,17 +3684,19 @@ def cmd_tunnel_up(flags, rest):
     else:
         raise ScriptError("bad_arg", "the tunnel hostname is not valid", "tunnel")
     port = int(str(flags.get("port", "2096")))
-    if not 1 <= port <= 65535 or port == 443:
+    if not 1 <= port <= 65535 or port in {80, 443}:
         raise ScriptError("bad_arg", "the tunnel port is out of range", "tunnel")
     https_port = int(str(flags.get("https_port", "0") or "0"))
-    if https_port not in TUNNEL_FUNNEL_PORTS:
-        https_port = TUNNEL_FUNNEL_PORTS[os.urandom(1)[0] % len(TUNNEL_FUNNEL_PORTS)]
+    if https_port and https_port not in TUNNEL_FUNNEL_PORTS:
+        raise ScriptError("bad_arg", "the tunnel HTTPS port is not supported", "tunnel")
     found = tunnel_binary()
     if not found and str(flags.get("auto_install", "")) == "1":
         cmd_tunnel_install(flags, rest)
         found = tunnel_binary()
     if not found:
         raise ScriptError("not_installed", "tailscale is not installed", "tunnel")
+    if port_open(port) and (configured_backend() != port or sub_listener_revision(port) is None):
+        raise ScriptError("sub_port_busy", "the subscription backend belongs to another local service", "tunnel")
     stop_funnel_autofinish()
     before = tunnel_state(https_port)
     if not hostname and before.get("hostname"):
@@ -2530,6 +3707,8 @@ def cmd_tunnel_up(flags, rest):
     if exit_node:
         enable_exit_node_forwarding()
     tags = clean_tunnel_tags(flags.get("tags", "")) or extract_tunnel_tags(raw_key)
+    if key and (key in hostname or key in tags):
+        raise ScriptError("bad_arg", "the Tailscale credential input is invalid", "tunnel")
     extra_flags = ["--accept-dns=false", "--accept-routes=false"]
     if hostname:
         extra_flags.append("--hostname=" + hostname)
@@ -2538,45 +3717,55 @@ def cmd_tunnel_up(flags, rest):
     if exit_node:
         extra_flags.append("--advertise-exit-node")
     if key:
-        up_cmd = [found, "up", "--authkey=" + key]
-        if before.get("have_node_key"):
-            up_cmd.append("--force-reauth")
-        up_cmd.extend(extra_flags)
-        code, text = run_host(up_cmd, timeout=180)
-        if code != 0 and "--reset" in (text or ""):
-            code, text = run_host(up_cmd + ["--reset"], timeout=180)
+        code, text = run_tunnel_authorization(found, key, extra_flags, bool(before.get("have_node_key")))
         if code != 0:
             cur = tunnel_state(https_port)
             if cur.get("backend") == "Running" and cur.get("have_node_key") and not cur.get("expired"):
                 reconf = [found, "up"] + extra_flags
                 rc2, txt2 = run_host(reconf, timeout=120)
-                if rc2 != 0 and "--reset" in (txt2 or ""):
-                    run_host(reconf + ["--reset"], timeout=120)
+                if rc2 != 0:
+                    raise ScriptError("internal", "tailscale authorization settings could not be updated without resetting existing settings", "tunnel")
             else:
-                raise ScriptError("internal", "tailscale up failed: " + text[:300], "tunnel")
+                raise ScriptError("internal", "the Tailscale authorization command failed", "tunnel")
     else:
         if before.get("expired") or before.get("backend") in {"NeedsLogin", "NoState", "absent"}:
             raise ScriptError("key_expired", "the tailscale node key expired, paste a new tskey-auth key", "tunnel")
         if before.get("backend") != "Running":
             reconf = [found, "up"] + extra_flags
             code, text = run_host(reconf, timeout=120)
-            if code != 0 and "--reset" in (text or ""):
-                code, text = run_host(reconf + ["--reset"], timeout=120)
             if code != 0:
-                raise ScriptError("internal", "tailscale up failed: " + text[:300], "tunnel")
-        elif before.get("url") and (
-            str(before["url"]).endswith(":%d" % https_port)
-            or (https_port == 443 and ":" not in str(before["url"]).removeprefix("https://").strip("/"))
-        ):
-            return before, None
-    for other_port in TUNNEL_FUNNEL_PORTS:
-        if other_port != https_port and str(before.get("url") or "").endswith(":%d" % other_port):
-            run_host([found, "funnel", "--https=%d" % other_port, "off"], timeout=20)
-            run_host([found, "serve", "--https=%d" % other_port, "off"], timeout=20)
+                raise ScriptError("internal", "the Tailscale authorization command failed", "tunnel")
+    mapping = funnel_config(found)
+    routes = parsed_funnel_routes(mapping)
+    occupied = occupied_funnel_ports(mapping)
+    if not https_port:
+        candidates = [ext for ext in (8443, 10000) if ext not in occupied]
+        own = [ext for ext, row in routes.items() if row["backend"] == port]
+        if own:
+            https_port = own[0]
+        elif candidates:
+            https_port = candidates[os.urandom(1)[0] % len(candidates)]
+        else:
+            raise ScriptError("port_busy", "all subscription HTTPS ports are occupied", "tunnel")
+    selected = routes.get(https_port)
+    if https_port in occupied and (not selected or selected["backend"] != port):
+        raise ScriptError("port_busy", "the requested HTTPS port belongs to another tunnel mapping", "tunnel")
+    remember_tunnel_mapping(port, https_port)
+    before = adopt_funnel_mapping(tunnel_state(https_port), mapping, port, https_port)
+    if not key and before.get("url"):
+        return before, None
+    latest_mapping = funnel_config(found)
+    latest_route = parsed_funnel_routes(latest_mapping).get(https_port)
+    if https_port in occupied_funnel_ports(latest_mapping) and (not latest_route or latest_route["backend"] != port):
+        raise ScriptError("port_busy", "the requested HTTPS port changed during setup", "tunnel")
     code, text = run_funnel([found, "funnel", "--bg", "--https=%d" % https_port, "http://127.0.0.1:%d" % port], timeout=65)
     if code != 0:
         approval = APPROVAL_URL_RE.search(text or "")
         if not approval and run is _ORIG_RUN:
+            current_mapping = funnel_config(found)
+            current_route = parsed_funnel_routes(current_mapping).get(https_port)
+            if https_port in occupied_funnel_ports(current_mapping) and (not current_route or current_route["backend"] != port):
+                raise ScriptError("port_busy", "the requested HTTPS port changed during setup", "tunnel")
             _, serve_text = run_funnel(
                 [found, "serve", "--bg", "--https=%d" % https_port, "http://127.0.0.1:%d" % port],
                 timeout=15,
@@ -2588,7 +3777,7 @@ def cmd_tunnel_up(flags, rest):
                     text = serve_text
                 elif not text:
                     text = serve_text
-        cur = tunnel_state(https_port)
+        cur = adopt_funnel_mapping(tunnel_state(https_port), funnel_config(found), port, https_port)
         if cur.get("url"):
             return cur, None
         low = (text or "").lower()
@@ -2602,7 +3791,7 @@ def cmd_tunnel_up(flags, rest):
             start_funnel_autofinish(found, https_port, port)
             raise ScriptError(
                 "funnel_disabled",
-                (text or "tailscale funnel is not enabled in the admin console")[:320],
+                "tailscale funnel is not enabled in the admin console",
                 "tunnel",
                 data={
                     "hostname": cur.get("hostname", ""),
@@ -2617,24 +3806,17 @@ def cmd_tunnel_up(flags, rest):
             )
         raise ScriptError(
             "internal",
-            "the funnel did not start: " + (text or "")[:300],
+            "the funnel did not start",
             "tunnel",
         )
-    state = tunnel_state(https_port)
+    state = adopt_funnel_mapping(tunnel_state(https_port), funnel_config(found), port, https_port)
     for _ in range(5):
         if state["url"]:
             break
         time.sleep(0.6)
-        state = tunnel_state(https_port)
-    if not state["url"] and state["hostname"].endswith(".ts.net"):
-        state["url"] = (
-            "https://%s" % state["hostname"]
-            if int(https_port) == 443
-            else "https://%s:%d" % (state["hostname"], https_port)
-        )
-        state["funnel"] = True
+        state = adopt_funnel_mapping(tunnel_state(https_port), funnel_config(found), port, https_port)
     if not state["url"]:
-        raise ScriptError("internal", "the funnel is not answering with a ts.net name yet, dns may still be propagating", "tunnel")
+        raise ScriptError("internal", "the requested public subscription mapping is not confirmed", "tunnel")
     return state, None
 
 
@@ -2643,9 +3825,24 @@ def cmd_tunnel_down(flags, rest):
     found = tunnel_binary()
     if not found:
         return tunnel_state(), None
-    run_host([found, "funnel", "reset"], timeout=60)
-    run_host([found, "serve", "reset"], timeout=30)
-    return tunnel_state(), None
+    backends = {configured_backend(), saved_tunnel_marker().get("port", 0)} - {0}
+    if backends:
+        config = funnel_config(found)
+        if shared_subscription_mapping(config, backends):
+            raise ScriptError("port_busy", "the subscription root is shared with another tunnel mapping; it was not changed", "tunnel")
+        for port, row in parsed_funnel_routes(config).items():
+            if row["backend"] in backends:
+                command = "funnel" if row["public"] else "serve"
+                code, _text = run_host([found, command, "--https=%d" % port, "off"], timeout=60)
+                if code != 0:
+                    raise ScriptError("internal", "the subscription mapping could not be disabled", "tunnel")
+        remaining = funnel_config(found)
+        if shared_subscription_mapping(remaining, backends) or any(row["backend"] in backends for row in parsed_funnel_routes(remaining).values()):
+            raise ScriptError("internal", "the subscription mapping is still active", "tunnel")
+    state = tunnel_state()
+    if state.get("url"):
+        raise ScriptError("internal", "the subscription mapping is still active", "tunnel")
+    return state, None
 
 
 COMMANDS = {
@@ -2681,6 +3878,10 @@ def emit(payload):
     sys.stdout.flush()
 
 
+def cancel_runtime(_sig, _frame):
+    raise ScriptError("cancelled", "the operation was cancelled", "runtime")
+
+
 def main(argv):
     if not argv:
         emit({"proto": PROTO, "result": "err", "code": "bad_arg", "msg": "no command was given", "stage": "args"})
@@ -2692,7 +3893,24 @@ def main(argv):
         return 2
     flags, rest = parse_flags(argv[1:])
     try:
-        data, _ = handler(flags, rest)
+        mutations = {"install-core", "apply", "inbound-apply", "inbound-stop", "inbound-remove", "restart", "stop", "start", "uninstall",
+                     "sub-install", "sub-sync", "sub-stop", "tunnel-install", "tunnel-up", "tunnel-down"}
+        reads = {"sub-status", "tunnel-status"}
+        if name == "probe" and "egress_proof" in flags:
+            reads.add("probe")
+        if name in mutations or name in reads:
+            previous_handler = signal.signal(signal.SIGTERM, cancel_runtime)
+            try:
+                lock_dir = os.path.dirname(INB_STATE_ROOT)
+                os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+                fd = os.open(os.path.join(lock_dir, ".transaction.lock"), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                with os.fdopen(fd, "wb") as lock:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX if name in mutations else fcntl.LOCK_SH)
+                    data, _ = handler(flags, rest)
+            finally:
+                signal.signal(signal.SIGTERM, previous_handler)
+        else:
+            data, _ = handler(flags, rest)
     except ScriptError as exc:
         err_payload = {
             "proto": PROTO,

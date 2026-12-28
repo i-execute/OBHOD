@@ -68,7 +68,7 @@ def join(ports: list[int]) -> str:
     return SEP.join(str(item) for item in sorted(set(ports))[:MAX_TRACKED])
 
 
-def protected_ports(state: Any, extra: Any = None) -> list[int]:
+def protected_ports(state: Any, extra: Any = None, limit: int | None = MAX_TRACKED) -> list[int]:
     ports: list[int] = []
     ssh = getattr(state, "ssh", None)
     for port in list(getattr(ssh, "ports", []) or []) + [getattr(ssh, "port", 0)]:
@@ -94,7 +94,12 @@ def protected_ports(state: Any, extra: Any = None) -> list[int]:
         except (TypeError, ValueError):
             continue
     out = [item for item in ports if 1 <= item <= 65535]
-    return sorted(set(out))[:MAX_TRACKED]
+    return sorted(set(out))[:limit]
+
+
+def guard_protected_ports(state: Any) -> list[int]:
+    extra = [*CRITICAL, getattr(getattr(state, "xray", None), "api_port", 0), getattr(getattr(state, "panel", None), "port", 0)]
+    return protected_ports(state, extra, limit=None)
 
 
 def is_protected(port: int, keep: list[int]) -> bool:

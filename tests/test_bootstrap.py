@@ -142,6 +142,7 @@ def test_install_script_has_no_comments() -> None:
 
 def test_unit_text() -> None:
     body = unit_text(plan())
+    assert "TimeoutStartSec=720\n" in body and "TimeoutStopSec=90\n" in body
     assert "[Service]" in body
     assert "ExecStart=/opt/obhod/.venv/bin/python -m BOT" in body
     assert f"EnvironmentFile={ENV_FILE}" in body
@@ -182,10 +183,12 @@ class FakeShell:
         self.text = text
         self.commands: list[list[str]] = []
         self.stdins: list[bytes] = []
+        self.timeouts: list[float | None] = []
 
     async def run_argv(self, argv, stdin=None, timeout=None):
         self.commands.append(list(argv))
         self.stdins.append(stdin or b"")
+        self.timeouts.append(timeout)
         return ShellOutput(text=self.text, code=self.code)
 
 
@@ -199,6 +202,7 @@ def test_bootstrap_happy_path() -> None:
     assert len(shell.commands) == 4
     assert shell.commands[1][:3] == ["/bin/tar", "-xzf", "-"]
     assert shell.stdins[1] == b"payload"
+    assert shell.timeouts == [120, 600, 600.0, 900.0]
 
 
 def test_plan_has_no_credentials() -> None:
@@ -458,3 +462,89 @@ def test_the_logging_setup_accepts_any_level() -> None:
 
     entry.setup_logging("not-a-level")
     entry.setup_logging("debug")
+
+
+def test_bootstrap_refuses_existing_install_before_unpack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from BOT.shell import LocalShell
+
+    monkeypatch.setattr("BOT.shell.os.geteuid", lambda: 0)
+
+    target = tmp_path / "app"
+    (target / "BOT").mkdir(parents=True)
+    sentinel = target / "BOT" / "state.py"
+    sentinel.write_text("existing")
+    out = asyncio.run(bootstrap.push_files(LocalShell(), _tiny_archive(), plan(install_dir=str(target), state_dir=str(tmp_path / "state"))))
+    assert out.code != 0 and "transactional installer update" in out.text
+    assert sentinel.read_text() == "existing" and not (target / "marker.txt").exists()
+
+
+def test_entry_point_closes_telegram_on_runner_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    from BOT import main as entry
+    from unittest.mock import AsyncMock
+
+    cfg = Config(bot_token="123:abc", api_id=1, api_hash="x", admin_id=7, state_dir=Path("/tmp"), log_level="INFO")
+    monkeypatch.setattr(entry.Config, "load", lambda: cfg)
+    closed = AsyncMock()
+
+    class Broken:
+        def __init__(self, _cfg: object) -> None:
+            self.app = type("App", (), {"close": closed})()
+
+        async def run(self) -> None:
+            raise RuntimeError("credential-shaped fixture")
+
+    monkeypatch.setattr(entry, "Bot", Broken)
+    assert asyncio.run(entry.amain()) == 1
+    closed.assert_awaited_once()
+
+
+def test_entry_point_reports_invalid_state_without_details(monkeypatch: pytest.MonkeyPatch, caplog) -> None:
+    from BOT import main as entry
+    from BOT.store import StoreError
+
+    cfg = Config(bot_token="123:abc", api_id=1, api_hash="x", admin_id=7, state_dir=Path("/tmp"), log_level="INFO")
+    monkeypatch.setattr(entry.Config, "load", lambda: cfg)
+
+    def corrupt(_cfg):
+        raise StoreError("private fixture contents")
+
+    monkeypatch.setattr(entry, "Bot", corrupt)
+    assert asyncio.run(entry.amain()) == 2
+    assert "private fixture contents" not in caplog.text
+
+
+@pytest.mark.parametrize("changes", [
+    {"token": "123:$(printf unsafe)"},
+    {"token": "0:ABC"},
+    {"token": "4503599627370496:ABC"},
+    {"api_hash": "0" * 31 + "$"},
+    {"api_id": 2147483648},
+    {"admin_id": 4503599627370496},
+    {"python": "$(printf unsafe)"},
+    {"install_dir": "/opt"},
+    {"state_dir": "/opt/obhod/state"},
+])
+def test_legacy_bootstrap_rejects_bad_values_before_generating_shell(changes):
+    candidate = plan(**changes)
+    with pytest.raises(BootstrapError):
+        candidate.validate()
+    with pytest.raises(BootstrapError):
+        install_script(candidate, "finalize")
+
+
+def test_legacy_bootstrap_uses_literal_credential_and_unit_documents():
+    script = install_script(plan(), "finalize")
+    assert "<<'OBHODENV'" in script and "<<'OBHODUNIT'" in script
+    assert "ln -T" in script and "set +x" in script
+
+
+def test_bootstrap_refuses_unrelated_nonempty_directory(tmp_path, monkeypatch):
+    from BOT.shell import LocalShell
+    monkeypatch.setattr("BOT.shell.os.geteuid", lambda: 0)
+    target = tmp_path / "application"
+    target.mkdir()
+    foreign = target / "foreign.txt"
+    foreign.write_text("KEEP")
+    out = asyncio.run(bootstrap.push_files(LocalShell(), _tiny_archive(), plan(install_dir=str(target), state_dir=str(tmp_path / "state"))))
+    assert out.code != 0 and "transactional installer update" in out.text
+    assert foreign.read_text() == "KEEP" and not (target / "marker.txt").exists()

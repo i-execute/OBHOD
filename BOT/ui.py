@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from html import escape, unescape
 from typing import Iterable
 
-from goygram.rich import Rich
+from .rich import Rich
 
 from . import i18n, icons
 

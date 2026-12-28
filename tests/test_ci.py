@@ -9,7 +9,7 @@ yaml = pytest.importorskip("yaml")
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
-PINNED = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+@v[0-9]+$")
+PINNED = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+@(?:v[0-9]+|[0-9a-f]{40})$")
 
 
 def files() -> list[Path]:
@@ -48,14 +48,18 @@ def test_a_workflow_is_cheap_and_safe(path: Path) -> None:
     assert body.get("permissions"), "%s needs an explicit permission block" % path.name
     assert "write-all" not in str(body.get("permissions"))
     assert "pull_request_target" not in body.get(True, {}) and "pull_request_target" not in yaml.safe_dump(body)
-    assert body.get("concurrency", {}).get("cancel-in-progress") is True
+    cancel = body.get("concurrency", {}).get("cancel-in-progress")
+    if path.name == "readme.yml":
+        assert cancel is False
+    else:
+        assert cancel is True
     for job_name, job in (body.get("jobs") or {}).items():
         assert job.get("timeout-minutes"), "%s/%s needs a timeout" % (path.name, job_name)
         assert job.get("runs-on") == "ubuntu-latest"
 
 
 @pytest.mark.parametrize("path", files(), ids=lambda item: item.name)
-def test_every_action_is_pinned_to_a_major_version(path: Path) -> None:
+def test_every_action_is_pinned_to_a_version_or_commit(path: Path) -> None:
     for step in steps_of(load(path)):
         uses = step.get("uses")
         if uses:
@@ -104,6 +108,14 @@ def test_no_workflow_writes_to_the_repository() -> None:
         permissions = load(path).get("permissions") or {}
         assert permissions.get("contents", "read") == "read"
         assert "write" not in str(permissions.get("contents"))
+        for job_name, job in load(path).get("jobs", {}).items():
+            job_contents = (job.get("permissions") or {}).get("contents", "read")
+            if path.name == "readme.yml" and job_name == "regenerate":
+                assert job_contents == "write"
+                assert "github.event_name != 'pull_request'" in job["if"]
+                assert "github.ref_name == github.event.repository.default_branch" in job["if"]
+            else:
+                assert job_contents == "read"
 
 
 def test_dependabot_keeps_the_actions_and_python_current() -> None:
@@ -117,7 +129,7 @@ def test_dependabot_keeps_the_actions_and_python_current() -> None:
 def test_the_dev_requirements_are_separate_from_runtime() -> None:
     runtime = (ROOT / "requirements.txt").read_text(encoding="utf-8")
     dev = (ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
-    assert "goygram" in runtime
+    assert "telethon==1.46.0" in runtime.lower()
     assert "pytest" not in runtime
     for name in ("pytest", "pyflakes", "PyYAML"):
         assert name in dev

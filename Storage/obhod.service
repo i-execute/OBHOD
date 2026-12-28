@@ -4,7 +4,10 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=720
+TimeoutStopSec=90
 EnvironmentFile=@ENV_FILE@
 Environment=HOME=/root
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -13,6 +16,7 @@ ExecStart=@PREFIX@/venv/bin/python -m BOT
 Restart=always
 RestartSec=5
 StateDirectory=obhod
+StateDirectoryMode=0700
 LogsDirectory=obhod
 LogsDirectoryMode=0700
 UMask=0077
@@ -20,7 +24,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=@STATE_DIR@ /var/log /root/.goygram -/etc/fail2ban -/etc/ssh -/etc/systemd/system -/usr/local/bin -/usr/local/etc/xray -/usr/local/share/xray -/var/lib/xray-manager -/root/.ssh -/home -/opt -/var/tmp/obhod-stage -/etc/obhod -/etc/wireguard -/etc/sysctl.d -/etc/ufw -/etc/firewalld -/var/lib/tailscale -/run/tailscale
+ReadWritePaths=@STATE_DIR@ /var/log -/etc/fail2ban -/etc/ssh -/etc/systemd/system -/usr/local/bin -/usr/local/etc/xray -/usr/local/share/xray -/var/lib/xray-manager -/root/.ssh -/home -/opt -/var/tmp/obhod-stage -/etc/obhod -/etc/wireguard -/etc/sysctl.d -/etc/ufw -/etc/firewalld -/var/lib/tailscale -/run/tailscale
 Environment=OBHOD_SECURITY_LOG=/var/log/obhod/security.log
 ProtectKernelTunables=true
 ProtectKernelModules=true

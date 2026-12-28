@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import ipaddress
 import json
 import re
 import secrets
@@ -15,6 +17,7 @@ from typing import Any
 
 from . import release_versions, releases
 from .shell import LocalShell, ShellError, ShellOutput, agent_argv
+from .socks5 import Socks5Config, Socks5Error, normalize_host
 
 PROTO = 3
 SCRIPT_REPO = "hackdiaz-dev/free-turn-proxy"
@@ -53,6 +56,7 @@ ASSET_BY_ARCH = {
 }
 METHODS = ("systemd", "docker")
 BACKENDS = ("new", "external")
+EGRESS_MODES = ("direct", "proxy")
 MODES = ("udp", "tcp")
 TRANSPORTS = ("auto", "udp", "tcp")
 OBF_PROFILES = ("rtpopus3", "rtpopus2", "rtpopus", "none")
@@ -111,6 +115,11 @@ FT_ERROR_CODES = {
     "transport": "the transport to the install script failed",
     "proto_mismatch": "the install script protocol version does not match",
     "not_pinned": "this freeturn version has no pinned install script yet",
+    "socks5_invalid": "the FreeTurn SOCKS5 settings are invalid",
+    "socks5_unreachable": "the FreeTurn SOCKS5 endpoint or its UDP relay could not be verified",
+    "proxy_unavailable": "the FreeTurn transparent proxy could not be started safely",
+    "policy_conflict": "the FreeTurn policy-routing resources conflict with existing system rules",
+    "conntrack_unavailable": "the selected FreeTurn connection state could not be safely cleared; install or check conntrack",
 }
 
 REMOTE_DIR = Path(__file__).resolve().parent.parent
@@ -444,12 +453,25 @@ class FtConfig:
     transport: str = "auto"
     obf_profile: str = "rtpopus3"
     version: str = "latest"
+    egress: str = "direct"
+    socks5: Socks5Config = field(default_factory=Socks5Config)
+
+    @property
+    def effective_egress(self) -> str:
+        if self.egress != "proxy":
+            return "direct"
+        mode = self.socks5.effective_mode
+        if mode == "direct" and (not self.socks5.enabled or self.socks5.fallback_enabled is not True):
+            return "proxy"
+        return mode
 
     def check(self) -> "FtConfig":
         if self.method not in METHODS:
             raise FtError("the install method must be systemd or docker", "bad_arg")
         if self.backend not in BACKENDS:
             raise FtError("the backend must be new or external", "bad_arg")
+        if self.egress not in EGRESS_MODES:
+            raise FtError("the egress mode must be direct or proxy", "bad_arg")
         if self.mode not in MODES:
             raise FtError("the mode must be udp or tcp", "bad_arg")
         if self.transport not in TRANSPORTS:
@@ -467,6 +489,7 @@ class FtConfig:
                 raise FtError("the wireguard subnet must be a /16 to /29 network address", "bad_arg")
         elif not valid_hostport(self.connect):
             raise FtError("the external endpoint must look like host:port", "bad_arg")
+        self.check_egress()
         if self.host and not valid_host(self.host):
             raise FtError("the public address is not usable", "bad_arg")
         if self.connect and not valid_hostport(self.connect):
@@ -477,6 +500,25 @@ class FtConfig:
         require_supported_version(tag)
         if tag not in PINNED_SCRIPT_SHA256:
             raise FtError(FT_ERROR_CODES["not_pinned"], "not_pinned")
+        return self
+
+    def check_egress(self) -> "FtConfig":
+        if self.egress not in EGRESS_MODES:
+            raise FtError("the egress mode must be direct or proxy", "bad_arg")
+        if self.egress == "proxy":
+            if self.backend != "new" or self.method != "systemd":
+                raise FtError("SOCKS5 egress requires the plan's systemd and WireGuard backends", "socks5_invalid")
+            try:
+                network = ipaddress.ip_network(str(self.wg_net), strict=True)
+            except ValueError:
+                raise FtError("the SOCKS5 plan needs a canonical WireGuard IPv4 subnet", "socks5_invalid") from None
+            if network.version != 4 or not 16 <= network.prefixlen <= 29:
+                raise FtError("the SOCKS5 plan needs a WireGuard IPv4 subnet from /16 to /29", "socks5_invalid")
+            self.socks5.enabled = True
+            try:
+                self.socks5.validate()
+            except Socks5Error:
+                raise FtError("the SOCKS5 endpoint settings are invalid", "socks5_invalid") from None
         return self
 
     def free_port(self, used: list[int]) -> "FtConfig":
@@ -502,6 +544,8 @@ class FtConfig:
             "transport": self.transport,
             "obf_profile": self.obf_profile,
             "version": self.version,
+            "egress": self.egress,
+            "socks5": self.socks5.to_dict(),
         }
 
     @property
@@ -520,6 +564,11 @@ class FtConfig:
         mode = str(data.get("mode", "udp") or "udp")
         transport = str(data.get("transport", "auto") or "auto").strip().lower()
         obf = str(data.get("obf_profile", "rtpopus3") or "rtpopus3")
+        egress = data.get("egress", "direct")
+        if egress not in EGRESS_MODES:
+            raise FtError(FT_ERROR_CODES["socks5_invalid"], "socks5_invalid")
+        socks5 = Socks5Config.from_dict(data.get("socks5"))
+        socks5.enabled = egress == "proxy"
         return cls(
             method=method if method in METHODS else "systemd",
             backend=backend if backend in BACKENDS else "new",
@@ -532,6 +581,8 @@ class FtConfig:
             transport=transport if transport in TRANSPORTS else "auto",
             obf_profile=obf if obf in OBF_PROFILES else "rtpopus3",
             version=str(data.get("version", "latest") or "latest")[:24],
+            egress=egress,
+            socks5=socks5,
         )
 
     def server_argv(self) -> list[str]:
@@ -611,6 +662,54 @@ class FtShare:
         return "%s:%d" % (self.host, int(self.port))
 
 
+def endpoint_proof(expected: Socks5Config | None) -> bytes | None:
+    if expected is None or expected.effective_mode != "proxy":
+        return None
+    nonce = secrets.token_hex(16)
+    try:
+        fields = [nonce, normalize_host(expected.host), int(expected.port), expected.username, expected.password]
+        payload = json.dumps(fields, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    except (Socks5Error, ValueError, TypeError, UnicodeError):
+        raise FtError(FT_ERROR_CODES["socks5_invalid"], "socks5_invalid") from None
+    return json.dumps({"nonce": nonce, "digest": hashlib.sha256(payload).hexdigest()}, separators=(",", ":")).encode("ascii")
+
+
+def safe_egress_status(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict) or not isinstance(value.get("mode"), str) or value["mode"] not in {"direct", "proxy", "blocked", "mismatch"}:
+        return {}
+    result = {
+        "mode": value["mode"],
+        "ready": value["mode"] == "direct" and value.get("ready") is True,
+        "udp_supported": value.get("udp_supported") if isinstance(value.get("udp_supported"), bool) else None,
+    }
+    if result["mode"] == "direct" and result["ready"] and value.get("ipv4_only") is True:
+        result["ipv4_only"] = True
+    if result["mode"] != "direct" and isinstance(value.get("host"), str) and type(value.get("port")) is int and 1 <= value["port"] <= 65535:
+        try:
+            host = normalize_host(value["host"])
+        except Socks5Error:
+            return result
+        result.update(host=host, port=value["port"])
+        if type(value.get("auth")) is bool:
+            result["auth"] = value["auth"]
+    if result["mode"] == "proxy" and type(value.get("endpoint_verified")) is bool:
+        result["endpoint_verified"] = value["endpoint_verified"]
+        result["ready"] = (value.get("ready") is True and value["endpoint_verified"] is True
+                           and "host" in result and "port" in result and "auth" in result and result["udp_supported"] is not None)
+    return result
+
+
+def verified_proxy_endpoint(status: dict[str, Any], config: Socks5Config) -> bool:
+    try:
+        return (status.get("mode") == "proxy" and status.get("ready") is True and status.get("endpoint_verified") is True
+                and normalize_host(status.get("host")) == normalize_host(config.host) and status.get("port") == config.port
+                and type(status.get("port")) is int and type(status.get("auth")) is bool
+                and status["auth"] == bool(config.username and config.password)
+                and (config.udp_supported is None or status.get("udp_supported") is config.udp_supported))
+    except (Socks5Error, ValueError, TypeError):
+        return False
+
+
 @dataclass
 class FtState:
     installed: bool = False
@@ -625,6 +724,7 @@ class FtState:
     key_present: bool = False
     configured: bool = False
     links: dict[str, str] = field(default_factory=dict)
+    egress_status: dict[str, Any] = field(default_factory=dict)
 
     def remember(self, name: str, link: str) -> None:
         key = str(name or "").strip()
@@ -654,6 +754,10 @@ class FtState:
         for value in self.listen_ports:
             if is_port(value) and int(value) not in ports:
                 ports.append(int(value))
+        status = safe_egress_status(self.egress_status)
+        status.pop("endpoint_verified", None)
+        if status.get("mode") == "proxy":
+            status["ready"] = False
         return {
             "installed": bool(self.installed),
             "running": bool(self.running),
@@ -667,6 +771,7 @@ class FtState:
             "key_present": bool(self.key_present),
             "transport_schema": 3,
             "links": {str(key)[:NAME_MAX]: str(value)[:LINK_MAX] for key, value in list(self.links.items())[:LINKS_MAX]},
+            "egress_status": status,
         }
 
     @property
@@ -707,6 +812,7 @@ class FtState:
         for value in raw_ports:
             if is_port(value) and int(value) not in listen_ports:
                 listen_ports.append(int(value))
+        egress_status = safe_egress_status(data.get("egress_status"))
         return cls(
             installed=installed,
             running=running,
@@ -720,6 +826,7 @@ class FtState:
             key_present=valid_hex64(cfg_key) or valid_hex64(top_key) or bool(data.get("key_present", False)),
             configured=bool((data.get("config") or {}) and data.get("config")),
             links=links,
+            egress_status=egress_status,
         )
 
 
@@ -751,10 +858,20 @@ class FtControl:
             items.append("--version=%s" % ("local" if keep else tag))
         return items + flags
 
-    async def call(self, argv: list[str], timeout: float | None = None, version: str = "") -> FtResponse:
+    async def call(
+        self,
+        argv: list[str],
+        timeout: float | None = None,
+        version: str = "",
+        stdin: bytes | None = None,
+    ) -> FtResponse:
         try:
             planned = await asyncio.to_thread(self.plan_argv, argv, version)
-            out: ShellOutput = await self.shell.run_argv(agent_argv(planned, agent_code()), timeout=timeout or self.timeout)
+            out: ShellOutput = await self.shell.run_argv(
+                agent_argv(planned, agent_code()),
+                stdin=stdin,
+                timeout=timeout or self.timeout,
+            )
         except ShellError as exc:
             raise FtError(exc.message, "transport") from None
         return parse_response(out.text)
@@ -896,8 +1013,20 @@ class FtControl:
         names = [str(item) for item in response.data.get("interfaces") or []]
         return rows, names
 
-    async def probe(self) -> FtState:
-        response = await self.call(["probe"], timeout=120)
+    async def network_probe(self, expected: Socks5Config | None = None) -> FtState:
+        proof = endpoint_proof(expected)
+        argv = ["egress-status"] + (["--verify-endpoint"] if proof is not None else [])
+        try:
+            out: ShellOutput = await self.shell.run_argv(agent_argv(argv, agent_code()), stdin=proof, timeout=120.0)
+        except ShellError:
+            raise FtError(FT_ERROR_CODES["transport"], "transport") from None
+        response = parse_response(out.text)
+        response.raise_for_status()
+        return FtState.from_dict(response.data)
+
+    async def probe(self, expected: Socks5Config | None = None) -> FtState:
+        proof = endpoint_proof(expected)
+        response = await self.call(["probe"] + (["--verify-endpoint"] if proof is not None else []), timeout=120, stdin=proof)
         response.raise_for_status()
         return FtState.from_dict(response.data)
 
@@ -910,21 +1039,77 @@ class FtControl:
             argv.append("--obf-key=%s" % obf_key.strip().lower())
         if update:
             argv.append("--update")
-        response = await self.call(argv, timeout=max(self.timeout, 900.0))
+        effective = config.effective_egress
+        if effective == "off":
+            raise FtError(FT_ERROR_CODES["proxy_unavailable"], "proxy_unavailable")
+        runtime_request: dict[str, Any] = {"mode": effective}
+        if effective == "proxy":
+            runtime_request["wg_net"] = config.wg_net
+            runtime_request["socks5"] = config.socks5.to_dict()
+        elif config.egress == "proxy":
+            runtime_request["ipv4_only"] = True
+        runtime_input = json.dumps(runtime_request, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        response = await self.call(argv, timeout=max(self.timeout, 900.0), stdin=runtime_input)
         response.raise_for_status()
         raw = dict(response.data or {})
+        def verified(state: FtState) -> FtState:
+            status = state.egress_status
+            if effective == "proxy" and not verified_proxy_endpoint(status, config.socks5):
+                raise FtError(FT_ERROR_CODES["proxy_unavailable"], "proxy_unavailable")
+            if effective == "direct" and config.egress == "proxy" and (status.get("mode") != "direct" or status.get("ready") is not True or status.get("ipv4_only") is not True):
+                raise FtError(FT_ERROR_CODES["proxy_unavailable"], "proxy_unavailable")
+            return state
         if "installed" not in raw:
-            probed = await self.probe()
+            probed = await self.probe(config.socks5 if effective == "proxy" else None)
             owner = raw.get("owner") if isinstance(raw.get("owner"), dict) else {}
             owner_link = str(owner.get("link", "") or "").strip()
             if owner_link.startswith("freeturn://"):
                 probed.remember(OWNER_NAME, complete_link(owner_link, config))
             if valid_hex64(str(raw.get("obf_key", "") or "")):
                 probed.key_present = True
-            return probed
+            return verified(probed)
         if not raw.get("config"):
             raw["config"] = config.to_dict()
-        return FtState.from_dict(raw)
+        return verified(FtState.from_dict(raw))
+
+    async def set_egress(self, config: FtConfig) -> dict[str, Any]:
+        config.check_egress()
+        effective = config.effective_egress
+        if effective == "off":
+            await self.block_egress()
+            return {"mode": "blocked", "ready": False, "udp_supported": None}
+        request: dict[str, Any] = {"mode": effective}
+        if effective == "proxy":
+            if not isinstance(config.socks5.udp_supported, bool):
+                raise FtError(FT_ERROR_CODES["socks5_unreachable"], "socks5_unreachable")
+            request["wg_net"] = config.wg_net
+            request["socks5"] = config.socks5.to_dict()
+        elif config.egress == "proxy":
+            request["ipv4_only"] = True
+        body = json.dumps(request, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        try:
+            out: ShellOutput = await self.shell.run_argv(agent_argv(["egress"], agent_code()), stdin=body, timeout=max(self.timeout, 300.0))
+        except ShellError:
+            raise FtError(FT_ERROR_CODES["transport"], "transport") from None
+        response = parse_response(out.text)
+        response.raise_for_status()
+        result = response.data.get("egress_status")
+        if (not isinstance(result, dict) or result.get("mode") != effective or result.get("ready") is not True
+                or effective == "direct" and config.egress == "proxy" and result.get("ipv4_only") is not True
+                or effective == "proxy" and not verified_proxy_endpoint(result, config.socks5)):
+            raise FtError(FT_ERROR_CODES["proxy_unavailable"], "proxy_unavailable")
+        return safe_egress_status(result)
+
+    async def block_egress(self) -> None:
+        try:
+            out: ShellOutput = await self.shell.run_argv(agent_argv(["egress-block"], agent_code()), timeout=max(self.timeout, 300.0))
+        except ShellError:
+            raise FtError(FT_ERROR_CODES["transport"], "transport") from None
+        response = parse_response(out.text)
+        response.raise_for_status()
+        status = response.data.get("egress_status")
+        if not isinstance(status, dict) or status.get("mode") != "blocked" or status.get("ready") is not False:
+            raise FtError(FT_ERROR_CODES["proxy_unavailable"], "proxy_unavailable")
 
     async def stop(self) -> FtResponse:
         response = await self.call(["stop"], timeout=180)
@@ -953,6 +1138,21 @@ class FtControl:
         addresses = [str(item)[:64] for item in response.data.get("addresses") or []]
         hosts = [str(item)[:253] for item in response.data.get("hosts") or []]
         return addresses[:256], hosts[:128]
+
+    async def turn_listener_scope(self) -> tuple[str, int, str, str, str]:
+        try:
+            out: ShellOutput = await self.shell.run_argv(agent_argv(["turn-listener"], agent_code()), timeout=60)
+        except ShellError:
+            raise FtError(FT_ERROR_CODES["transport"], "transport") from None
+        response = parse_response(out.text)
+        response.raise_for_status()
+        state, port = response.data.get("state"), response.data.get("port")
+        method, backend, mode = (response.data.get(key) for key in ("method", "backend", "mode"))
+        if state == "active" and type(port) is int and 1 <= port <= 65535 and method == "systemd" and backend in BACKENDS and mode in MODES:
+            return state, port, method, backend, mode
+        if state in {"inactive", "unknown"} and type(port) is int and port == 0:
+            return state, port, "", "", ""
+        raise FtError("the managed listener observation could not be verified", "transport")
 
     async def client_list(self) -> tuple[list[FtClient], FtShare]:
         response = await self.call(["client-list"], timeout=120)

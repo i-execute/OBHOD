@@ -34,8 +34,10 @@ jobs:
           python -m pip install -r requirements.txt -r requirements-dev.txt pytest-asyncio
       - name: unit and screen tests
         run: python -m pytest -q --ignore=tests/test_pentest.py --ignore=tests/test_security.py
-      - name: lint
-        run: python -m pyflakes BOT Storage/remote tools tests
+      - name: lint and translation catalog audit
+        run: |
+          python -m pyflakes BOT Storage/remote tools tests
+          python tools/i18n_audit.py
 
   security:
     name: pentest and protection drift

@@ -56,6 +56,7 @@ def test_bot_run_executes_root_freeturn_warmup_without_import_or_runtime_errors(
         async def run(self) -> None:
             nonlocal ran_app
             ran_app = True
+            await bot.idle()
 
     probed_state = FtState(installed=True, running=True, config=FtConfig(listen_port=56000, host="203.0.113.10"))
 

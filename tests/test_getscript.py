@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import stat
 import subprocess
 from pathlib import Path
 
@@ -137,17 +136,13 @@ def test_default_command_is_install(tmp_path: Path) -> None:
     assert result.stdout.strip().endswith("obhod_install.sh install")
 
 
-def test_env_file_is_written_from_environment(tmp_path: Path) -> None:
+def test_dry_run_does_not_write_environment_credentials(tmp_path: Path) -> None:
     env_path = tmp_path / "etc" / "obhod.env"
     result = run(tmp_path, "--dry-run", f"--env-file={env_path}", env=creds())
     assert result.returncode == 0, result.stderr
-    body = env_path.read_text(encoding="utf-8")
-    assert "BOT_TOKEN=123456:ABC-DEF" in body
-    assert "API_ID=12345" in body
-    assert "API_HASH=0123456789abcdef0123456789abcdef" in body
-    assert "ADMIN_ID=777" in body
-    mode = stat.S_IMODE(env_path.stat().st_mode)
-    assert mode == 0o600
+    assert not env_path.parent.exists()
+    assert "env file (not written during dry run)" in result.stdout
+    assert "ABC-DEF" not in result.stdout + result.stderr
 
 
 def test_env_file_absent_without_credentials(tmp_path: Path) -> None:
@@ -183,6 +178,7 @@ def test_sync_copies_payload(tmp_path: Path) -> None:
 def test_sync_skips_git_files(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
+    (source / "BOT").mkdir()
     (source / "Storage").mkdir()
     (source / "Storage" / "obhod_install.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
     (source / "keep.txt").write_text("ok", encoding="utf-8")
@@ -202,6 +198,7 @@ def test_sync_skips_git_files(tmp_path: Path) -> None:
 def test_sync_replaces_stale_files(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
+    (source / "BOT").mkdir()
     (source / "Storage").mkdir()
     (source / "Storage" / "obhod_install.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
     target = tmp_path / "dest"
@@ -217,6 +214,7 @@ def test_sync_replaces_stale_files(tmp_path: Path) -> None:
 def test_sync_keeps_foreign_directory(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
+    (source / "BOT").mkdir()
     (source / "Storage").mkdir()
     (source / "Storage" / "obhod_install.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
     target = tmp_path / "dest"
@@ -224,8 +222,8 @@ def test_sync_keeps_foreign_directory(tmp_path: Path) -> None:
     mine = target / "mine.txt"
     mine.write_text("keep", encoding="utf-8")
     result = run(tmp_path, "--no-install", f"--dir={target}", env={"OBHOD_SRC_DIR": str(source)})
-    assert result.returncode == 0, result.stderr
-    assert mine.is_file()
+    assert result.returncode != 0, result.stderr
+    assert mine.read_text(encoding="utf-8") == "keep"
 
 
 def test_missing_source_payload(tmp_path: Path) -> None:
@@ -242,7 +240,7 @@ def test_dry_run_reports_tarball_without_git(tmp_path: Path) -> None:
     ident = binaries / "id"
     ident.write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
     ident.chmod(0o755)
-    for name in ("curl", "tar"):
+    for name in ("curl", "realpath", "python3"):
         source = shutil.which(name)
         if source:
             (binaries / name).symlink_to(source)
@@ -291,7 +289,7 @@ def test_installer_is_skipped_without_terminal_and_credentials(tmp_path: Path) -
     assert not (target / "Storage" / "obhod_install.sh").exists()
 
 
-def test_env_names_with_prefix(tmp_path: Path) -> None:
+def test_dry_run_accepts_prefixed_environment_names_without_writing(tmp_path: Path) -> None:
     env_path = tmp_path / "obhod.env"
     env = {
         "OBHOD_TOKEN": "999:XYZ",
@@ -301,9 +299,9 @@ def test_env_names_with_prefix(tmp_path: Path) -> None:
     }
     result = run(tmp_path, "--dry-run", f"--env-file={env_path}", env=env)
     assert result.returncode == 0, result.stderr
-    body = env_path.read_text(encoding="utf-8")
-    assert "BOT_TOKEN=999:XYZ" in body
-    assert "ADMIN_ID=111" in body
+    assert not env_path.exists()
+    assert "credentials: from the environment 999:****" in result.stdout
+    assert "XYZ" not in result.stdout + result.stderr
 
 
 def test_no_secrets_in_output(tmp_path: Path) -> None:
@@ -368,13 +366,16 @@ def test_sync_survives_a_file_that_cannot_be_written(tmp_path: Path) -> None:
     target = tmp_path / "dest"
     target.mkdir()
     (target / "BOT").mkdir()
+    (target / "Storage").mkdir()
+    (target / "Storage" / "obhod_install.sh").write_text("exit 0\n", encoding="utf-8")
+    (target / ".obhod-src").touch()
     frozen = target / "BOT" / "app.py"
     frozen.write_text("old\n", encoding="utf-8")
     result = run(tmp_path, "--no-install", f"--dir={target}", env={"OBHOD_SRC_DIR": str(source)})
     assert result.returncode == 0, result.stderr
     assert (target / "BOT" / "app.py").read_text(encoding="utf-8") == "print('hi')\n"
     assert (target / "Storage" / "obhod_install.sh").is_file()
-    assert "no tar pipe" in result.stdout
+    assert "validated and atomically promoted" in result.stdout
 
 
 def test_sync_does_not_need_tar(tmp_path: Path) -> None:
@@ -387,7 +388,7 @@ def test_sync_does_not_need_tar(tmp_path: Path) -> None:
     binaries = fake_root(tmp_path)
     tools = tmp_path / "tools"
     tools.mkdir()
-    for name in ("cp", "mkdir", "rm", "chmod", "basename", "dirname", "touch", "ls", "wc", "id", "install", "sed", "grep", "mktemp", "date", "cat", "uname", "sleep"):
+    for name in ("cp", "mkdir", "rm", "chmod", "basename", "dirname", "touch", "ls", "wc", "id", "install", "sed", "grep", "mktemp", "date", "cat", "uname", "sleep", "realpath", "stat", "flock", "find", "mv", "rmdir", "bash"):
         found = shutil.which(name)
         if found:
             (tools / name).symlink_to(found)
@@ -428,6 +429,9 @@ def test_the_tree_is_rebuilt_when_a_file_inside_is_not_writable(tmp_path: Path) 
     (source / "Storage" / "obhod_install.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
     target = tmp_path / "dest"
     (target / "BOT").mkdir(parents=True)
+    (target / "Storage").mkdir()
+    (target / "Storage" / "obhod_install.sh").write_text("exit 0\n", encoding="utf-8")
+    (target / ".obhod-src").touch()
     frozen = target / "BOT" / "app.py"
     frozen.write_text("old\n", encoding="utf-8")
     frozen.chmod(0o444)
@@ -440,28 +444,30 @@ def test_the_tree_is_rebuilt_when_a_file_inside_is_not_writable(tmp_path: Path) 
     assert (target / "Storage" / "obhod_install.sh").is_file()
 
 
-def test_a_read_only_destination_is_explained_instead_of_a_tar_trace(tmp_path: Path) -> None:
+def test_a_read_only_source_parent_is_explained(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
+    (source / "BOT").mkdir()
     (source / "Storage").mkdir()
     (source / "Storage" / "obhod_install.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
-    target = tmp_path / "dest"
-    target.mkdir()
-    target.chmod(0o555)
+    parent = tmp_path / "locked"
+    parent.mkdir()
+    parent.chmod(0o555)
     try:
-        result = run(tmp_path, "--no-install", f"--dir={target}", env={"OBHOD_SRC_DIR": str(source)})
+        result = run(tmp_path, "--no-install", f"--dir={parent / 'dest'}", env={"OBHOD_SRC_DIR": str(source)})
     finally:
-        target.chmod(0o755)
-    assert result.returncode == 1
-    assert "cannot be written" in result.stderr
-    assert "root shell" in result.stderr
-    assert "function not implemented" not in result.stderr
+        parent.chmod(0o755)
+    if os.geteuid() != 0:
+        assert result.returncode == 1
+        assert "cannot be written" in result.stderr
+        assert not (parent / "dest").exists()
     assert "tar:" not in result.stderr
 
 
-def test_a_read_only_env_directory_does_not_abort_the_run(tmp_path: Path) -> None:
+def test_get_defers_read_only_config_to_the_transactional_installer(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
+    (source / "BOT").mkdir()
     (source / "Storage").mkdir()
     (source / "Storage" / "obhod_install.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
     env_dir = tmp_path / "etc"
@@ -478,6 +484,6 @@ def test_a_read_only_env_directory_does_not_abort_the_run(tmp_path: Path) -> Non
     finally:
         env_dir.chmod(0o755)
     assert result.returncode == 0, result.stderr
-    assert "read-only" in result.stderr.lower() or "could not be written" in result.stderr.lower()
+    assert not env_file.exists()
     assert "files updated in" in result.stdout
     assert "starting the installer" in result.stdout

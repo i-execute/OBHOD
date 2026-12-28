@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-import base64
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from BOT import VERSION, app as appmod, i18n, inline, screens, serverless, version, xscreens
+from BOT import VERSION, app as appmod, i18n, inline, screens, version, xscreens
 from BOT.config import ConfigError
 from BOT.guard import SshState
 from BOT.models import ModelError
@@ -101,7 +101,7 @@ def test_runtime_identity_persists_cloudflared_refresh(tmp_path: Path, monkeypat
 def test_product_version_is_single_sourced_into_telegram_client(tmp_path: Path, monkeypatch) -> None:
     captured = {}
 
-    class FakeGoyGram:
+    class FakeTelethonTransport:
         def __init__(self, **kwargs):
             captured.update(kwargs)
 
@@ -117,7 +117,7 @@ def test_product_version_is_single_sourced_into_telegram_client(tmp_path: Path, 
         def on_update(self, **kwargs):
             pass
 
-    monkeypatch.setattr(appmod, "GoyGram", FakeGoyGram)
+    monkeypatch.setattr(appmod, "TelethonTransport", FakeTelethonTransport)
     bot = make_bot(tmp_path)
     asyncio.run(bot.boot())
     assert VERSION == version.VERSION
@@ -127,7 +127,7 @@ def test_product_version_is_single_sourced_into_telegram_client(tmp_path: Path, 
 def test_boot_forwards_custom_mtproto_dc_host_and_port(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     captured = {}
 
-    class FakeGoyGram:
+    class FakeTelethonTransport:
         def __init__(self, **kwargs):
             captured.update(kwargs)
 
@@ -143,7 +143,7 @@ def test_boot_forwards_custom_mtproto_dc_host_and_port(tmp_path: Path, monkeypat
         def on_update(self, **kwargs):
             pass
 
-    monkeypatch.setattr(appmod, "GoyGram", FakeGoyGram)
+    monkeypatch.setattr(appmod, "TelethonTransport", FakeTelethonTransport)
     bot = make_bot(tmp_path)
     bot.cfg.dc_host = "149.154.167.50"
     bot.cfg.dc_port = 80
@@ -154,14 +154,25 @@ def test_boot_forwards_custom_mtproto_dc_host_and_port(tmp_path: Path, monkeypat
     assert captured["intake"] == "mtproto"
 
 
-def test_start_is_registered_once(tmp_path: Path) -> None:
+def test_start_is_registered_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from telethon import events
+
     bot = make_bot(tmp_path)
-    app = asyncio.run(bot.boot())
-    evt = FakeEvent(text="/start", chat_id=7)
 
     async def dispatch() -> None:
-        for hook in app.hook:
-            await hook(evt)
+        app = await bot.boot()
+        handlers = [(hook, builder) for hook, builder in app.client.list_event_handlers() if isinstance(builder, events.NewMessage)]
+        assert len(handlers) == 1
+        app._auth = True
+        monkeypatch.setattr(app.client, "is_connected", lambda: True)
+        event = SimpleNamespace(chat_id=7, sender_id=7, id=1, raw_text="/start", sender=None, out=False)
+        try:
+            await handlers[0][0](event)
+            await bot.idle()
+        finally:
+            app._auth = False
+            app.client.session.close()
 
     asyncio.run(dispatch())
     assert len(bot.sent) == 1
@@ -278,7 +289,10 @@ def test_inline_answers_only_the_admin(tmp_path: Path) -> None:
 def test_inline_token_round_trip_through_the_bot(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     query = inline.prefill("xr_sub_port") + "3331 "
-    evt = FakeEvent(query=query, from_id=7)
+    evt = FakeEvent(query=query, from_id=7, chat_id=7)
+    from telethon.tl import types
+
+    evt.peer_type = types.InlineQueryPeerTypeSameBotPM()
     run(bot.on_inline(evt))
     assert len(evt.results) == 1
     chosen = FakeEvent(
@@ -332,11 +346,12 @@ def test_chosen_update_of_another_type_is_skipped(tmp_path: Path) -> None:
 def test_marker_message_is_processed_and_deleted(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     token = inline.token_for("xr_sub_port")
-    marker = inline.payload_text(token, "i", -1, "2096")
-    evt = FakeEvent(text=marker, msg_id=10, from_id=7)
+    cards = inline.results_for(token + " 3331", src="mt")
+    marker = cards[0]["send_message"]["message"]
+    evt = FakeEvent(text=marker, msg_id=10, from_id=7, chat_id=7)
     run(bot.on_message(evt))
-    assert bot.state.xray.sub_port == 2096
-    assert bot.app.deleted == [(1, 10)]
+    assert bot.state.xray.sub_port == 3331
+    assert bot.app.deleted == [(7, 10)]
 
 
 def test_unknown_marker_is_dropped_silently(tmp_path: Path) -> None:
@@ -363,18 +378,21 @@ def test_input_for_inbound_field(tmp_path: Path) -> None:
 def test_input_error_is_reported(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     token = inline.token_for("xr_sub_port")
-    marker = inline.payload_text(token, "i", -1, "bad")
-    run(bot.on_message(FakeEvent(text=marker, msg_id=13, from_id=7)))
+    cards = inline.results_for(token + " bad", src="mt")
+    marker = cards[0]["send_message"]["message"]
+    run(bot.on_message(FakeEvent(text=marker, msg_id=13, from_id=7, chat_id=7)))
     assert bot.sent
 
 
 def test_duplicate_marker_is_ignored(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     token = inline.token_for("xr_sub_port")
-    marker = inline.payload_text(token, "i", -1, "2096")
-    run(bot.on_message(FakeEvent(text=marker, msg_id=14, from_id=7)))
+    cards = inline.results_for(token + " 3331", src="mt")
+    marker = cards[0]["send_message"]["message"]
+    run(bot.on_message(FakeEvent(text=marker, msg_id=14, from_id=7, chat_id=7)))
+    assert bot.state.xray.sub_port == 3331
     bot.state.xray.sub_port = 0
-    run(bot.on_message(FakeEvent(text=marker, msg_id=15, from_id=7)))
+    run(bot.on_message(FakeEvent(text=marker, msg_id=15, from_id=7, chat_id=7)))
     assert bot.state.xray.sub_port == 0
 
 
@@ -579,7 +597,7 @@ def test_freeturm_is_reachable_from_the_router(tmp_path: Path) -> None:
     assert bot.state.freeturn.installed is True
 
 
-def test_turn_scan_updates_the_existing_ddos_allow_policy(tmp_path: Path) -> None:
+def test_turn_scan_updates_the_existing_ddos_allow_policy(tmp_path: Path, monkeypatch) -> None:
     from BOT import antiddos
 
     bot = make_bot(tmp_path)
@@ -589,6 +607,15 @@ def test_turn_scan_updates_the_existing_ddos_allow_policy(tmp_path: Path) -> Non
     state = asyncio.run(control.probe())
     bot.freeturn.state = state
     bot.state.freeturn = state
+    async def ddos(_guard, _ssh, argv, _timeout):
+        policy = antiddos.Policy()
+        if argv[0] == "turn-sync":
+            assert argv[1] == "--expected-policy-sha=" + "a" * 64
+            assert argv[2:] == ["--freeturn-ports=56123", "--turn-allow=8.8.8.8"]
+            policy.freeturn_ports = [56123]
+            policy.turn_allow = ["8.8.8.8"]
+        return antiddos.Status(installed=True, enabled=True, table=True, table_inspection="present", saved_policy_consistency="matched", live_rate_consistency="matched", live_rkn_consistency="matched", policy_sha256="a" * 64, policy=policy)
+    monkeypatch.setattr("BOT.app.ddos_call", ddos)
     assert asyncio.run(bot.turn_scan_once()) is True
     policy = antiddos.Policy.from_dict(bot.state.ddos)
     assert policy.freeturn_ports == [56123]
@@ -635,96 +662,6 @@ def test_a_new_inbound_is_pushed_to_the_live_subscription(tmp_path: Path) -> Non
     bot.state.xray.add(extra)
     assert asyncio.run(bot.subs_sync()) is True
     assert control.calls[-1][0] == "sub-sync"
-
-
-def test_telegram_serverless_subscription_refreshes_for_new_inbounds(tmp_path: Path, monkeypatch) -> None:
-    bot = make_bot(tmp_path)
-    bot.state.xray.sub_address = "203.0.113.10"
-    bot.state.xray.tgcloud_app_id = "123456"
-    bot.xray.tgcloud_token = "app" + "123456" + ":" + "A" * 32
-    pushes = []
-    monkeypatch.setattr(serverless, "publish_static", lambda token, files: pushes.append((token, dict(files))) or {})
-    first = make_inbound()
-    bot.state.xray.add(first)
-    assert asyncio.run(bot.subs_sync(force=True)) is True
-    first_files = pushes[-1][1]
-    assert len(first_files) == 1
-    first_payload = next(iter(first_files.values())).strip()
-    assert len(base64.b64decode(first_payload, validate=True).decode().splitlines()) == 1
-    second = new_inbound("vless", 8443, "grpc", "tls")
-    second.enable = True
-    second.make_client("owner")
-    bot.state.xray.add(second)
-    assert asyncio.run(bot.subs_sync()) is True
-    second_files = pushes[-1][1]
-    assert list(first_files) == list(second_files)
-    decoded = base64.b64decode(next(iter(second_files.values())).strip(), validate=True).decode()
-    assert len(decoded.splitlines()) == 2
-    assert not any(call[0] == "sub-sync" for call in bot.control.calls)
-
-
-def test_serverless_warning_is_shown_when_the_app_probe_reports_missing(tmp_path: Path, monkeypatch, capsys) -> None:
-    bot = make_bot(tmp_path)
-
-    async def get_me(refresh: bool = True):
-        return {"id": 123456, "supports_inline_queries": True}
-
-    bot.app.get_me = get_me
-    monkeypatch.setattr(serverless, "check_app", lambda app_id: {"status": "missing", "http_status": 404, "error_type": "APP_NOT_FOUND"})
-    assert asyncio.run(bot.check_inline_mode()) is True
-    assert i18n.t("TUI_SERVERLESS_WARN", "en", app_id=123456) in capsys.readouterr().err
-    assert bot.serverless_status["status"] == "missing"
-    html = xscreens.subs_screen(bot.xray.view(), []).to_html()
-    assert i18n.t("TGCLOUD_NOT_ENABLED", "en").replace(">", "&gt;") in html
-
-
-def test_serverless_input_shows_progress_then_both_subscription_links(tmp_path: Path, monkeypatch) -> None:
-    bot = make_bot(tmp_path)
-    token = "app123456:" + "A" * 32
-    bot.state.xray.sub_address = "203.0.113.10"
-    bot.state.xray.tunnel_host = "obhod.tail1234.ts.net"
-    bot.state.xray.tunnel_enabled = True
-    inbound = make_inbound()
-    bot.state.xray.add(inbound)
-    uploaded = []
-    monkeypatch.setattr(serverless, "verify_token", lambda value: {"app_id": "123456", "revision": 7})
-    monkeypatch.setattr(serverless, "publish_static", lambda value, files: uploaded.append(dict(files)) or {})
-    monkeypatch.setattr(serverless, "validate_subscription", lambda value, url, links: list(links))
-
-    asyncio.run(bot.dispatch_input(7, "xr_tgcloud_key", "-", token))
-
-    assert len(bot.sent) == 2
-    progress = bot.sent[0].to_html()
-    final = bot.sent[-1].to_html()
-    assert i18n.t("TGCLOUD_CONNECTING", "en") in progress
-    assert "app123456.tgcloud.ai/" in final
-    assert "base64/base64" not in final
-    assert "obhod.tail1234.ts.net" in final
-    assert i18n.t("TGCLOUD_SUB", "en") in final
-    assert uploaded and len(uploaded[-1]) == 1
-    assert bot.state.xray.tgcloud_app_id == "123456"
-    assert bot.xray.tgcloud_token == token
-    key_file = bot.xray.tgcloud_key_path()
-    assert key_file.read_text(encoding="utf-8") == token
-    assert key_file.stat().st_mode & 0o777 == 0o600
-    assert token not in str(bot.state.to_dict())
-    assert bot.busy is False
-
-
-def test_serverless_rejected_token_shows_error_and_clears_progress(tmp_path: Path, monkeypatch) -> None:
-    bot = make_bot(tmp_path)
-    token = "app123456:" + "A" * 32
-    def reject(_value: str):
-        raise serverless.ServerlessError("invalid Serverless token", 401)
-
-    monkeypatch.setattr(serverless, "verify_token", reject)
-    asyncio.run(bot.dispatch_input(7, "xr_tgcloud_key", "-", token))
-
-    assert len(bot.sent) == 2
-    assert "invalid Serverless token" in bot.sent[-1].to_html()
-    assert bot.state.xray.tgcloud_app_id == ""
-    assert bot.xray.tgcloud_token == ""
-    assert bot.busy is False
 
 
 def test_the_subscription_push_is_off_without_a_permanent_domain(tmp_path: Path) -> None:
@@ -788,3 +725,55 @@ def test_without_env_ports_the_defaults_stay(tmp_path: Path) -> None:
     bot.seed_ports()
     assert bot.state.sub_port == SUB_PORT
     assert bot.state.xray.api_port == API_PORT
+
+
+def test_legacy_cloud_state_does_not_publish_or_read_token(tmp_path: Path, monkeypatch) -> None:
+    bot = make_bot(tmp_path)
+    bot.state.xray.sub_address = "203.0.113.10"
+    bot.state.xray.add(make_inbound())
+    bundle = bot.xray.sub_bundle()
+    original = bot.state.to_dict()
+    original["xray"]["tgcloud_app_id"] = "123456"
+    bot.store.path.write_text(json.dumps(original), encoding="utf-8")
+    bot.store.path.chmod(0o600)
+    key_file = tmp_path / "tgcloud.key"
+    key_file.write_text("obsolete fixture", encoding="utf-8")
+    key_file.chmod(0o600)
+    original_read = Path.read_text
+
+    def guarded_read(path, *args, **kwargs):
+        if path == key_file:
+            raise AssertionError("obsolete credentials must not be read")
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", guarded_read)
+    restarted = make_bot(tmp_path)
+    assert restarted.xray.sub_bundle().path() == bundle.path()
+    assert restarted.xray.sub_bundle().links == bundle.links
+    assert "tgcloud_app_id" not in restarted.state.to_dict()["xray"]
+    assert asyncio.run(restarted.subs_sync(force=True)) is False
+    assert not any(call[0] == "sub-sync" for call in restarted.control.calls)
+    assert key_file.exists()
+    assert "xr_tgcloud_key" not in inline.FIELDS
+    asyncio.run(restarted.dispatch_input(7, "xr_tgcloud_key", "-", "obsolete fixture"))
+    assert restarted.sent
+    assert "obsolete fixture" not in restarted.sent[-1].to_html()
+    assert restarted.busy is False
+    assert key_file.read_bytes() == b"obsolete fixture"
+    restarted.state.xray.tunnel_enabled = True
+    restarted.state.xray.tunnel_host = "obhod.tail1234.ts.net"
+    assert asyncio.run(restarted.subs_sync(force=True)) is True
+    assert restarted.xray.sub_bundle().path() == bundle.path()
+    assert restarted.control.calls[-1][0] == "sub-sync"
+
+
+def test_check_inline_mode_remains_available(tmp_path: Path, capsys) -> None:
+    bot = make_bot(tmp_path)
+
+    async def get_me(refresh: bool = True):
+        return {"id": 123456, "supports_inline_queries": True}
+
+    bot.app.get_me = get_me
+    assert asyncio.run(bot.check_inline_mode()) is True
+    assert "serverless" not in capsys.readouterr().err.lower()
+    assert not hasattr(bot, "serverless_status")

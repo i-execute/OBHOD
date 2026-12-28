@@ -293,11 +293,14 @@ def test_the_xray_registry_is_written_0600(xray, tmp_path: Path) -> None:
     Path(server).write_text("#!/usr/bin/env python3\n")
     xray.port_open = lambda port: False
     xray.has_systemd = lambda: False
-    xray.start_sub = lambda port, path: None
-    payload = json.dumps({"port": 2096, "entries": {"a": {"links": ["vless://x"]}}})
+    running = {"revision": None}
+    xray.start_sub = lambda port, path: running.update(revision=xray.sub_revision(server))
+    xray.sub_listener_revision = lambda port: running["revision"]
+    ident, key = "a" * 64, "b" * 64
+    payload = json.dumps({"port": 2096, "entries": {ident: {"key": key, "links": ["vless://x"]}}})
     xray.cmd_sub_sync({"registry_b64": b64.b64encode(payload.encode()).decode(), "domain": "obhod-test.tail1234.ts.net"}, [])
     assert oct(Path(registry).stat().st_mode)[-3:] == "600"
-    assert json.loads(Path(registry).read_text())["entries"]["a"]["links"] == ["vless://x"]
+    assert json.loads(Path(registry).read_text())["entries"][ident]["links"] == ["vless://x"]
     with pytest.raises(xray.ScriptError):
         xray.cmd_sub_sync({"registry_b64": b64.b64encode(b"not json").decode(), "domain": "obhod-test.tail1234.ts.net"}, [])
 
@@ -318,7 +321,10 @@ def test_the_freeturn_guard_refuses_a_wildcard_port(freeturn) -> None:
 def test_the_freeturn_cidr_list_is_bounded(freeturn) -> None:
     with pytest.raises(freeturn.AgentError):
         freeturn.guard_cidrs({"cidrs": ""})
-    assert freeturn.guard_cidrs({"cidrs": "203.0.113.0/24, 198.51.100.0/24"}) == ["203.0.113.0/24", "198.51.100.0/24"]
+    assert freeturn.guard_cidrs({"cidrs": "5.143.224.0/24, 37.9.13.0/24"}) == ["5.143.224.0/24", "37.9.13.0/24"]
+    for reserved in ("203.0.113.0/24", "198.51.100.0/24"):
+        with pytest.raises(freeturn.AgentError):
+            freeturn.guard_cidrs({"cidrs": reserved})
     for bad in ("0.0.0.0/0", "not-an-ip", "203.0.113.0/33", "::/0", "203.0.113.0/24; rm -rf /"):
         with pytest.raises(freeturn.AgentError):
             freeturn.guard_cidrs({"cidrs": bad})
@@ -370,7 +376,11 @@ def test_the_tunnel_up_runs_tailscale_and_the_funnel(xray, monkeypatch) -> None:
     def fake_run(argv, timeout=180, check=False):
         seen.append(argv)
         if argv[1] == "funnel" and "status" in argv:
-            return 0, "https://obhod.tail1234.ts.net"
+            selected = next((arg.split("=")[1] for cmd in reversed(seen) if "funnel" in cmd and "--bg" in cmd for arg in cmd if arg.startswith("--https=")), "")
+            if not selected:
+                return 0, "{}"
+            name = "obhod.tail1234.ts.net:" + selected
+            return 0, json.dumps({"TCP": {selected: {"HTTPS": True}}, "Web": {name: {"Handlers": {"/": {"Proxy": "http://127.0.0.1:2096"}}}}, "AllowFunnel": {name: True}})
         if argv[1] == "status":
             return 0, '{"BackendState": "Running", "Self": {"DNSName": "obhod.tail1234.ts.net."}}'
         if argv[1] == "version":
@@ -381,9 +391,10 @@ def test_the_tunnel_up_runs_tailscale_and_the_funnel(xray, monkeypatch) -> None:
     monkeypatch.setattr(xray, "run", fake_run)
     state, error = xray.cmd_tunnel_up({"key": "tskey-auth-" + "a" * 20, "hostname": "obhod", "port": "2096"}, [])
     assert error is None
-    assert state["url"] == "https://obhod.tail1234.ts.net"
+    assert state["url"] in {"https://obhod.tail1234.ts.net:8443", "https://obhod.tail1234.ts.net:10000"}
     assert state["funnel"] is True
-    assert any(any("--authkey=tskey-auth-" in item for item in cmd) for cmd in seen)
+    assert any(any(item.startswith("--auth-key=file:") for item in cmd) for cmd in seen)
+    assert all("tskey-auth-" not in item for cmd in seen for item in cmd)
     assert any(any("http://127.0.0.1:2096" in item for item in cmd) for cmd in seen)
 
 

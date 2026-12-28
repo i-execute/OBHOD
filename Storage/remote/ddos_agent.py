@@ -36,8 +36,14 @@ MAX_OUTPUT = 1048576
 MAX_RKN_BYTES = 4194304
 MAX_ZHEX_CHARS = 524288
 MAX_CUSTOM_ENTRIES = 512
-MIN_V4_PREFIX = 12
-MIN_V6_PREFIX = 28
+MIN_V4_PREFIX = 16
+MIN_V6_PREFIX = 29
+MAX_SOURCE_ENTRIES = 65536
+MAX_SOURCE_V4_COVERAGE = 2 ** 20
+MAX_SOURCE_V6_COVERAGE = 2 ** 102
+METER_SETS = ("syn_meter", "conn_meter", "udp_meter", "icmp_meter", "scan_meter")
+TUPLE_SETS = frozenset(("syn_flood", "conn_flood", "udp_flood", "syn_meter", "conn_meter", "udp_meter"))
+RULE_SCHEMA = "obhod_ddos_v2"
 MIN_MANUAL_V4_PREFIX = 8
 MIN_MANUAL_V6_PREFIX = 24
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -506,8 +512,14 @@ LOCAL_V6 = (
 )
 
 
+def transition_network(net):
+    if net.version != 6:
+        return False
+    return any(net.overlaps(ipaddress.ip_network(item)) for item in ("::ffff:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48", "2001::/32", "2002::/16"))
+
+
 def non_global_or_unsafe(net):
-    if net.is_loopback or net.is_link_local or net.is_multicast or net.is_unspecified:
+    if net.is_loopback or net.is_link_local or net.is_multicast or net.is_unspecified or transition_network(net):
         return True
     if isinstance(net, ipaddress.IPv4Network):
         return any(net.overlaps(loc) for loc in LOCAL_V4)
@@ -519,10 +531,10 @@ def clean_entry(raw, allow_private=False):
     if not token or CONTROL_RE.search(token):
         return ""
     try:
-        net = ipaddress.ip_network(token, strict=False)
+        net = ipaddress.ip_network(token, strict=True)
     except ValueError:
         return ""
-    if net.is_unspecified or net.is_multicast:
+    if net.is_unspecified or net.is_multicast or transition_network(net):
         return ""
     if not allow_private:
         if non_global_or_unsafe(net):
@@ -567,7 +579,7 @@ def clean_ban_entry(raw):
     if not token or CONTROL_RE.search(token):
         return ""
     try:
-        net = ipaddress.ip_network(token, strict=False)
+        net = ipaddress.ip_network(token, strict=True)
     except ValueError:
         return ""
     if non_global_or_unsafe(net):
@@ -607,6 +619,24 @@ def exempt_entries(entries):
     return out[:MAX_CUSTOM_ENTRIES]
 
 
+def turn_entries(entries):
+    out = []
+    for item in parse_entries(entries, allow_private=True):
+        network = ipaddress.ip_network(item, strict=True)
+        if network.prefixlen != network.max_prefixlen or non_global_or_unsafe(network) or not network.is_global or is_forbidden_exemption(item):
+            continue
+        out.append(str(network.network_address))
+    return out[:MAX_CUSTOM_ENTRIES]
+
+
+def split_bans(entries):
+    v4, v6 = [], []
+    for item in ban_entries(entries):
+        net = ipaddress.ip_network(item, strict=True)
+        (v4 if net.version == 4 else v6).append(net)
+    return [str(net) for net in ipaddress.collapse_addresses(v4)], [str(net) for net in ipaddress.collapse_addresses(v6)]
+
+
 def split_collapsed_entries(entries, allow_private=False):
     v4 = []
     v6 = []
@@ -625,18 +655,38 @@ def split_collapsed_entries(entries, allow_private=False):
     )
 
 
+def bounded_source_family(networks, min_prefix, max_coverage):
+    collapsed = list(ipaddress.collapse_addresses(networks))
+    if sum(net.num_addresses for net in collapsed) > max_coverage:
+        return None
+    out = []
+    for net in collapsed:
+        if net.prefixlen < min_prefix:
+            count = 2 ** (min_prefix - net.prefixlen)
+            if len(out) + count > MAX_SOURCE_ENTRIES:
+                return None
+            out.extend(str(item) for item in net.subnets(new_prefix=min_prefix))
+        else:
+            out.append(str(net))
+        if len(out) > MAX_SOURCE_ENTRIES:
+            return None
+    return out
+
+
 def sanitize_rkn_networks(lines):
     v4 = []
     v6 = []
-    for raw_line in lines:
+    for index, raw_line in enumerate(lines):
+        if index >= MAX_SOURCE_ENTRIES:
+            return [], []
         token = str(raw_line or "").strip()
         if not token or CONTROL_RE.search(token):
             continue
         try:
-            net = ipaddress.ip_network(token, strict=False)
+            net = ipaddress.ip_network(token, strict=True)
         except ValueError:
             continue
-        if non_global_or_unsafe(net):
+        if non_global_or_unsafe(net) or not net.is_global or net.is_reserved:
             continue
         if isinstance(net, ipaddress.IPv4Network):
             if net.prefixlen < MIN_V4_PREFIX or any(net.overlaps(p) for p in PROTECTED_V4) or is_forbidden_exemption(str(net)):
@@ -646,10 +696,11 @@ def sanitize_rkn_networks(lines):
             if net.prefixlen < MIN_V6_PREFIX or any(net.overlaps(p) for p in PROTECTED_V6):
                 continue
             v6.append(net)
-    return (
-        [str(net) for net in ipaddress.collapse_addresses(v4) if not is_forbidden_exemption(str(net))],
-        [str(net) for net in ipaddress.collapse_addresses(v6)],
-    )
+    out4 = bounded_source_family(v4, MIN_V4_PREFIX, MAX_SOURCE_V4_COVERAGE)
+    out6 = bounded_source_family(v6, MIN_V6_PREFIX, MAX_SOURCE_V6_COVERAGE)
+    if out4 is None or out6 is None or len(out4) + len(out6) > MAX_SOURCE_ENTRIES:
+        return [], []
+    return out4, out6
 
 
 def decode_rkn_zhex(blob):
@@ -660,27 +711,60 @@ def decode_rkn_zhex(blob):
         compressed = bytes.fromhex(clean)
         decomp = zlib.decompressobj()
         raw = decomp.decompress(compressed, MAX_RKN_BYTES)
-        if decomp.unconsumed_tail:
+        if decomp.unconsumed_tail or decomp.unused_data or not decomp.eof:
             return [], []
         parsed = json.loads(raw.decode("utf-8"))
-    except (ValueError, zlib.error, UnicodeDecodeError, json.JSONDecodeError):
+    except (ValueError, zlib.error, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return [], []
-    if not isinstance(parsed, dict):
+    if not isinstance(parsed, dict) or set(parsed) != {"v4", "v6"}:
         return [], []
-    rv4 = parsed.get("v4") if isinstance(parsed.get("v4"), list) else []
-    rv6 = parsed.get("v6") if isinstance(parsed.get("v6"), list) else []
-    return sanitize_rkn_networks([*(str(x) for x in rv4), *(str(x) for x in rv6)])
+    return validated_rkn_payload(parsed)
+
+
+def validated_rkn_payload(parsed):
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("v4"), list) or not isinstance(parsed.get("v6"), list):
+        return [], []
+    rv4, rv6 = parsed["v4"], parsed["v6"]
+    if len(rv4) + len(rv6) > MAX_SOURCE_ENTRIES:
+        return [], []
+    for version, values, min_prefix, protected in ((4, rv4, MIN_V4_PREFIX, PROTECTED_V4), (6, rv6, MIN_V6_PREFIX, PROTECTED_V6)):
+        for item in values:
+            if not isinstance(item, str):
+                return [], []
+            try:
+                net = ipaddress.ip_network(item, strict=True)
+            except ValueError:
+                return [], []
+            if net.version != version or net.prefixlen < min_prefix or non_global_or_unsafe(net) or not net.is_global or net.is_reserved or any(net.overlaps(p) for p in protected) or is_forbidden_exemption(item):
+                return [], []
+    return sanitize_rkn_networks([*rv4, *rv6])
 
 
 def load_rkn_subnets(flags):
-    cached = read_json(rkn_path(flags))
-    if cached:
-        rv4 = cached.get("v4") if isinstance(cached.get("v4"), list) else []
-        rv6 = cached.get("v6") if isinstance(cached.get("v6"), list) else []
-        v4, v6 = sanitize_rkn_networks([*(str(x) for x in rv4), *(str(x) for x in rv6)])
-        if v4 or v6:
-            return v4, v6, str(cached.get("updated_at") or "cache")
+    target = rkn_path(flags)
+    try:
+        fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022 or info.st_nlink != 1 or info.st_size > MAX_RKN_BYTES * 2:
+                raise ValueError("unsafe cached source data")
+            raw = file.read(MAX_RKN_BYTES * 2 + 1)
+        if len(raw) > MAX_RKN_BYTES * 2:
+            raise ValueError("oversized cached source data")
+        cached = json.loads(raw)
+        if not isinstance(cached, dict) or not isinstance(cached.get("v4"), list) or not isinstance(cached.get("v6"), list):
+            raise ValueError("invalid cached source data")
+        v4, v6 = validated_rkn_payload(cached)
+        if not v4 and not v6:
+            raise ValueError("cached source data has no valid entries")
+        return v4, v6, str(cached.get("updated_at") or "cache")[:80]
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        raise DDosError("bad_rkn_bundle", "saved source cache is invalid; firewall was not changed", "sources") from None
     sv4, sv6 = decode_rkn_zhex(RKN_SEED_ZHEX)
+    if not sv4 and not sv6:
+        raise DDosError("bad_rkn_bundle", "bundled source list is invalid", "sources")
     return sv4, sv6, "builtin"
 
 
@@ -758,7 +842,8 @@ def run(argv, timeout=TIMEOUT):
         return 127, "", str(exc.strerror or exc)
     except subprocess.TimeoutExpired:
         return 124, "", "timeout"
-    limit = MAX_RKN_BYTES * 4 if len(argv) >= 3 and argv[1:3] == ["list", "table"] else MAX_OUTPUT
+    large_read = argv[1:3] == ["list", "table"] or argv[1:5] == ["-j", "-n", "list", "set"]
+    limit = MAX_RKN_BYTES * 4 if large_read else MAX_OUTPUT
     return proc.returncode, proc.stdout.decode("utf-8", "replace")[:limit], proc.stderr.decode("utf-8", "replace")[:4096]
 
 
@@ -845,7 +930,7 @@ def policy_from(raw, flags):
         "manual_bans": ban_entries(base.get("manual_bans")),
         "unbanned": exempt_entries(base.get("unbanned"))[:64],
     }
-    policy["turn_allow"] = exempt_entries(base.get("turn_allow")) if policy["freeturn_ports"] else []
+    policy["turn_allow"] = turn_entries(base.get("turn_allow")) if policy["freeturn_ports"] else []
     return policy
 
 
@@ -900,6 +985,21 @@ def render_interval_set(name, family_type, elements):
     return out
 
 
+def render_simple_set(name, kind, entries):
+    values = ", ".join(str(item) for item in entries)
+    return ["  set %s { type %s;%s }" % (name, kind, " elements = { %s };" % values if values else "")]
+
+
+def scoped_turn_sets(policy):
+    peers = turn_entries(policy.get("turn_allow") or []) if policy.get("freeturn_ports") else []
+    return {
+        "freeturn_ports": [int(item) for item in str(policy.get("freeturn_ports") or "").split(",") if item],
+        "udp_detector_ports": [int(item) for item in udp_detector_ports(policy)],
+        "turn_allow_v4": [item for item in peers if ipaddress.ip_address(item).version == 4],
+        "turn_allow_v6": [item for item in peers if ipaddress.ip_address(item).version == 6],
+    }
+
+
 def ssh_safety_entries(flags):
     found = []
     raw = str(flags.get("ssh_session", "") or os.environ.get("SSH_CONNECTION", ""))
@@ -946,9 +1046,8 @@ def rules_text(policy, flags=None, ssh_safety=None):
     active_flags = flags or {}
     durable_allow = persistent_allowlist(active_flags, create=False)
     allow_v4, allow_v6 = split_collapsed_entries(exempt_entries([*(policy.get("rkn_allow") or []), *durable_allow]), allow_private=True)
-    turn_v4, turn_v6 = split_collapsed_entries(policy.get("turn_allow") or [], allow_private=True)
-    freeturn_ports = [item for item in str(policy.get("freeturn_ports") or "").split(",") if item]
-    ban_v4, ban_v6 = split_collapsed_entries(ban_entries(policy.get("manual_bans") or []), allow_private=True)
+    turn_sets = scoped_turn_sets(policy)
+    ban_v4, ban_v6 = split_bans(policy.get("manual_bans") or [])
     rkn_v4, rkn_v6 = [], []
     if policy.get("rkn_enabled", True):
         rkn_v4, rkn_v6, _stamp = load_rkn_subnets(active_flags)
@@ -958,8 +1057,9 @@ def rules_text(policy, flags=None, ssh_safety=None):
     ]
     lines.extend(render_interval_set("rkn_allow_v4", "ipv4_addr", allow_v4))
     lines.extend(render_interval_set("rkn_allow_v6", "ipv6_addr", allow_v6))
-    lines.extend(render_interval_set("turn_allow_v4", "ipv4_addr", turn_v4))
-    lines.extend(render_interval_set("turn_allow_v6", "ipv6_addr", turn_v6))
+    for name, kind in (("freeturn_ports", "inet_service"), ("udp_detector_ports", "inet_service"), ("turn_allow_v4", "ipv4_addr"), ("turn_allow_v6", "ipv6_addr")):
+        lines.extend(render_simple_set(name, kind, turn_sets[name]))
+    lines.append("  chain %s { }" % RULE_SCHEMA)
     lines.extend(render_interval_set("manual_ban_v4", "ipv4_addr", ban_v4))
     lines.extend(render_interval_set("manual_ban_v6", "ipv6_addr", ban_v6))
     lines.extend(render_interval_set("rkn_v4", "ipv4_addr", rkn_v4))
@@ -971,21 +1071,10 @@ def rules_text(policy, flags=None, ssh_safety=None):
             elements = ", ".join("%s . %d" % item for item in values)
             lines.append("  set %s { type %s . inet_service; flags timeout; timeout 30m; elements = { %s }; }" % (name, family_type, elements))
     exceptions = parse_rkn_exceptions(policy.get("rkn_exceptions"))
-    if exceptions and (rkn_v4 or rkn_v6):
-        lines.append("  chain rkn_check {")
-        for entry in exceptions:
-            address, proto, port = entry.split()
-            family = "ip6" if ":" in address else "ip"
-            lines.append("    %s saddr %s %s dport %s return" % (family, address, proto, port))
-        for family, set_name, enabled in (("ip", "rkn_v4", rkn_v4), ("ip6", "rkn_v6", rkn_v6)):
-            if enabled:
-                lines.append("    ct state established,related %s saddr @%s return" % (family, set_name))
-                if policy.get("rkn_logging", True):
-                    lines.append('    %s saddr @%s limit rate 10/minute burst 5 packets log prefix "OBHOD-RKN-%s: " level warn' % (family, set_name, "v6" if family == "ip6" else "v4"))
-                lines.append("    %s saddr @%s counter drop" % (family, set_name))
-        lines.append("  }")
-    for name in SETS:
-        lines.append("  set %s { type ipv4_addr; flags dynamic, timeout; timeout %ds; size %d; }" % (name, policy["ban_timeout"], policy["set_size"]))
+    for name in (*SETS, *METER_SETS):
+        kind = "ipv4_addr . inet_service" if name in TUPLE_SETS else "ipv4_addr"
+        timeout = min(policy["ban_timeout"], 60) if name in METER_SETS else policy["ban_timeout"]
+        lines.append("  set %s { type %s; flags dynamic, timeout; timeout %ds; size %d; }" % (name, kind, timeout, policy["set_size"]))
     lines.extend(
         [
             "  chain input {",
@@ -1013,73 +1102,43 @@ def rules_text(policy, flags=None, ssh_safety=None):
         lines.append("    ip saddr @manual_ban_v4 counter drop")
     if ban_v6:
         lines.append("    ip6 saddr @manual_ban_v6 counter drop")
-    if turn_v4 and freeturn_ports:
-        lines.append("    ip saddr @turn_allow_v4 udp dport %s accept" % port_set(policy, freeturn_ports))
-    if turn_v6 and freeturn_ports:
-        lines.append("    ip6 saddr @turn_allow_v6 udp dport %s accept" % port_set(policy, freeturn_ports))
-    if exceptions and (rkn_v4 or rkn_v6):
-        lines.append("    jump rkn_check")
-    if rkn_v4 and not exceptions:
-        lines.append("    ct state established,related ip saddr @rkn_v4 accept")
-        if policy.get("rkn_logging", True):
-            lines.append('    ip saddr @rkn_v4 limit rate 10/minute burst 5 packets log prefix "OBHOD-RKN-v4: " level warn')
-        lines.append("    ip saddr @rkn_v4 counter drop")
-    if rkn_v6 and not exceptions:
-        lines.append("    ct state established,related ip6 saddr @rkn_v6 accept")
-        if policy.get("rkn_logging", True):
-            lines.append('    ip6 saddr @rkn_v6 limit rate 10/minute burst 5 packets log prefix "OBHOD-RKN-v6: " level warn')
-        lines.append("    ip6 saddr @rkn_v6 counter drop")
-    for name in SETS:
-        if name == "udp_flood" and freeturn_ports:
-            lines.append("    udp dport != %s ip saddr @%s counter drop" % (port_set(policy, freeturn_ports), name))
-        else:
-            lines.append("    ip saddr @%s counter drop" % name)
-    detector_ports = udp_detector_ports(policy)
-    lines.extend(
-        [
-            "    ct state new tcp flags & (fin|syn|rst|ack) == syn update @syn_flood { ip saddr limit rate over %d/second burst %d packets } counter accept" % (policy["syn_rate"], policy["syn_burst"]),
-            "    ct state new update @conn_flood { ip saddr limit rate over %d/second burst %d packets }" % (policy["conn_rate"], policy["conn_burst"]),
-        ]
-    )
-    if detector_ports:
-        lines.append("    udp dport %s update @udp_flood { ip saddr limit rate over %d/second burst %d packets }" % (port_set(policy, detector_ports), policy["udp_rate"], policy["udp_burst"]))
-    lines.extend(
-        [
-            "    icmp type echo-request update @icmp_flood { ip saddr limit rate over %d/second burst %d packets }" % (policy["icmp_rate"], policy["icmp_burst"]),
-            "    tcp dport != %s tcp flags & (fin|syn|rst|ack) == syn update @port_scan { ip saddr limit rate over 60/second burst 60 packets }" % port_set(policy),
-            "    counter accept",
-            "  }",
-            "}",
-        ]
-    )
+    lines.extend([
+        "    ip saddr @turn_allow_v4 udp dport @freeturn_ports accept",
+        "    ip6 saddr @turn_allow_v6 udp dport @freeturn_ports accept",
+        "    ct state established,related accept",
+    ])
+    for entry in exceptions:
+        address, proto, port = entry.split()
+        family = "ip6" if ":" in address else "ip"
+        lines.append("    %s saddr %s %s dport %s accept" % (family, address, proto, port))
+    for family, set_name, enabled in (("ip", "rkn_v4", rkn_v4), ("ip6", "rkn_v6", rkn_v6)):
+        if enabled:
+            if policy.get("rkn_logging", True):
+                lines.append('    %s saddr @%s limit rate 10/minute burst 5 packets log prefix "OBHOD-RKN-%s: " level warn' % (family, set_name, "v6" if family == "ip6" else "v4"))
+            lines.append("    %s saddr @%s counter drop" % (family, set_name))
+    lines.extend([
+        "    ct state new tcp flags & (fin|syn|rst|ack) == syn ip saddr . tcp dport @syn_flood counter drop",
+        "    ct state new meta l4proto tcp ip saddr . tcp dport @conn_flood counter drop",
+        "    udp dport @udp_detector_ports ip saddr . udp dport @udp_flood counter drop",
+        "    icmp type echo-request ip saddr @icmp_flood counter drop",
+        "    ct state new tcp dport != %s tcp flags & (fin|syn|rst|ack) == syn ip saddr @port_scan counter drop" % port_set(policy),
+        "    ct state new tcp flags & (fin|syn|rst|ack) == syn update @syn_meter { ip saddr . tcp dport limit rate over %d/second burst %d packets } add @syn_flood { ip saddr . tcp dport } counter drop" % (policy["syn_rate"], policy["syn_burst"]),
+        "    ct state new meta l4proto tcp update @conn_meter { ip saddr . tcp dport limit rate over %d/second burst %d packets } add @conn_flood { ip saddr . tcp dport } counter drop" % (policy["conn_rate"], policy["conn_burst"]),
+        "    udp dport @udp_detector_ports update @udp_meter { ip saddr . udp dport limit rate over %d/second burst %d packets } add @udp_flood { ip saddr . udp dport } counter drop" % (policy["udp_rate"], policy["udp_burst"]),
+        "    icmp type echo-request update @icmp_meter { ip saddr limit rate over %d/second burst %d packets } add @icmp_flood { ip saddr } counter drop" % (policy["icmp_rate"], policy["icmp_burst"]),
+        "    ct state new tcp dport != %s tcp flags & (fin|syn|rst|ack) == syn update @scan_meter { ip saddr limit rate over 60/second burst 60 packets } add @port_scan { ip saddr } counter drop" % port_set(policy),
+        "    counter accept",
+        "  }",
+        "}",
+    ])
     return "\n".join(lines) + "\n"
 
 
-SYSCTL_ROWS = (
-    ("net.ipv4.tcp_syncookies", "1"),
-    ("net.ipv4.tcp_max_syn_backlog", "8192"),
-    ("net.ipv4.tcp_synack_retries", "2"),
-    ("net.ipv4.tcp_syn_retries", "3"),
-    ("net.ipv4.tcp_fin_timeout", "15"),
-    ("net.ipv4.tcp_rfc1337", "1"),
-    ("net.ipv4.tcp_mtu_probing", "1"),
-    ("net.ipv4.ip_local_port_range", "10240 65000"),
-    ("net.ipv4.conf.all.rp_filter", "2"),
-    ("net.ipv4.conf.all.accept_source_route", "0"),
-    ("net.ipv4.conf.all.accept_redirects", "0"),
-    ("net.ipv4.conf.all.send_redirects", "0"),
-    ("net.ipv4.icmp_echo_ignore_broadcasts", "1"),
-    ("net.ipv4.icmp_ignore_bogus_error_responses", "1"),
-    ("net.core.somaxconn", "4096"),
-    ("net.core.netdev_max_backlog", "16384"),
-    ("net.core.default_qdisc", "fq"),
-    ("net.ipv4.tcp_congestion_control", "bbr"),
-    ("net.netfilter.nf_conntrack_max", "262144"),
-)
+SYSCTL_NOTE = "global network sysctl settings were left unchanged; any legacy file was retained"
 
 
 def sysctl_text():
-    return "".join("%s = %s\n" % (key, value) for key, value in SYSCTL_ROWS)
+    return ""
 
 
 def systemd_arg(value):
@@ -1142,11 +1201,11 @@ def rule_label(line):
         return "rkn_drop" if "drop" in text else ""
     if "@manual_ban_" in text:
         return "manual_drop" if "drop" in text else ""
+    for name, meter, label in zip(SETS, METER_SETS, ("syn_new", "conn_new", "udp_new", "icmp_new", "scan_new")):
+        if "update @" + name in text or "update @" + meter in text:
+            return label
     for name in SETS:
-        if "update @" + name in text:
-            return "syn_new" if name == "syn_flood" else ("conn_new" if name == "conn_flood" else ("udp_new" if name == "udp_flood" else ("icmp_new" if name == "icmp_flood" else "scan_new")))
-    for name in SETS:
-        if "ip saddr @" + name in text:
+        if "@" + name in text and "drop" in text:
             return name.replace("_flood", "_drop").replace("port_scan", "scan_drop")
     if "0x0" in text:
         return "null"
@@ -1185,23 +1244,39 @@ def counters_of(body):
     return values
 
 
+def brace_content(text, opening):
+    depth = 1
+    for index in range(opening + 1, len(text)):
+        char = text[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[opening + 1:index]
+    return ""
+
+
 def set_elements(body, name):
     text = str(body or "")
-    start = text.find("set " + name + " {")
-    if start < 0:
+    matches = list(re.finditer(r"(?m)^\s*set\s+" + re.escape(name) + r"\s*\{", text))
+    if len(matches) != 1:
         return []
-    end = text.find("\n  }", start)
-    chunk = text[start:end if end > 0 else start + 4096]
+    chunk = brace_content(text, matches[0].end() - 1)
+    elements = re.search(r"\belements\s*=\s*\{", chunk)
+    if elements is None:
+        return []
     found = []
-    for match in ELEMENT.finditer(chunk):
-        candidate = match.group(1)
+    for match in ELEMENT.finditer(brace_content(chunk, elements.end() - 1)):
         try:
-            address = str(ipaddress.IPv4Address(candidate))
+            address = str(ipaddress.IPv4Address(match.group(1)))
         except ValueError:
             continue
         if address not in found:
             found.append(address)
-    return found[:64]
+            if len(found) >= 64:
+                break
+    return found
 
 
 def table_text(flags):
@@ -1398,7 +1473,8 @@ def live_rate_consistency(body, policy):
     if len(body) >= MAX_RKN_BYTES * 4:
         return "unknown"
     for name, rate_key, burst_key in (("syn_flood", "syn_rate", "syn_burst"), ("conn_flood", "conn_rate", "conn_burst"), ("udp_flood", "udp_rate", "udp_burst"), ("icmp_flood", "icmp_rate", "icmp_burst")):
-        matches = re.findall(r"(?m)^.*\bupdate\s+@" + name + r"\s*\{[^\n]*?\blimit\s+rate\s+over\s+(\d+)/second\s+burst\s+(\d+)\s+packets\b", body)
+        meter = METER_SETS[SETS.index(name)]
+        matches = re.findall(r"(?m)^.*\bupdate\s+@(?:" + name + "|" + meter + r")\s*\{[^\n]*?\blimit\s+rate\s+over\s+(\d+)/second\s+burst\s+(\d+)\s+packets\b", body)
         if len(matches) != 1:
             return "unknown"
         if (int(matches[0][0]), int(matches[0][1])) != (policy[rate_key], policy[burst_key]):
@@ -1419,7 +1495,13 @@ def status(flags):
     if not present and inspection == "absent":
         why = ""
     counters = counters_of(body) if present else {}
-    rkn_v4, rkn_v6, rkn_updated = load_rkn_subnets(flags)
+    try:
+        rkn_v4, rkn_v6, rkn_updated = load_rkn_subnets(flags)
+        cached = (rkn_v4, rkn_v6)
+    except DDosError:
+        rkn_v4, rkn_v6, rkn_updated = [], [], ""
+        cached = None
+    rkn_consistency = rkn_status_consistency(flags, policy, body, inspection, cached)
     rkn_on = bool(present and ("@rkn_v4" in body or "@rkn_v6" in body))
     schedule = schedule_status(flags)
     payload = {
@@ -1443,6 +1525,7 @@ def status(flags):
         "notice": why,
         "saved_policy_consistency": saved_policy_consistency(flags),
         "live_rate_consistency": live_rate_consistency(body, policy),
+        "live_rkn_consistency": rkn_consistency,
         "reconcile_fingerprint": reconcile_fingerprint(flags, policy) if not os.path.lexists(wal_path(flags)) else "",
         "policy_transaction": wal_state(flags),
         "rkn_enabled": rkn_on,
@@ -1452,6 +1535,10 @@ def status(flags):
         "timer_active": schedule["active"],
         "timer_configured": schedule["configured"],
         "timer_mode": schedule["mode"],
+        "timer_confirmed": schedule["confirmed"],
+        "timer_active_known": schedule["active_known"],
+        "timer_absent": schedule["absent"],
+        "timer_token": schedule["token"],
     }
     if not payload["installed"] and not why:
         payload["notice"] = "rules are not written yet"
@@ -1495,16 +1582,30 @@ def persist_firewall_backup(flags, tool):
     return target
 
 
+def owned_ddos_table(body):
+    if not re.match(r"^\s*table\s+inet\s+" + re.escape(TABLE) + r"\s*\{", body):
+        return False
+    if re.search(r"\bchain\s+" + RULE_SCHEMA + r"\s*\{", body):
+        return True
+    return (re.search(r"\bchain\s+input\s*\{", body) is not None
+            and all(re.search(r"\bset\s+" + name + r"\s*\{", body) for name in SETS)
+            and all("update @" + name in body for name in SETS if name != "udp_flood")
+            and re.search(r"\btype\s+filter\s+hook\s+input\b", body) is not None)
+
+
 def nft_checkpoint(flags, tool):
     code, tables, err = run([tool, "list", "tables"])
-    if code != 0 or len(tables) >= MAX_OUTPUT:
-        raise DDosError("snapshot_failed", "cannot inspect nft tables safely: " + (err or "listing unavailable or too large")[:120], "apply")
-    present = bool(re.search(r"(?m)^\s*table\s+inet\s+" + re.escape(TABLE) + r"\s*$", tables))
+    rows = [line.strip() for line in tables.splitlines() if line.strip()]
+    if code != 0 or len(tables) >= MAX_OUTPUT or not all(re.fullmatch(r"table\s+(?:ip|ip6|inet|arp|bridge|netdev)\s+\S+", line) for line in rows):
+        raise DDosError("snapshot_failed", "cannot inspect nft tables safely: " + (err or "listing unavailable or malformed")[:120], "apply")
+    present = any(row.split() == ["table", "inet", TABLE] for row in rows)
     if not present:
         return ""
     code, body, err = run([tool, "list", "table", "inet", TABLE])
     if code != 0 or len(body) >= MAX_RKN_BYTES * 4 or not re.match(r"^\s*table\s+inet\s+" + re.escape(TABLE) + r"\s*\{", body):
         raise DDosError("snapshot_failed", "cannot capture complete existing nft table: " + (err or "invalid or oversized snapshot")[:120], "apply")
+    if not owned_ddos_table(body):
+        raise DDosError("foreign_table", "the nft table ownership is unverified; firewall was not changed", "apply")
     return body
 
 
@@ -1548,7 +1649,89 @@ def add_ssh_safety(body, safety):
     return body
 
 
-def apply_rules(flags, policy, prepared=None):
+def inspect_live_rkn_sets(flags, tool, expected, table=None):
+    try:
+        if table is None:
+            table = nft_checkpoint(flags, tool)
+        if not table:
+            return "unknown"
+        for name, kind, version, values in (("rkn_v4", "ipv4_addr", 4, expected[0]), ("rkn_v6", "ipv6_addr", 6, expected[1])):
+            present = bool(re.search(r"\bset\s+" + name + r"\s*\{", table))
+            if present != bool(values):
+                return "mismatch"
+            if not present:
+                continue
+            code, out, _err = run([tool, "-j", "-n", "list", "set", "inet", TABLE, name], timeout=15)
+            if code or len(out) >= MAX_RKN_BYTES * 4:
+                return "unknown"
+            rows = json.loads(out).get("nftables")
+            entries = [item["set"] for item in rows if isinstance(item, dict) and isinstance(item.get("set"), dict)]
+            if len(entries) != 1:
+                return "unknown"
+            item = entries[0]
+            if (item.get("family"), item.get("table"), item.get("name"), item.get("type")) != ("inet", TABLE, name, kind):
+                return "unknown"
+            elements = item.get("elem", [])
+            if not isinstance(elements, list) or len(elements) > MAX_SOURCE_ENTRIES:
+                return "unknown"
+            found = []
+            for value in elements:
+                if isinstance(value, dict) and set(value) == {"elem"} and isinstance(value["elem"], dict):
+                    value = value["elem"].get("val")
+                if isinstance(value, str):
+                    nets = [ipaddress.ip_network(value, strict=True)]
+                elif isinstance(value, dict) and set(value) == {"prefix"}:
+                    part = value["prefix"]
+                    if not isinstance(part, dict) or type(part.get("len")) is not int:
+                        return "unknown"
+                    nets = [ipaddress.ip_network((part.get("addr"), part["len"]), strict=True)]
+                elif isinstance(value, dict) and set(value) == {"range"}:
+                    pair = value["range"]
+                    if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(part, str) for part in pair):
+                        return "unknown"
+                    nets = list(ipaddress.summarize_address_range(ipaddress.ip_address(pair[0]), ipaddress.ip_address(pair[1])))
+                else:
+                    return "unknown"
+                if any(net.version != version for net in nets) or len(found) + len(nets) > MAX_SOURCE_ENTRIES:
+                    return "unknown"
+                found.extend(nets)
+            actual = list(ipaddress.collapse_addresses(found))
+            wanted = list(ipaddress.collapse_addresses(ipaddress.ip_network(value, strict=True) for value in values))
+            if actual != wanted:
+                return "mismatch"
+        return "matched"
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, DDosError):
+        return "unknown"
+
+def live_rkn_sets(flags, tool, expected):
+    return inspect_live_rkn_sets(flags, tool, expected) == "matched"
+
+
+def rkn_status_consistency(flags, policy, body, inspection, cached):
+    if not body:
+        return "not_checked" if inspection == "absent" else "unknown"
+    if (cached is None or len(body) >= MAX_RKN_BYTES * 4 or not owned_ddos_table(body)
+            or not re.search(r"\bchain\s+" + RULE_SCHEMA + r"\s*\{", body)):
+        return "unknown"
+    inputs = list(re.finditer(r"\bchain\s+input\s*\{", body))
+    if len(inputs) != 1:
+        return "mismatch"
+    chain = brace_content(body, inputs[0].end() - 1)
+    if not re.search(r"\btype\s+filter\s+hook\s+input\b", chain):
+        return "mismatch"
+    expected = cached if policy.get("rkn_enabled", True) else ([], [])
+    terminal = re.search(r"(?m)^[ \t]*(?:counter(?:[ \t]+packets[ \t]+\d+[ \t]+bytes[ \t]+\d+)?[ \t]+)?(?:accept|drop|return|reject(?:[ \t]+with[^\n;]+)?)[ \t]*;?[ \t]*$", chain)
+    for family, name, values in (("ip", "rkn_v4", expected[0]), ("ip6", "rkn_v6", expected[1])):
+        drops = list(re.finditer(r"(?m)^[ \t]*" + family + r"[ \t]+saddr[ \t]+@" + name + r"[ \t]+counter(?:[ \t]+packets[ \t]+\d+[ \t]+bytes[ \t]+\d+)?[ \t]+drop[ \t]*;?[ \t]*$", chain))
+        if len(drops) != int(bool(values)) or (drops and terminal and terminal.start() < drops[0].start()):
+            return "mismatch"
+    tool = binary(flags, "nft", NFT)
+    if not tool:
+        return "unknown"
+    return inspect_live_rkn_sets(flags, tool, expected, table=body)
+
+
+def apply_rules(flags, policy, prepared=None, expected_rkn=None):
     persistent_allowlist(flags, create=True)
     tool = ensure_nft(flags)
     target = rules_path(flags)
@@ -1590,9 +1773,10 @@ def apply_rules(flags, policy, prepared=None):
                 raise DDosError("rollback_failed", "rules write failed and saved rules rollback failed: " + str(rollback)[:120], "apply") from exc
             raise
         code, out, err = run([tool, "-f", check])
-        if code != 0:
+        readback_failed = code == 0 and expected_rkn is not None and not live_rkn_sets(flags, tool, expected_rkn)
+        if code != 0 or readback_failed:
             rollback_error = None
-            if code == 124 or code < 0:
+            if code == 124 or code < 0 or readback_failed:
                 try:
                     restore_nft_checkpoint(flags, tool, snapshot)
                 except (OSError, DDosError) as exc:
@@ -1603,7 +1787,7 @@ def apply_rules(flags, policy, prepared=None):
                 rollback_error = rollback_error or exc
             if rollback_error:
                 raise DDosError("rollback_failed", "nft apply failed and rollback could not be confirmed: " + str(rollback_error)[:120], "apply")
-            raise DDosError("apply", (err or out or "nft did not load the ruleset").strip()[:200], "apply")
+            raise DDosError("apply", "live RKN source sets could not be verified" if readback_failed else (err or out or "nft did not load the ruleset").strip()[:200], "apply")
     finally:
         try:
             os.unlink(check)
@@ -1633,6 +1817,8 @@ def restore_rules(flags):
         raise DDosError("restore_failed", "cannot read saved rules or policy: " + str(exc)[:120], "restore")
     if len(body) > MAX_RKN_BYTES * 4 or not body.startswith("table inet %s {\n" % TABLE):
         raise DDosError("bad_rules", "saved rules have unexpected format or size", "restore")
+    if body != rules_text(policy_from(saved_policy, {}), flags):
+        raise DDosError("bad_rules", "saved rules differ from the current safe policy; inspect and reapply", "restore")
     safety = ssh_safety_entries(flags)
     body = add_ssh_safety(body, safety)
     snapshot = nft_checkpoint(flags, tool)
@@ -1662,13 +1848,7 @@ def restore_rules(flags):
 
 
 def apply_sysctl(flags):
-    tool = binary(flags, "sysctl", SYSCTL_BIN)
-    target = sysctl_path(flags)
-    write_atomic(target, sysctl_text())
-    if not tool:
-        return {"written": target, "applied": False, "note": "sysctl is not available"}
-    code, out, err = run([tool, "-p", target])
-    return {"written": target, "applied": code == 0, "note": (err or out).strip()[:160]}
+    return {"written": False, "applied": False, "legacy_file_retained": os.path.lexists(sysctl_path(flags)), "note": SYSCTL_NOTE}
 
 
 def enable_unit(flags, prepared=None):
@@ -1817,12 +1997,40 @@ def install(flags):
     return payload
 
 
-def update_rkn_sets(flags, policy, v4, v6):
+def restore_rkn_sets(flags, tool, before_rkn, transaction):
+    if before_rkn is None:
+        raise DDosError("rollback_failed", "prior source membership was not verified", "apply")
+    if live_rkn_sets(flags, tool, before_rkn):
+        return
+    body = nft_checkpoint(flags, tool)
+    if not body or not re.search(r"\bchain\s+" + RULE_SCHEMA + r"\s*\{", body):
+        raise DDosError("rollback_failed", "live source schema changed", "apply")
+    commands = []
+    for name, values in zip(("rkn_v4", "rkn_v6"), before_rkn):
+        if bool(re.search(r"\bset\s+" + name + r"\s*\{", body)) != bool(values):
+            raise DDosError("rollback_failed", "live source topology changed", "apply")
+        if values:
+            commands.extend(("flush set inet %s %s" % (TABLE, name), "add element inet %s %s { %s }" % (TABLE, name, ", ".join(values))))
+    if not commands:
+        raise DDosError("rollback_failed", "no source sets to restore", "apply")
+    with open(transaction, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(commands) + "\n")
+    code, _, _ = run([tool, "-c", "-f", transaction])
+    if code:
+        raise DDosError("rollback_failed", "scoped source rollback failed validation", "apply")
+    run([tool, "-f", transaction])
+    if not live_rkn_sets(flags, tool, before_rkn):
+        raise DDosError("rollback_failed", "scoped source rollback could not be verified", "apply")
+
+
+def update_rkn_sets(flags, policy, v4, v6, before_rkn=None):
     tool = binary(flags, "nft", NFT)
     if not tool or not policy.get("rkn_enabled", True):
         return False
     body = nft_checkpoint(flags, tool)
-    if not body:
+    if not body or not re.search(r"\bchain\s+" + RULE_SCHEMA + r"\s*\{", body):
+        return False
+    if before_rkn is not None and not live_rkn_sets(flags, tool, before_rkn):
         return False
     expected = {"rkn_v4": v4, "rkn_v6": v6}
     for name, values in expected.items():
@@ -1861,11 +2069,12 @@ def update_rkn_sets(flags, policy, v4, v6):
                 raise DDosError("rollback_failed", "set rules write failed and rollback failed: " + str(rollback)[:120], "apply") from exc
             raise
         code, out, err = run([tool, "-f", transaction])
-        if code != 0:
+        readback_failed = code == 0 and not live_rkn_sets(flags, tool, (v4, v6))
+        if code != 0 or readback_failed:
             rollback_error = None
-            if code == 124 or code < 0:
+            if code == 124 or code < 0 or readback_failed:
                 try:
-                    restore_nft_checkpoint(flags, tool, body)
+                    restore_rkn_sets(flags, tool, before_rkn, transaction)
                 except (OSError, DDosError) as exc:
                     rollback_error = exc
             try:
@@ -1874,7 +2083,7 @@ def update_rkn_sets(flags, policy, v4, v6):
                 rollback_error = rollback_error or exc
             if rollback_error:
                 raise DDosError("rollback_failed", "set update failed and rollback could not be confirmed: " + str(rollback_error)[:120], "apply")
-            raise DDosError("apply", (err or out or "cannot update sets").strip()[:200], "apply")
+            raise DDosError("apply", "live RKN source sets could not be verified" if readback_failed else (err or out or "cannot update sets").strip()[:200], "apply")
     finally:
         try:
             os.unlink(transaction)
@@ -1884,6 +2093,10 @@ def update_rkn_sets(flags, policy, v4, v6):
 
 
 def rkn_sync(flags):
+    if "expected_schedule" in flags:
+        token = str(flags.get("expected_schedule", "") or "")
+        if (token != "absent" and not re.fullmatch(r"[0-9a-f]{64}", token)) or token != schedule_status(flags).get("token", ""):
+            raise DDosError("stale_schedule", "RKN schedule changed during source update; retry", "rkn-sync")
     expected = str(flags.get("expected_policy_sha", "") or "")
     if expected and (not re.fullmatch(r"[0-9a-f]{64}", expected) or expected != policy_digest(policy_from(read_json(conf_path(flags)), {}))):
         raise DDosError("stale_policy", "firewall policy changed during source update; retry", "rkn-sync")
@@ -1896,6 +2109,32 @@ def rkn_sync(flags):
     if truth(flags.get("preserve_existing", "0"), False):
         old_v4, old_v6, _ = load_rkn_subnets(flags)
         v4, v6 = sanitize_rkn_networks([*old_v4, *old_v6, *v4, *v6])
+        if not v4 and not v6:
+            raise DDosError("bad_rkn_bundle", "combined source list exceeds safe limits", "rkn-sync")
+    raw_policy = read_json(conf_path(flags))
+    policy = policy_from(raw_policy, {})
+    live_expected = os.path.isfile(rules_path(flags)) and policy.get("enabled", True) and policy.get("rkn_enabled", True)
+    if "expected_schedule" in flags and not live_expected:
+        raise DDosError("reapply_required", "automatic source updates require an active verified scoped firewall", "rkn-sync")
+    if live_expected:
+        if json.dumps(raw_policy, sort_keys=True) != json.dumps(policy, sort_keys=True):
+            raise DDosError("reapply_required", "saved firewall policy is incomplete or changed; review before full reapply", "rkn-sync")
+        tool = binary(flags, "nft", NFT)
+        if not tool:
+            raise DDosError("reapply_required", "nft is unavailable; saved sources were not changed", "rkn-sync")
+        current = nft_checkpoint(flags, tool)
+        old_v4, old_v6, _ = load_rkn_subnets(flags)
+        if (not re.search(r"\bchain\s+" + RULE_SCHEMA + r"\s*\{", current)
+                or bool(old_v4) != bool(v4) or bool(old_v6) != bool(v6)
+                or not live_rkn_sets(flags, tool, (old_v4, old_v6))):
+            raise DDosError("reapply_required", "live source schema or topology differs; review before full reapply", "rkn-sync")
+        try:
+            with open(rules_path(flags), "r", encoding="utf-8") as file:
+                previous_rules = file.read(MAX_RKN_BYTES * 4 + 1)
+        except OSError:
+            raise DDosError("reapply_required", "saved rules could not be inspected", "rkn-sync") from None
+        if previous_rules != rules_text(policy, flags):
+            raise DDosError("reapply_required", "saved source rules differ; review before full reapply", "rkn-sync")
     stamp = utc_stamp()
     cache_file = rkn_path(flags)
     old_cache = None
@@ -1910,10 +2149,8 @@ def rkn_sync(flags):
         raise DDosError("fs", "cannot preserve network cache: " + str(exc)[:120], "rkn-sync") from exc
     try:
         write_atomic(cache_file, json.dumps({"v4": v4, "v6": v6, "updated_at": stamp}, ensure_ascii=True, separators=(",", ":")) + "\n")
-        policy = policy_from(read_json(conf_path(flags)), {})
-        if os.path.isfile(rules_path(flags)) and policy.get("enabled", True):
-            if not update_rkn_sets(flags, policy, v4, v6):
-                apply_rules(flags, policy)
+        if live_expected and not update_rkn_sets(flags, policy, v4, v6, before_rkn=(old_v4, old_v6)):
+            raise DDosError("reapply_required", "live source sets changed; saved sources were retained", "rkn-sync")
     except Exception as exc:
         try:
             restore_file(cache_file, old_cache)
@@ -1921,7 +2158,241 @@ def rkn_sync(flags):
             raise DDosError("rollback_failed", "network update failed and cache rollback failed: " + str(rollback)[:120], "rkn-sync") from exc
         raise
     payload = status(flags)
-    payload["notice"] = "rkn lists synced"
+    payload["notice"] = "rkn lists synced" if live_expected else "rkn source cache staged; firewall unchanged"
+    return payload
+
+
+def managed_turn_identity(systemctl):
+    code, out, _err = run([systemctl, "show", "--property=MainPID", "--value", "free-turn-proxy.service"], timeout=8)
+    raw = out.strip()
+    if code or not re.fullmatch(r"[1-9][0-9]{0,9}", raw):
+        return None
+    pid = int(raw)
+    expected_path = "/opt/free-turn-proxy/server"
+    try:
+        binary_info = os.stat(expected_path, follow_symlinks=False)
+        process_path = "/proc/%d/exe" % pid
+        process_info = os.stat(process_path)
+        if (not stat.S_ISREG(binary_info.st_mode) or binary_info.st_uid != 0 or binary_info.st_mode & 0o022
+                or os.readlink(process_path) != expected_path
+                or (binary_info.st_dev, binary_info.st_ino) != (process_info.st_dev, process_info.st_ino)):
+            return None
+        with open("/proc/%d/stat" % pid, "r", encoding="utf-8") as file:
+            body = file.read(4097)
+        if len(body) > 4096 or ")" not in body or not body.startswith("%d (" % pid):
+            return None
+        fields = body.rsplit(")", 1)[1].split()
+        if len(fields) <= 19 or not fields[19].isdigit():
+            return None
+        return pid, int(fields[19]), binary_info.st_dev, binary_info.st_ino
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+def active_managed_turn_port(flags, port):
+    path = "/opt/free-turn-proxy/install.conf"
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or info.st_size > 65536:
+                return False
+            config = {}
+            for line in file:
+                key, sep, value = line.strip().partition("=")
+                if sep and key in {"INSTALL_METHOD", "BACKEND", "LISTEN_PORT"}:
+                    if key in config:
+                        return False
+                    config[key] = value.strip("\"'")
+        if config != {"INSTALL_METHOD": "systemd", "BACKEND": "new", "LISTEN_PORT": str(port)}:
+            return False
+        ss = binary(flags, "ss", "ss")
+        systemctl = binary(flags, "systemctl", SYSTEMCTL)
+        if not ss or not systemctl:
+            return False
+        code, _out, _err = run([systemctl, "is-active", "--quiet", "free-turn-proxy.service"], timeout=8)
+        if code:
+            return False
+        identity = managed_turn_identity(systemctl)
+        if not identity:
+            return False
+        code, out, _err = run([ss, "-Huanp"], timeout=10)
+        if code or len(out) >= MAX_OUTPUT:
+            return False
+        matched = False
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            fields = line.split(maxsplit=5)
+            if len(fields) < 5:
+                return False
+            if fields[3].rsplit(":", 1)[-1] != str(port):
+                continue
+            if len(fields) != 6 or fields[0] not in {"UNCONN", "ESTAB"}:
+                return False
+            owners = set(re.findall(r"(?<![A-Za-z0-9_])pid=(\d+)(?:,|\))", fields[5]))
+            if owners != {str(identity[0])}:
+                return False
+            matched = matched or fields[0] == "UNCONN"
+        if matched and managed_turn_identity(systemctl) == identity:
+            return identity
+    except (OSError, UnicodeError, ValueError):
+        return False
+    return False
+
+
+TURN_SET_TYPES = {"freeturn_ports": "inet_service", "udp_detector_ports": "inet_service",
+                  "turn_allow_v4": "ipv4_addr", "turn_allow_v6": "ipv6_addr"}
+
+
+def live_turn_sets(tool, expected):
+    for name, kind in TURN_SET_TYPES.items():
+        code, out, _err = run([tool, "-j", "-n", "list", "set", "inet", TABLE, name], timeout=10)
+        if code or len(out) >= MAX_OUTPUT:
+            return False
+        try:
+            rows = json.loads(out).get("nftables")
+            entries = [item["set"] for item in rows if isinstance(item, dict) and isinstance(item.get("set"), dict)]
+            if len(entries) != 1:
+                return False
+            item = entries[0]
+            if (item.get("family"), item.get("table"), item.get("name"), item.get("type")) != ("inet", TABLE, name, kind):
+                return False
+            values = item.get("elem", [])
+            if not isinstance(values, list) or len(values) > MAX_CUSTOM_ENTRIES:
+                return False
+            if kind == "inet_service":
+                if any(type(value) is not int or not 1 <= value <= 65535 for value in values):
+                    return False
+                actual = set(values)
+            else:
+                if any(not isinstance(value, str) for value in values):
+                    return False
+                actual = {str(ipaddress.ip_address(value)) for value in values}
+            if actual != set(expected[name]):
+                return False
+        except (ValueError, TypeError, AttributeError, KeyError):
+            return False
+    return True
+
+
+def turn_set_transaction(flags, tool, sets, *, validate_only=False):
+    commands = []
+    for name in TURN_SET_TYPES:
+        values = sets[name]
+        commands.append("flush set inet %s %s" % (TABLE, name))
+        if values:
+            commands.append("add element inet %s %s { %s }" % (TABLE, name, ", ".join(str(item) for item in values)))
+    fd, target = tempfile.mkstemp(prefix=".turn-sync-", suffix=".nft", dir=path_of(flags))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(commands) + "\n")
+        code, _out, _err = run([tool, "-c", "-f", target])
+        if code:
+            raise DDosError("bad_rules", "scoped TURN set update failed validation", "turn-sync")
+        if not validate_only:
+            code, _out, _err = run([tool, "-f", target])
+            if code or not live_turn_sets(tool, sets):
+                raise DDosError("apply", "scoped TURN set update could not be verified", "turn-sync")
+    finally:
+        try:
+            os.unlink(target)
+        except OSError:
+            pass
+
+
+def turn_sync(flags):
+    tool = binary(flags, "nft", NFT)
+    raw = read_json(conf_path(flags))
+    before = policy_from(raw, {})
+    supplied = str(flags.get("expected_policy_sha", "") or "")
+    if not re.fullmatch(r"[0-9a-f]{64}", supplied) or supplied != policy_digest(before):
+        raise DDosError("stale_policy", "firewall policy changed during TURN update; retry", "turn-sync")
+    if not tool or json.dumps(raw, sort_keys=True) != json.dumps(before, sort_keys=True) or not before.get("enabled") or not os.path.isfile(rules_path(flags)):
+        raise DDosError("turn_sync_unavailable", "a complete active scoped firewall policy is required", "turn-sync")
+    ports = str(flags.get("freeturn_ports", "") or "")
+    identity = None
+    if ports:
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", ports) or int(ports) > 65535:
+            raise DDosError("turn_sync_unavailable", "the managed FreeTurn UDP listener was not verified", "turn-sync")
+        identity = active_managed_turn_port(flags, int(ports))
+        if not identity:
+            raise DDosError("turn_sync_unavailable", "the managed FreeTurn UDP listener was not verified", "turn-sync")
+    raw_peers = str(flags.get("turn_allow", "") or "")
+    tokens = raw_peers.split(",") if raw_peers else []
+    peers = turn_entries(tokens)
+    if len(tokens) > MAX_CUSTOM_ENTRIES or len(peers) != len(set(tokens)) or peers and not ports:
+        raise DDosError("bad_arg", "TURN exclusions require exact verified public peer addresses", "turn-sync")
+    after = policy_from(before, {"freeturn_ports": ports, "turn_allow": peers})
+    before_sets, after_sets = scoped_turn_sets(before), scoped_turn_sets(after)
+    before_ports = before_sets["freeturn_ports"]
+    if len(before_ports) > 1:
+        raise DDosError("turn_sync_unavailable", "previous TURN scope is not a single managed listener; review before repair", "turn-sync")
+    before_identity = None
+    if before_ports:
+        before_identity = identity if ports and before_ports == [int(ports)] else active_managed_turn_port(flags, before_ports[0])
+    live = nft_checkpoint(flags, tool)
+    if not re.search(r"\bchain\s+" + RULE_SCHEMA + r"\s*\{", live) or not live_turn_sets(tool, before_sets):
+        raise DDosError("turn_sync_unavailable", "the live scoped TURN rule schema or sets differ; inspect before repair", "turn-sync")
+    previous_body = rules_text(before, flags)
+    previous_config = json.dumps(before, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+    try:
+        with open(rules_path(flags), "r", encoding="utf-8") as file:
+            saved_body = file.read(MAX_RKN_BYTES * 4 + 1)
+        with open(conf_path(flags), "r", encoding="utf-8") as file:
+            saved_config = file.read(MAX_RKN_BYTES + 1)
+    except OSError:
+        raise DDosError("turn_sync_unavailable", "the persisted policy could not be inspected", "turn-sync") from None
+    if saved_body != previous_body or len(saved_config) > MAX_RKN_BYTES or json.loads(saved_config) != before:
+        raise DDosError("turn_sync_unavailable", "saved policy or rule schema differs; inspect before repair", "turn-sync")
+    previous_config = saved_config
+    if after == before:
+        if ports and active_managed_turn_port(flags, int(ports)) != identity:
+            raise DDosError("stale_turn", "the managed listener changed during TURN verification", "turn-sync")
+        payload = status(flags)
+        payload["notice"] = "TURN exclusions unchanged"
+        return payload
+    after_body = rules_text(after, flags)
+    turn_set_transaction(flags, tool, after_sets, validate_only=True)
+    if ports and active_managed_turn_port(flags, int(ports)) != identity:
+        raise DDosError("stale_turn", "the managed listener changed before TURN update", "turn-sync")
+    persist_firewall_backup(flags, tool)
+    wal_write(flags, after, after_body, phase="manual")
+    attempted = False
+    try:
+        write_atomic(conf_path(flags), json.dumps(after, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
+        write_atomic(rules_path(flags), after_body)
+        attempted = True
+        turn_set_transaction(flags, tool, after_sets)
+    except Exception as exc:
+        try:
+            if attempted and not live_turn_sets(tool, before_sets):
+                if before_ports and (not before_identity or active_managed_turn_port(flags, before_ports[0]) != before_identity):
+                    raise DDosError("rollback_failed", "the previous managed listener is no longer verified", "turn-sync")
+                turn_set_transaction(flags, tool, before_sets)
+            restore_file(conf_path(flags), previous_config)
+            restore_file(rules_path(flags), saved_body)
+            wal_remove(flags)
+        except (OSError, DDosError) as rollback:
+            raise DDosError("rollback_failed", "TURN set rollback could not be verified; review pending policy", "turn-sync") from rollback
+        raise exc
+    if ports and active_managed_turn_port(flags, int(ports)) != identity:
+        safe = policy_from(before, {"freeturn_ports": "", "turn_allow": []})
+        safe_body = rules_text(safe, flags)
+        try:
+            if not live_turn_sets(tool, after_sets):
+                raise DDosError("rollback_failed", "the applied TURN scope is no longer verified", "turn-sync")
+            wal_write(flags, safe, safe_body, phase="manual", replace_manual=True)
+            turn_set_transaction(flags, tool, scoped_turn_sets(safe))
+            write_atomic(conf_path(flags), json.dumps(safe, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
+            write_atomic(rules_path(flags), safe_body)
+            wal_remove(flags)
+        except (OSError, DDosError) as exc:
+            raise DDosError("rollback_failed", "the managed listener changed; TURN revocation could not be verified", "turn-sync") from exc
+        raise DDosError("stale_turn", "the managed listener changed; the verified TURN scope was revoked", "turn-sync")
+    wal_remove(flags)
+    payload = status(flags)
+    payload["notice"] = "scoped TURN sets updated"
     return payload
 
 
@@ -1929,11 +2400,11 @@ def wal_path(flags):
     return os.path.join(path_of(flags), ".policy-transaction.json")
 
 
-def wal_write(flags, policy, body):
+def wal_write(flags, policy, body, phase="automatic", replace_manual=False):
     target = wal_path(flags)
-    if os.path.lexists(target):
+    if os.path.lexists(target) and (not replace_manual or phase != "manual" or wal_read(flags)[2] != "manual"):
         raise DDosError("pending_policy", "an earlier policy transaction needs recovery", "policy")
-    payload = {"version": 1, "phase": "automatic", "config": conf_path(flags), "policy": policy, "rules": body}
+    payload = {"version": 1, "phase": phase, "config": conf_path(flags), "policy": policy, "rules": body}
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     envelope = {"payload": payload, "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest()}
     write_atomic(target, json.dumps(envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", 0o600)
@@ -2007,6 +2478,8 @@ def recover_policy(flags, automatic=False):
         raise DDosError("pending_manual", "policy recovery requires operator review", "recovery")
     if not automatic and str(flags.get("expected_sha", "")) != digest:
         raise DDosError("stale_recovery", "policy transaction changed; review it again", "recovery")
+    if body != rules_text(policy, flags):
+        raise DDosError("stale_recovery", "pending rules differ from the current safe policy; review before recovery", "recovery")
     write_atomic(conf_path(flags), json.dumps(policy, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
     apply_rules(flags, policy, prepared=body)
     wal_remove(flags)
@@ -2080,14 +2553,6 @@ def unban_cmd(flags):
     unbanned = [cleaned, *[item for item in (policy.get("unbanned") or []) if item != cleaned]][:64]
     policy["unbanned"] = unbanned
     commit_policy_change(flags, policy)
-    tool = binary(flags, "nft", NFT)
-    if tool:
-        try:
-            addr = ipaddress.IPv4Address(cleaned)
-            for set_name in SETS:
-                run([tool, "delete", "element", "inet", TABLE, set_name, "{ " + str(addr) + " }"], timeout=5)
-        except ValueError:
-            pass
     return status(flags)
 
 
@@ -2134,30 +2599,49 @@ def disable(flags):
     tool = binary(flags, "nft", NFT)
     if not tool:
         raise DDosError("no_nft", "cannot confirm removal: nft is unavailable", "disable")
+    if not nft_checkpoint(flags, tool):
+        return {"disabled": True}
     persist_firewall_backup(flags, tool)
     code, out, err = run([tool, "delete", "table", "inet", TABLE])
-    if code != 0:
-        list_code, tables, list_err = run([tool, "list", "tables"])
-        present = bool(re.search(r"(?m)^\s*table\s+inet\s+" + re.escape(TABLE) + r"\s*$", tables))
-        if list_code != 0 or present:
-            raise DDosError("disable_failed", (err or list_err or out or "cannot confirm table removal")[:200], "disable")
+    if nft_checkpoint(flags, tool):
+        raise DDosError("disable_failed", (err or out or "cannot confirm table removal")[:200], "disable")
     return {"disabled": True}
 
 
 def remove(flags):
-    disable(flags)
     policy = policy_from(read_json(conf_path(flags)), {})
+    if "expected_policy_sha" in flags:
+        supplied = str(flags.get("expected_policy_sha", "") or "")
+        if not re.fullmatch(r"[0-9a-f]{64}", supplied) or supplied != policy_digest(policy):
+            raise DDosError("stale_policy", "firewall policy changed before removal; review again", "remove")
+    unit = unit_path(flags)
+    if os.path.lexists(unit) and (os.path.islink(unit) or not os.path.isfile(unit)):
+        raise DDosError("unit_failed", "persistence file ownership is unverified; firewall was not changed", "remove")
+    disable(flags)
     policy["enabled"] = False
     write_atomic(conf_path(flags), json.dumps(policy, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
     tool = binary(flags, "systemctl", SYSTEMCTL)
-    if tool:
-        run([tool, "disable", "--now", os.path.basename(unit_path(flags))])
-        run([tool, "daemon-reload"])
-    for path in (rules_path(flags), rkn_path(flags), unit_path(flags)):
+    unit = unit_path(flags)
+    if os.path.lexists(unit):
+        if not tool:
+            raise DDosError("unit_failed", "cannot confirm persistence removal: systemd unavailable", "remove")
+        name = os.path.basename(unit)
+        code, _out, _err = run([tool, "disable", "--now", name])
+        active_code, active, _err = run([tool, "is-active", name])
+        enabled_code, enabled, _err = run([tool, "is-enabled", name])
+        if code or active_code == 0 or active.strip() not in ("inactive", "failed") or enabled_code == 0 or enabled.strip() != "disabled":
+            raise DDosError("unit_failed", "persistence stop or disable could not be confirmed; files retained", "remove")
+    for path in (rules_path(flags), rkn_path(flags), unit):
         try:
             os.unlink(path)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as exc:
+            raise DDosError("fs", "managed file removal could not be confirmed", "remove") from exc
+    if tool:
+        code, _out, _err = run([tool, "daemon-reload"])
+        if code:
+            raise DDosError("unit_failed", "systemd reload could not be confirmed", "remove")
     payload = status(flags)
     payload["notice"] = "the ruleset and the unit are gone"
     return payload
@@ -2323,7 +2807,7 @@ def sysinfo(flags):
 
 def render(flags):
     policy = policy_from(read_json(conf_path(flags)), flags)
-    return {"rules": rules_text(policy, flags), "sysctl": sysctl_text(), "policy": policy}
+    return {"rules": rules_text(policy, flags), "sysctl": sysctl_text(), "sysctl_note": SYSCTL_NOTE, "policy": policy}
 
 
 def schedule_paths(flags):
@@ -2331,26 +2815,31 @@ def schedule_paths(flags):
     return os.path.join(directory, "obhod-rkn-update.service"), os.path.join(directory, "obhod-rkn-update.timer"), os.path.join(path_of(flags), "rkn_schedule.json")
 
 
-def schedule_status(flags):
-    service, timer, config = schedule_paths(flags)
-    data = read_json(config)
-    tool = binary(flags, "systemctl", SYSTEMCTL)
-    active = bool(tool and os.path.isfile(timer) and run([tool, "is-active", os.path.basename(timer)])[0] == 0)
-    return {"mode": str(data.get("mode", "off")), "value": str(data.get("value", "")), "active": active, "configured": os.path.isfile(config), "service_installed": os.path.isfile(service)}
+def schedule_read(path, private=False):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise DDosError("schedule_failed", "schedule file is not trusted", "schedule") from None
+    try:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                or info.st_mode & (0o077 if private else 0o022) or info.st_size > 16384):
+            raise DDosError("schedule_failed", "schedule file is not trusted", "schedule")
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            body = handle.read(16385)
+        if len(body) > 16384:
+            raise DDosError("schedule_failed", "schedule file exceeds size limit", "schedule")
+        return body.decode("utf-8")
+    except (OSError, UnicodeError):
+        raise DDosError("schedule_failed", "schedule file could not be read safely", "schedule") from None
+    finally:
+        os.close(descriptor)
 
 
-def schedule_set(flags):
-    service, timer, config = schedule_paths(flags)
-    if truth(flags.get("default", "0"), False) and os.path.isfile(config):
-        saved = read_json(config)
-        flags = dict(flags)
-        flags["mode"] = saved.get("mode", "off")
-        flags["value"] = saved.get("value", "")
-    tool = binary(flags, "systemctl", SYSTEMCTL)
-    if not tool or not os.path.isfile(service):
-        raise DDosError("no_schedule_service", "scheduler service or systemd is unavailable", "schedule")
-    mode = str(flags.get("mode", "hours"))
-    value = str(flags.get("value", "12")).strip()
+def schedule_values(mode, value):
+    mode, value = str(mode), str(value).strip()
     if mode == "hours":
         if not re.fullmatch(r"[0-9]{1,3}", value) or not 1 <= int(value) <= 168:
             raise DDosError("bad_schedule", "hours must be between 1 and 168", "schedule")
@@ -2363,52 +2852,193 @@ def schedule_set(flags):
         value = ",".join(sorted(set(values)))
         timing = "".join("OnCalendar=*-*-* %s:00 Europe/Moscow\n" % part for part in value.split(",")) + "Persistent=true\n"
     elif mode == "off":
-        value = ""
-        timing = ""
+        value, timing = "", ""
     else:
         raise DDosError("bad_schedule", "unknown schedule mode", "schedule")
-    state = {"mode": mode, "value": value}
-    if read_json(config) == state and (mode == "off" or schedule_status(flags)["active"]):
-        return schedule_status(flags)
-    old_timer = None
+    return {"mode": mode, "value": value}, timing
+
+
+SCHEDULE_HEAD = "[Unit]\nDescription=OBHOD RKN list update\n\n[Timer]\n"
+SCHEDULE_TAIL = "Unit=obhod-rkn-update.service\n\n[Install]\nWantedBy=timers.target\n"
+
+
+def schedule_render(state):
+    _, timing = schedule_values(state["mode"], state["value"])
+    return SCHEDULE_HEAD + timing + SCHEDULE_TAIL
+
+
+def schedule_owned_timer(body):
+    if body is None:
+        return True
+    if not body.startswith(SCHEDULE_HEAD) or not body.endswith(SCHEDULE_TAIL):
+        return False
+    timing = body[len(SCHEDULE_HEAD):-len(SCHEDULE_TAIL)]
+    hours = re.fullmatch(r"OnBootSec=10min\nOnUnitActiveSec=([0-9]{1,3})h\n", timing)
     try:
-        with open(timer, "r", encoding="utf-8") as handle:
-            old_timer = handle.read(16384)
-    except OSError:
-        pass
-    was_active = schedule_status(flags)["active"]
-    if mode == "off":
-        code, out, err = run([tool, "disable", "--now", os.path.basename(timer)])
-        if code != 0:
-            raise DDosError("schedule_failed", (err or out or "cannot disable timer")[:200], "schedule")
+        if hours:
+            state, _ = schedule_values("hours", hours[1])
+        else:
+            rows = re.findall(r"(?m)^OnCalendar=\*-\*-\* ([0-9]{2}:[0-9]{2}):00 Europe/Moscow$", timing)
+            if not rows:
+                return False
+            state, _ = schedule_values("calendar", ",".join(rows))
+        return schedule_render(state) == body
+    except DDosError:
+        return False
+
+
+def schedule_owned_service(body):
+    if body is None:
+        return False
+    lines = body.splitlines()
+    starts = [line for line in lines if line.startswith("ExecStart=")]
+    return ("Description=OBHOD RKN source update" in lines and len(starts) == 1
+            and bool(re.fullmatch(r"ExecStart=/[A-Za-z0-9_./-]+ -m BOT\.rkn_update(?: --scheduled)?", starts[0])))
+
+
+def schedule_config(body):
+    if body is None:
+        return None
+    try:
+        raw = json.loads(body)
+        if not isinstance(raw, dict) or set(raw) != {"mode", "value"} or not all(isinstance(raw[k], str) for k in raw):
+            raise ValueError()
+        state, _ = schedule_values(raw["mode"], raw["value"])
+        if state != raw:
+            raise ValueError()
+        return state
+    except (ValueError, DDosError):
+        raise DDosError("schedule_failed", "saved schedule needs review", "schedule") from None
+
+
+def schedule_observation(tool, timer):
+    if not tool:
+        return None, None
+    unit = os.path.basename(timer)
+    code, out, _err = run([tool, "is-active", unit])
+    value = out.strip().lower()
+    active = True if code == 0 and value == "active" else False if code in {3, 4} and value in {"inactive", "failed", "unknown", "not-found"} else None
+    code, out, _err = run([tool, "is-enabled", unit])
+    value = out.strip().lower()
+    enabled = value if ((code == 0 and value in {"enabled", "enabled-runtime"}) or (code != 0 and value in {"disabled", "not-found"})) else None
+    return active, enabled
+
+
+def schedule_status(flags):
+    service, timer, config = schedule_paths(flags)
+    tool = binary(flags, "systemctl", SYSTEMCTL)
+    active, enabled = schedule_observation(tool, timer)
+    configured = os.path.lexists(config)
+    present = os.path.lexists(timer)
+    service_installed = False
+    try:
+        service_installed = schedule_owned_service(schedule_read(service))
+        body = schedule_read(timer)
+        state = schedule_config(schedule_read(config, private=True))
+        owned = schedule_owned_timer(body)
+        absent = not configured and not present and active is False and enabled == "not-found"
+        confirmed = bool(state and owned and ((state["mode"] == "off" and active is False and enabled in {"disabled", "not-found"}) or
+                         (state["mode"] != "off" and service_installed and body == schedule_render(state) and active is True and enabled == "enabled")))
+    except DDosError:
+        state, confirmed, absent = None, False, False
+    token = "absent" if absent else hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest() if confirmed and state["mode"] != "off" else ""
+    return {"mode": state["mode"] if state else ("off" if absent else "unknown"), "value": state["value"] if state else "",
+            "active": active is True, "active_known": active is not None, "confirmed": confirmed, "absent": absent,
+            "configured": configured, "service_installed": service_installed, "token": token}
+
+
+def schedule_restore_file(path, body, mode):
+    if schedule_read(path, private=mode == 0o600) == body:
+        return
+    if body is None:
+        if os.path.lexists(path):
+            os.unlink(path)
+            descriptor = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
     else:
-        text = "[Unit]\nDescription=OBHOD RKN list update\n\n[Timer]\n" + timing + "Unit=obhod-rkn-update.service\n\n[Install]\nWantedBy=timers.target\n"
-        write_atomic(timer, text)
-        code, out, err = run([tool, "daemon-reload"])
-        if code == 0:
-            code, out, err = run([tool, "enable", "--now", os.path.basename(timer)])
-        if code != 0:
-            if old_timer is None:
-                try:
-                    os.unlink(timer)
-                except OSError:
-                    pass
+        write_atomic(path, body, mode)
+
+
+def schedule_command(tool, *args):
+    code, _out, _err = run([tool, *args])
+    if code != 0:
+        raise DDosError("schedule_failed", "systemd schedule operation could not be confirmed", "schedule")
+
+
+def schedule_rollback(tool, timer, config, old_timer, old_config, old_active, old_enabled):
+    unit = os.path.basename(timer)
+    try:
+        if old_timer is None:
+            run([tool, "disable", "--now", unit])
+        schedule_restore_file(timer, old_timer, 0o644)
+        schedule_restore_file(config, old_config, 0o600)
+        schedule_command(tool, "daemon-reload")
+        if old_timer is not None:
+            if old_enabled in {"enabled", "enabled-runtime"}:
+                schedule_command(tool, "enable", *(["--runtime"] if old_enabled == "enabled-runtime" else []), unit)
             else:
-                write_atomic(timer, old_timer)
-            run([tool, "daemon-reload"])
-            if was_active:
-                run([tool, "restart", os.path.basename(timer)])
-            raise DDosError("schedule_failed", (err or out or "cannot enable timer")[:200], "schedule")
-        if was_active:
-            code, out, err = run([tool, "restart", os.path.basename(timer)])
-            if code != 0:
-                if old_timer is not None:
-                    write_atomic(timer, old_timer)
-                    run([tool, "daemon-reload"])
-                    run([tool, "restart", os.path.basename(timer)])
-                raise DDosError("schedule_failed", (err or out or "cannot restart timer")[:200], "schedule")
-    write_atomic(config, json.dumps(state, sort_keys=True) + "\n", 0o600)
-    return schedule_status(flags)
+                schedule_command(tool, "disable", unit)
+            schedule_command(tool, "restart" if old_active else "stop", unit)
+        actual, enabled = schedule_observation(tool, timer)
+        if actual != old_active or (enabled != old_enabled and not (enabled in {"disabled", "not-found"} and old_enabled in {"disabled", "not-found"})):
+            raise DDosError("schedule_failed", "previous timer state could not be confirmed", "schedule")
+    except (OSError, DDosError):
+        raise DDosError("schedule_rollback_failed", "previous timer state could not be confirmed; review scheduler", "schedule") from None
+
+
+def schedule_set(flags):
+    service, timer, config = schedule_paths(flags)
+    tool = binary(flags, "systemctl", SYSTEMCTL)
+    if not tool or not schedule_owned_service(schedule_read(service)):
+        raise DDosError("no_schedule_service", "owned scheduler service or systemd is unavailable", "schedule")
+    old_config = schedule_read(config, private=True)
+    saved = schedule_config(old_config)
+    old_timer = schedule_read(timer)
+    if not schedule_owned_timer(old_timer):
+        raise DDosError("schedule_failed", "existing timer is not an owned schedule", "schedule")
+    if truth(flags.get("default", "0"), False):
+        if saved is not None:
+            state = saved
+        elif old_timer is not None:
+            raise DDosError("schedule_failed", "timer exists without a saved schedule; review before changing it", "schedule")
+        else:
+            state, _ = schedule_values(flags.get("mode", "hours"), flags.get("value", "12"))
+    else:
+        state, _ = schedule_values(flags.get("mode", "hours"), flags.get("value", "12"))
+    old_active, old_enabled = schedule_observation(tool, timer)
+    if old_active is None or old_enabled is None or (old_timer is None and (old_active or old_enabled != "not-found")):
+        raise DDosError("schedule_failed", "previous timer state is not known; no changes made", "schedule")
+    observed = schedule_status(flags)
+    if saved == state and observed["confirmed"]:
+        return observed
+    unit = os.path.basename(timer)
+    try:
+        if state["mode"] == "off":
+            if old_timer is not None:
+                schedule_command(tool, "disable", "--now", unit)
+        else:
+            write_atomic(timer, schedule_render(state))
+            schedule_command(tool, "daemon-reload")
+            schedule_command(tool, "enable", "--now", unit)
+            if old_active:
+                schedule_command(tool, "restart", unit)
+        active, enabled = schedule_observation(tool, timer)
+        if state["mode"] == "off":
+            if active is not False or enabled not in {"disabled", "not-found"}:
+                raise DDosError("schedule_failed", "timer disable could not be confirmed", "schedule")
+        elif active is not True or enabled != "enabled":
+            raise DDosError("schedule_failed", "timer activation could not be confirmed", "schedule")
+        write_atomic(config, json.dumps(state, sort_keys=True) + "\n", 0o600)
+        result = schedule_status(flags)
+        if not result["confirmed"]:
+            raise DDosError("schedule_failed", "saved schedule could not be confirmed", "schedule")
+        return result
+    except (OSError, DDosError):
+        schedule_rollback(tool, timer, config, old_timer, old_config, old_active, old_enabled)
+        raise
 
 
 def stats_path(flags):
@@ -2663,7 +3293,7 @@ def main(argv):
     lock = None
     try:
         flags = parse_flags(argv[1:])
-        if command in ("install", "restore", "recover-policy", "reconcile", "rkn-sync", "ban-add", "ban-del", "allow-add", "allow-del", "unban", "reban", "remove", "uninstall", "disable", "schedule-set", "stats-collect", "stats-reset", "logs"):
+        if command in ("install", "restore", "recover-policy", "reconcile", "rkn-sync", "turn-sync", "ban-add", "ban-del", "allow-add", "allow-del", "unban", "reban", "remove", "uninstall", "disable", "schedule-set", "stats-collect", "stats-reset", "logs"):
             directory = path_of(flags)
             os.makedirs(directory, exist_ok=True)
             descriptor = os.open(os.path.join(directory, ".ddos.lock"), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -2684,6 +3314,8 @@ def main(argv):
             payload = reconcile(flags)
         elif command == "rkn-sync":
             payload = rkn_sync(flags)
+        elif command == "turn-sync":
+            payload = turn_sync(flags)
         elif command == "ban-add":
             payload = mutate_list_cmd(flags, "manual_bans", True, False, "ban-add")
         elif command == "ban-del":

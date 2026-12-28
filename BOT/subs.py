@@ -3,11 +3,14 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
+
+from . import sub_names
 
 MAX_LINKS = 4096
 MAX_BODY = 8 * 1024 * 1024
@@ -181,20 +184,33 @@ def xray_links(links: Any) -> list[str]:
     return [item for item in clean_links(links) if item.startswith("vless://")]
 
 
-def aggregate(xray_state: Any, extra_links: Any = None, address: str = "", port: int = 0, title: str = "") -> Bundle:
+def aggregate(xray_state: Any, extra_links: Any = None, address: str = "", port: int = 0, title: str = "", *, now: float | None = None) -> Bundle:
     bundle = Bundle()
+    labels: dict[str, sub_names.RouteLabel] = {}
     if xray_state is not None:
         bundle.id, bundle.key = xray_state.ensure_sub_all()
-        bundle.title = str(title or ALL_TITLE)[:64]
+        items_fn = getattr(xray_state, "publication_items", None)
         all_fn = getattr(xray_state, "all_links", None)
-        if callable(all_fn):
+        if callable(items_fn):
+            for link, label in (items_fn(address) if now is None else items_fn(address, now=now)):
+                bundle.links.append(link)
+                labels[link] = label
+        elif callable(all_fn):
             bundle.links.extend(all_fn(address))
         else:
             for item in xray_state.subscriptions(address):
                 bundle.links.extend(item.links)
     bundle.links.extend(xray_links(extra_links))
     bundle.links = xray_links(bundle.links)
+    routes = list(labels.values())
+    routes.extend(sub_names.RouteLabel(sub_names.MIXED) for link in bundle.links if link not in labels)
+    bundle.title = sub_names.display_name(title or ALL_TITLE, sub_names.aggregate_label(routes))
     return bundle
+
+
+class RejectRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise SubError("the public subscription redirected away from its keyed path", code)
 
 
 def validate_public_subscription(url: str, expected_links: Any, title: str = "", opener: Any = None, timeout: float = 5.0) -> list[str]:
@@ -202,12 +218,12 @@ def validate_public_subscription(url: str, expected_links: Any, title: str = "",
         parts = urllib.parse.urlsplit(str(url or ""))
         if parts.scheme not in {"https", "http"} or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
             raise SubError("the public subscription URL is invalid")
-        if len(parts.path.strip("/").split("/")) != 2:
+        if not re.fullmatch(r"/[A-Za-z0-9_-]{64}/[A-Za-z0-9_-]{64}", parts.path):
             raise SubError("the public subscription URL path is invalid")
     except ValueError as exc:
         raise SubError("the public subscription URL is invalid") from exc
     request = urllib.request.Request(str(url), headers={"Accept": "text/plain"}, method="GET")
-    call = opener or urllib.request.urlopen
+    call = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), RejectRedirect()).open
     try:
         response = call(request, timeout=timeout)
         with response:
@@ -218,8 +234,10 @@ def validate_public_subscription(url: str, expected_links: Any, title: str = "",
             if headers is None and callable(getattr(response, "info", None)):
                 headers = response.info()
             profile_title = str(headers.get("Profile-Title", "") if headers is not None and callable(getattr(headers, "get", None)) else "")
+    except SubError:
+        raise
     except urllib.error.HTTPError as exc:
-        raise SubError("the public subscription returned HTTP %d" % exc.code, exc.code) from exc
+        raise SubError("the public subscription returned HTTP %d" % exc.code, exc.code) from None
     except Exception as exc:
         raise SubError("the public subscription request failed: %s" % type(exc).__name__) from None
     if status != 200:

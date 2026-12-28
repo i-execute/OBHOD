@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from BOT import dscreens, ftscreens, i18n, ui, xscreens
-from BOT.xray import SUB_SEGMENT_LEN, TUNNEL_HOST_RE, new_inbound
+from BOT.xray import SUB_SEGMENT_LEN, canonical_tunnel_host, new_inbound
 from tests.fakes import make_bot, make_inbound
 from tests.test_screens import render_all
 
@@ -94,16 +94,16 @@ def test_no_tunnel_ui_shown_until_tailnet_key_is_inserted(tmp_path: Path) -> Non
     subs_html = xscreens.subs_screen(bot.xray.view(), bot.xray.sub_rows()).to_html()
     assert "<table" not in subs_html
     assert 'data="xr:dom"' not in subs_html
-    assert subs_html.count("switch_inline_query_current_chat") == 3
+    assert subs_html.count("switch_inline_query_current_chat") == 2
     assert i18n.t("DOM_KEY_INPUT", bot.state.language) in subs_html
-    assert i18n.t("TGCLOUD_KEY_INPUT", bot.state.language) in subs_html
+    assert "xr_tgcloud_key" not in subs_html
     for junk in ("xr:subs:traffic", "xr:subs:apply", "xr:subs:status", "xr:subs:stop"):
         assert junk not in subs_html
 
     dom_html = xscreens.domain_screen(bot.xray.view(), None, "").to_html()
     assert "<table" not in dom_html
-    assert dom_html.count("switch_inline_query_current_chat") == 3
-    assert i18n.t("TGCLOUD_KEY_INPUT", bot.state.language) in dom_html
+    assert dom_html.count("switch_inline_query_current_chat") == 2
+    assert "xr_tgcloud_key" not in dom_html
 
 
 def test_pasting_tailnet_key_raises_random_port_inbound_and_permanent_domain_without_443(tmp_path: Path) -> None:
@@ -128,7 +128,7 @@ def test_pasting_tailnet_key_raises_random_port_inbound_and_permanent_domain_wit
     assert state.sub_enabled is True
     assert state.tunnel_host.endswith((":8443", ":10000"))
     assert ":443" not in state.tunnel_host
-    assert not TUNNEL_HOST_RE.match("obhod.tail1234.ts.net:443")
+    assert canonical_tunnel_host("obhod.tail1234.ts.net:443") == "obhod.tail1234.ts.net"
 
     html = bot.sent[-1].to_html()
     pattern = re.compile(
@@ -141,14 +141,22 @@ def test_pasting_tailnet_key_raises_random_port_inbound_and_permanent_domain_wit
     assert "freeturn://" not in html
 
 
-def test_xray_agent_never_touches_port_443_for_tunnel(monkeypatch) -> None:
+def test_xray_agent_never_touches_port_443_for_tunnel(tmp_path, monkeypatch) -> None:
     agent = load_module("xray_agent_tunnel", XRAY_AGENT_PATH)
+    monkeypatch.setattr(agent, "INB_STATE_ROOT", str(tmp_path / "state" / "inbounds"))
+    monkeypatch.setattr(agent, "remember_tunnel_mapping", lambda *args: None)
+    monkeypatch.setattr(agent, "saved_tunnel_marker", lambda: {})
+    monkeypatch.setattr(agent, "port_open", lambda port: False)
     seen = []
 
     def fake_run(argv, timeout=180, check=False):
         seen.append(argv)
         if argv[1] == "funnel" and "status" in argv:
-            return 0, "https://obhod-ab12.tail1234.ts.net:8443"
+            selected = next((arg.split("=")[1] for cmd in reversed(seen) if "funnel" in cmd and "--bg" in cmd for arg in cmd if arg.startswith("--https=")), "")
+            if not selected:
+                return 0, "{}"
+            name = "obhod-ab12.tail1234.ts.net:" + selected
+            return 0, json.dumps({"TCP": {selected: {"HTTPS": True}}, "Web": {name: {"Handlers": {"/": {"Proxy": "http://127.0.0.1:34567"}}}}, "AllowFunnel": {name: True}})
         if argv[1] == "status":
             return 0, '{"BackendState": "Running", "Self": {"DNSName": "obhod-ab12.tail1234.ts.net."}}'
         if argv[1] == "version":
@@ -163,7 +171,7 @@ def test_xray_agent_never_touches_port_443_for_tunnel(monkeypatch) -> None:
 
     state, err = agent.cmd_tunnel_up({"key": "tskey-auth-" + "a" * 20, "hostname": "", "port": "34567"}, [])
     assert err is None
-    assert state["url"] == "https://obhod-ab12.tail1234.ts.net:8443"
+    assert state["url"] in {"https://obhod-ab12.tail1234.ts.net:8443", "https://obhod-ab12.tail1234.ts.net:10000"}
     funnel_cmd = [cmd for cmd in seen if len(cmd) > 2 and cmd[1] == "funnel" and "--bg" in cmd][0]
     assert "--https=443" not in funnel_cmd
     assert any(arg in ("--https=8443", "--https=10000") for arg in funnel_cmd)

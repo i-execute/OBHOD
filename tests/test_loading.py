@@ -68,7 +68,7 @@ def test_the_short_busy_label_exists_and_filler_keys_are_gone() -> None:
             assert not i18n.has_key(key, language), key
 
 
-def test_a_failing_slow_route_still_ends_on_an_error_screen(tmp_path: Path) -> None:
+def test_a_failing_slow_route_still_ends_on_an_error_screen(tmp_path: Path, caplog) -> None:
     bot = make_bot(tmp_path)
 
     async def boom(*args: Any, **kwargs: Any) -> Any:
@@ -77,7 +77,10 @@ def test_a_failing_slow_route_still_ends_on_an_error_screen(tmp_path: Path) -> N
     bot.xray.route = boom
     run(bot.on_callback(Evt("xr:subs")))
     assert i18n.t("BUSY_TITLE") in bot.rendered[0].to_html()
-    assert "RuntimeError" in bot.rendered[-1].to_html()
+    html = bot.rendered[-1].to_html()
+    assert i18n.t("ERR_CRASH_TITLE") in html and i18n.t("DOM_OPERATION_FAILED") in html
+    assert "RuntimeError" not in html and "the route exploded" not in html
+    assert "private route failed: RuntimeError" in caplog.text and "the route exploded" not in caplog.text
 
 
 def test_the_loading_mark_list_has_no_navigation() -> None:

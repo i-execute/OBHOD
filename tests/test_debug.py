@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from typing import Any
 
@@ -328,8 +329,9 @@ def os_system() -> str:
 
 
 def test_the_debug_panel_has_no_shell() -> None:
-    source = Path(dscreens.__file__).read_text(encoding="utf-8")
-    assert "shell=True" not in source
+    root = Path(dscreens.__file__).parent
+    paths = [root / "dscreens.py", *sorted((root / "debug_screens").rglob("*.py"))]
+    assert all("shell=True" not in path.read_text(encoding="utf-8") for path in paths)
 
 
 def test_the_listeners_screen_marks_the_protected_ports(tmp_path: Path) -> None:
@@ -368,7 +370,7 @@ def debug_keep(debug: Any) -> str:
 def test_the_guard_refuses_a_protected_port(tmp_path: Path) -> None:
     bot, debug, control = panel_for(tmp_path)
     bot.state.ssh.port = 22
-    debug.vk = {"cidrs": ["93.186.224.0/20"]}
+    debug.vk = {"cidrs": ["93.186.224.0/20"], "checked_monotonic": time.monotonic()}
     bot.state.freeturn.config.port = 22
     control.calls.clear()
     run(debug.route(1, 0, "dbg:vk:apply"))
@@ -378,7 +380,7 @@ def test_the_guard_refuses_a_protected_port(tmp_path: Path) -> None:
 
 def test_the_guard_passes_the_keep_list(tmp_path: Path) -> None:
     bot, debug, control = panel_for(tmp_path)
-    debug.vk = {"cidrs": ["93.186.224.0/20"]}
+    debug.vk = {"cidrs": ["93.186.224.0/20"], "checked_monotonic": time.monotonic()}
     bot.state.freeturn.config.port = 56000
     bot.state.ssh.port = 22
     control.calls.clear()
@@ -388,11 +390,11 @@ def test_the_guard_passes_the_keep_list(tmp_path: Path) -> None:
     assert guard_calls[0][4] == "22,443,2096,56000" or "22" in guard_calls[0][4]
 
 
-def test_the_vk_screen_names_the_announced_networks() -> None:
+def test_the_vk_screen_names_the_announced_networks(tmp_path: Path) -> None:
     from BOT import dscreens, fwguard
     from tests.fakes import make_bot
 
-    bot = make_bot(Path("/tmp"))
+    bot = make_bot(tmp_path)
     bot.debug.vk = {"cidrs": ["203.0.113.0/24"], "reason": "", "domains": ["x"], "asns": fwguard.holders(), "added": [], "removed": [], "checked_at": 0}
     html = dscreens.vk_screen(bot.debug.view()).build()
     assert "AS47541" in html
@@ -528,7 +530,8 @@ def test_the_ddos_screen_survives_a_dead_agent(tmp_path: Path) -> None:
     bot, debug, _control = panel_for(tmp_path)
     run(debug.route(1, 2, "dbg:dd"))
     body = last(bot)
-    assert "dbg:dd:install" in body
+    assert "dbg:dd:install" not in body and "dbg:dd:remove" not in body
+    assert "dbg:dd:refresh" in body
     assert debug.ddos is None
 
 

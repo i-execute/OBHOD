@@ -135,8 +135,8 @@ def test_the_registry_carries_the_aggregate() -> None:
     state = filled()
     registry = state.sub_registry("203.0.113.5", ["freeturn://owner"], title="OBHOD Frankfurt")
     titles = [entry["title"] for entry in registry["entries"].values()]
-    assert "OBHOD Frankfurt" in titles
-    all_entry = [entry for entry in registry["entries"].values() if entry["title"] == "OBHOD Frankfurt"][0]
+    assert "[PROXY OFF] OBHOD Frankfurt" in titles
+    all_entry = [entry for entry in registry["entries"].values() if entry["title"] == "[PROXY OFF] OBHOD Frankfurt"][0]
     assert len(all_entry["links"]) == 2
     assert all(item.startswith("vless://") for item in all_entry["links"])
 
@@ -204,6 +204,7 @@ def server(tmp_path: Path):
         entry.update({"up": 2147483648, "down": 1073741824, "total": 53687091200, "expire": 1893456000})
     body["entries"]["%s" % ("a" * 64)] = {"key": "b" * 64, "title": "OBHOD all", "refresh": 12, "enabled": True, "links": ["vless://a", "freeturn://b"], "path": "/%s/%s" % ("a" * 64, "b" * 64)}
     registry.write_text(json.dumps(body), encoding="utf-8")
+    registry.chmod(0o600)
     env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "OBHOD_SUB_REGISTRY": str(registry),
@@ -267,7 +268,7 @@ def test_the_server_reports_the_quota_like_3x_ui(server) -> None:
     assert code_value == 200
     assert headers.get("Subscription-Userinfo") == "upload=2147483648; download=1073741824; total=53687091200; expire=1893456000"
     assert headers.get("Profile-Update-Interval") == "12"
-    assert base64.b64decode(headers["Profile-Title"].split(":", 1)[1]).decode() == subs.ALL_TITLE
+    assert base64.b64decode(headers["Profile-Title"].split(":", 1)[1]).decode() == owner["title"] == "[PROXY OFF] " + subs.ALL_TITLE
     assert headers.get("Profile-Web-Page-Url", "").startswith("http")
     assert headers.get("Content-Disposition", "").startswith("attachment")
 
@@ -287,7 +288,7 @@ def test_the_server_answers_the_info_page_like_3x_ui(server) -> None:
         assert page["remained"] == 53687091200 - 3221225472
         assert page["expire"] == 1893456000
         assert page["emails"] == [subs.ALL_EMAIL]
-        assert page["subTitle"] == subs.ALL_TITLE
+        assert page["subTitle"] == owner["title"] == "[PROXY OFF] " + subs.ALL_TITLE
         assert page["subUrl"] == "http://127.0.0.1:%d%s" % (port, owner["path"])
         assert page["subJsonUrl"] == page["subUrl"] + "/json"
         assert headers.get("Subscription-Userinfo", "").endswith("expire=1893456000")
@@ -402,8 +403,8 @@ def test_the_subscription_sync_checks_the_port_after_the_stop() -> None:
     body = AGENT.read_text(encoding="utf-8")
     sync = body.split("def cmd_sub_sync", 1)[1].split("def cmd_sub_status", 1)[0]
     assert "port_busy" in sync
-    assert sync.index("stop_sub()") < sync.index("port_busy")
-    assert sync.index("port_busy") < sync.index("start_sub(")
+    assert sync.index("port_busy") < sync.index("stop_sub()")
+    assert sync.index("stop_sub()") < sync.rindex("port_busy") < sync.index("start_sub(")
 
 
 def test_every_client_key_reaches_the_aggregate_bundle_once() -> None:
@@ -486,7 +487,7 @@ def test_a_client_named_all_never_collides_with_the_aggregate() -> None:
     registry = state.sub_registry("203.0.113.10", [])
     entries = list(registry["entries"].values())
     assert len(entries) == 1
-    assert entries[0]["title"] == subs.ALL_TITLE
+    assert entries[0]["title"] == "[PROXY OFF] " + subs.ALL_TITLE
     assert len(entries[0]["links"]) == 2
     assert sum(1 for item in entries[0]["links"] if item.rsplit("#", 1)[-1].endswith("-all-reality-raw")) == 1
 
@@ -526,8 +527,8 @@ def test_the_agent_takes_a_large_registry_over_stdin(tmp_path: Path) -> None:
     assert base64.b64decode(big_stdin) == big
 
 
-def test_the_agent_reads_the_stdin_payload_and_reports_a_bad_one(tmp_path: Path) -> None:
-    server = tmp_path / "obhod-sub"
+def test_the_agent_reads_the_stdin_payload_and_reports_a_bad_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XRAY_ROOT", str(tmp_path))
     good = base64.b64encode(json.dumps({"entries": {}, "port": 2096}).encode())
     no_domain = subprocess.run(
         [sys.executable, str(AGENT), "sub-sync", "--registry-b64=-", "--port=2096"],
@@ -552,7 +553,7 @@ def test_the_agent_reads_the_stdin_payload_and_reports_a_bad_one(tmp_path: Path)
         timeout=60,
     )
     assert "bad_arg" in bad.stdout.decode("utf-8", "replace")
-    assert server.name in "obhod-sub"
+    assert (tmp_path / "var/lib/obhod/xray").is_dir()
 
 
 def test_a_non_iterable_link_list_is_refused_quietly() -> None:
@@ -646,11 +647,11 @@ def test_a_broken_traffic_map_is_ignored() -> None:
     assert state.usage_of("nobody") == {"up": 0, "down": 0}
 
 
-def test_the_subs_screen_keeps_one_link_and_folds_the_rest() -> None:
+def test_the_subs_screen_keeps_one_link_and_folds_the_rest(tmp_path: Path) -> None:
     from tests.fakes import make_bot
     from BOT import xscreens
 
-    bot = make_bot(Path("/tmp"))
+    bot = make_bot(tmp_path)
     state = filled()
     state.sub_address = "203.0.113.10"
     state.tunnel_host = "obhod-test.tail1234.ts.net:8443"
@@ -668,11 +669,11 @@ def test_the_subs_screen_keeps_one_link_and_folds_the_rest() -> None:
     assert "/json" not in html
 
 
-def test_the_subs_screen_has_no_per_client_link() -> None:
+def test_the_subs_screen_has_no_per_client_link(tmp_path: Path) -> None:
     from tests.fakes import make_bot
     from BOT import xscreens
 
-    bot = make_bot(Path("/tmp"))
+    bot = make_bot(tmp_path)
     state = filled()
     state.sub_address = "203.0.113.10"
     state.tunnel_host = "obhod-test.tail1234.ts.net:8443"

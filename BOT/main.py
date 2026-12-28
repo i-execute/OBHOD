@@ -9,6 +9,7 @@ import sys
 from . import bootstrap
 from .app import Bot
 from .config import Config, ConfigError
+from .store import StoreError
 
 
 def setup_logging(level: str) -> None:
@@ -17,7 +18,7 @@ def setup_logging(level: str) -> None:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
         stream=sys.stdout,
     )
-    logging.getLogger("goygram").setLevel(logging.WARNING)
+    logging.getLogger("telethon").setLevel(logging.WARNING)
 
 
 async def amain() -> int:
@@ -28,7 +29,11 @@ async def amain() -> int:
         return 2
     setup_logging(cfg.log_level)
     log = logging.getLogger("obhod")
-    bot = Bot(cfg)
+    try:
+        bot = Bot(cfg)
+    except StoreError:
+        log.error("the saved state cannot be loaded safely")
+        return 2
     log.info("starting obhod bot, admin=%s, state=%s", cfg.admin_id, cfg.state_dir)
     stop = asyncio.Event()
 
@@ -44,20 +49,30 @@ async def amain() -> int:
 
     runner = asyncio.create_task(bot.run())
     waiter = asyncio.create_task(stop.wait())
-    done, pending = await asyncio.wait({runner, waiter}, return_when=asyncio.FIRST_COMPLETED)
-    for task in pending:
-        task.cancel()
-    for task in done:
-        exc = task.exception()
-        if exc is not None:
-            log.error("bot stopped with error: %s", exc)
-            return 1
-    if bot.app is not None:
-        try:
-            await bot.app.close()
-        except Exception as exc:
-            log.warning("the session did not close cleanly: %s", type(exc).__name__)
-    return 0
+    status = 0
+    try:
+        done, pending = await asyncio.wait({runner, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        for task in done:
+            if task.cancelled():
+                continue
+            exc = task.exception()
+            if exc is not None:
+                log.error("bot stopped with error: %s", type(exc).__name__)
+                status = 1
+    finally:
+        for task in (runner, waiter):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(runner, waiter, return_exceptions=True)
+        if bot.app is not None:
+            try:
+                await bot.app.close()
+            except Exception as exc:
+                log.warning("the session did not close cleanly: %s", type(exc).__name__)
+    return status
 
 
 def main() -> int:

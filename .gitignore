@@ -8,6 +8,8 @@ venv/
 .venv/
 *.log
 *.sqlite
+*.session
+*.session-*
 *.db
 .env
 .DS_Store
@@ -18,3 +20,8 @@ venv/
 evidence/
 VKCalls_delivery_README.txt
 tools/i18n_removed_keys.txt
+
+.obhod-runtime-*/
+.obhod-stage-*/
+.obhod-deps-backup-*/
+.obhod-install.lock

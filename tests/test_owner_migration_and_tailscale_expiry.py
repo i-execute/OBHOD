@@ -29,7 +29,9 @@ def load_agent(name: str, rel: str):
     return mod
 
 
-def test_legacy_auto_raw_owner_inbound_migrated_once() -> None:
+def test_legacy_raw_owner_inbounds_preserve_credentials_through_store_roundtrip(tmp_path: Path) -> None:
+    from BOT.store import Store
+
     auto_inb = new_inbound("vless", 38443, "raw", "reality")
     auto_inb.remark = "sub-38443"
     auto_inb.sni = "dl.google.com"
@@ -41,25 +43,35 @@ def test_legacy_auto_raw_owner_inbound_migrated_once() -> None:
     custom_inb.sni = "www.microsoft.com"
     custom_inb.dest = "www.microsoft.com:443"
     custom_inb.make_client("alice")
-
-    legacy_payload = {
-        "inbounds": [auto_inb.to_dict(), auto_inb2.to_dict(), custom_inb.to_dict()],
-        "sub_port": 31234,
-    }
-    migrated = XrayState.from_dict(legacy_payload)
-    assert bool(migrated.manual_schema) is True
-    assert migrated.purged_auto_raw is True
-    assert len(migrated.inbounds) == 1
-    assert migrated.inbounds[0].network == "xhttp"
-    assert migrated.inbounds[0].clients[0].email == "alice"
-
+    original = [auto_inb, auto_inb2, custom_inb]
+    for ident, inbound in enumerate(original, start=1):
+        inbound.id = ident
+        inbound.enable = True
+    records = [inbound.to_dict() for inbound in original]
+    legacy_payload = {"inbounds": records, "sub_port": 31234}
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"xray": legacy_payload}), encoding="utf-8")
+    before = path.read_bytes()
+    store = Store(path)
+    state = store.load()
+    migrated = state.xray
+    assert path.read_bytes() == before
+    assert migrated.manual_schema == 1
+    assert migrated.purged_auto_raw is False
+    assert [inbound.to_dict() for inbound in migrated.inbounds] == records
+    store.save(state)
+    reloaded = store.load().xray
+    assert [inbound.to_dict() for inbound in reloaded.inbounds] == records
+    for prior, restored in zip(original, reloaded.inbounds, strict=True):
+        assert restored.tag == prior.tag
+        assert restored.clients[0].ident == prior.clients[0].ident
+        assert restored.clients[0].sub_key == prior.clients[0].sub_key
+        assert restored.encryption.private_key == prior.encryption.private_key
+        assert restored.reality_private == prior.reality_private
     manual_raw = new_inbound("vless", 41234, "raw", "reality")
-    manual_raw.sni = "dl.google.com"
-    manual_raw.dest = "dl.google.com:443"
     manual_raw.make_client("owner")
-    migrated.add(manual_raw)
-    reloaded = XrayState.from_dict(migrated.to_dict())
-    assert len(reloaded.inbounds) == 2
+    reloaded.add(manual_raw)
+    assert len(XrayState.from_dict(reloaded.to_dict()).inbounds) == 4
 
 
 def test_xray_creates_inbounds_without_auto_owner_or_auto_raw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -228,6 +240,7 @@ def test_subs_screen_blocks_dummy_links_and_uses_json_endpoint(tmp_path: Path, m
     registry = bot.state.xray.sub_registry("203.0.113.10", [])
     reg_file = tmp_path / "registry.json"
     reg_file.write_text(json.dumps(registry), encoding="utf-8")
+    reg_file.chmod(0o600)
 
     sub_mod = load_agent("subscription_server_routes", "Storage/remote/sub_server.py")
     monkeypatch.setattr(sub_mod, "REGISTRY", str(reg_file))
@@ -310,8 +323,12 @@ def test_funnel_port_preserved_on_key_rotation_and_switchable_manually(tmp_path:
     assert bot.state.xray.tunnel_host == "my-srv.tail1234.ts.net:8443"
 
 
-def test_xray_agent_force_reauth_and_turns_off_old_funnel_port(monkeypatch) -> None:
+def test_xray_agent_force_reauth_preserves_old_funnel_port(tmp_path, monkeypatch) -> None:
     agent = load_agent("xray_agent_tailscale_reauth", "Storage/remote/xray_agent.py")
+    monkeypatch.setattr(agent, "INB_STATE_ROOT", str(tmp_path / "state" / "inbounds"))
+    monkeypatch.setattr(agent, "remember_tunnel_mapping", lambda *args: None)
+    monkeypatch.setattr(agent, "saved_tunnel_marker", lambda: {})
+    monkeypatch.setattr(agent, "port_open", lambda port: False)
     cmds: list[list[str]] = []
     switched = {"done": False}
 
@@ -331,9 +348,8 @@ def test_xray_agent_force_reauth_and_turns_off_old_funnel_port(monkeypatch) -> N
             }
             return 0, json.dumps(doc)
         if argv[1] == "funnel" and "status" in argv:
-            if switched["done"]:
-                return 0, "https://obhod-keep.tail1234.ts.net:10000"
-            return 0, "https://obhod-keep.tail1234.ts.net:8443"
+            ports = [8443, 10000] if switched["done"] else [8443]
+            return 0, json.dumps({"TCP": {str(port): {"HTTPS": True} for port in ports}, "Web": {"obhod-keep.tail1234.ts.net:%d" % port: {"Handlers": {"/": {"Proxy": "http://127.0.0.1:34567"}}} for port in ports}, "AllowFunnel": {"obhod-keep.tail1234.ts.net:%d" % port: True for port in ports}})
         if argv[1] == "version":
             return 0, "1.104.6"
         return 0, ""
@@ -352,7 +368,7 @@ def test_xray_agent_force_reauth_and_turns_off_old_funnel_port(monkeypatch) -> N
     assert "--force-reauth" in up_calls[0]
     assert "--hostname=obhod-keep" in up_calls[0]
     off_calls = [c for c in cmds if "--https=8443" in c and "off" in c]
-    assert len(off_calls) >= 2
+    assert off_calls == []
 
 
 def test_tailscale_expiry_notifications_at_30d_7d_and_expired(tmp_path: Path) -> None:

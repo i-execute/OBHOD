@@ -1,9 +1,13 @@
-# Progress
-
-- Added a persistent `OBHOD_TAG` environment setting, with an atomic mode-0600 writer. The installer preserves it during update; missing/invalid tag falls back to the machine hostname (sanitized) and is written back where possible.
-- Added manual tag input and a **Skip** button that selects the hostname. The subscription profile title is `OBHOD <tag>`; individual VLESS links are unchanged.
-- Threaded the tag through Xray subscription registry generation and Telegram Serverless publication headers. FreeTurn implementation was not changed.
-- On Xray subscriptions screen open, a loading screen is rendered, then configured Tailscale and Telegram Serverless URLs are checked for HTTP 200, exact full current VLESS list and profile title. On failure, publication is force-refreshed, Tailscale recreation is attempted when applicable, and checks run again with diagnostics.
-- Added/updated tests for title persistence and unchanged VLESS URLs, HTTP subscription validation, and loading/tag input UI.
-- Validation: `python -m compileall -q BOT tests` and `git diff --check` passed. `pytest -q -k 'not test_agent_argv_keeps_arguments_out_of_a_shell and not test_interpreter_is_absolute and not test_the_baseline_is_sealed_and_matches_the_tree'` passed. The three excluded tests are environment/protection-baseline issues: the sandbox's Python path ends in `python3.13`, while two tests assume `python3`; the protected-file baseline was already out of sync with existing user changes. Those areas were not modified to hide the discrepancies.
-- Sent the complete current source/test files for this change to the configured Telegram chat as individual documents: `BOT/app.py`, `BOT/bootstrap.py`, `BOT/config.py`, `BOT/inline.py`, `BOT/panel.py`, `BOT/serverless.py`, `BOT/subs.py`, `BOT/xray.py`, `BOT/xscreens.py`, `tests/fakes.py`, `tests/test_app.py`, `tests/test_panel.py`, `tests/test_subscriptions_and_tailscale_setup.py`, `tests/test_serverless.py`, and `tests/test_subs.py`. Telegram accepted all 15 uploads.
+# PROGRESS
+## 2026-11-04 старт (session date)
+- Отдельный чистый clone создан из `origin/main` на `3719ad7`, ветка `local/xray-socks-routing`; готовый XHTTP patch применён успешно. Ветка `/home/user/OBHOD` не затронута.
+- Прочитан skill `go-to-goal`; `init.sh` выполнен. Цель и проверяемый чеклист записаны в `GOAL.md`.
+- Рекогносцировка подтвердила один текущий `FtConfig` в модели FreeTurn, per-inbound Xray deployments, удалённые агенты `Storage/remote/freeturn_agent.py` и `Storage/remote/xray_agent.py`.
+- Есть Python/pytest и `ip`; нет локального Xray binary, `nft` и pyflakes; сетевые connector/search tools доступны.
+- Изучены официальные Xray SOCKS outbound docs и ядро Linux TPROXY docs. Переключение версии не делается без официальной проверки; результаты web search содержат release даты после session date.
+- Первый targeted pytest остановился при collection: отсутствует `goygram`; зависимости `requirements.txt` + `requirements-dev.txt` установлены в исключённый из snapshot `.venv`.
+- Повторный запуск `.venv/bin/pytest -q tests/test_xray.py tests/test_xray_dpi.py tests/test_xhttp.py` прошёл; baseline сохранён в `evidence/xhttp-default-tests.log`.
+- Commit `804dcad` зафиксировал три файла перенесённого XHTTP patch на новой ветке; остальные source changes ещё отсутствуют.
+- XHTTP default перенесён в новые Xray object/wizard/custom flows; `from_dict` legacy fallback оставлен RAW; меню помечает XHTTP как default. Targeted xray/panel/xscreens/XHTTP/i18n tests прошли (216 tests), pyflakes/compileall/diff-check прошли.
+- GOAL criteria 1–2 закрыты с evidence; exact-base patch provenance and protected checkout recorded, XHTTP default regression suite is green.
+→ делаю: добавить SOCKS5 endpoint model, protocol probe and per-inbound Xray outbound/routing generation; двигает пункт: Xray SOCKS egress по inbound.

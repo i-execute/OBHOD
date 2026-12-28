@@ -67,6 +67,7 @@ def test_clean_ddos_and_ip_table_screens_render_all_languages(lang: str) -> None
         scan=["203.0.113.44"],
         policy=pol,
         rkn_enabled=True,
+        live_rkn_consistency="matched",
         rkn_v4_count=2594,
         rkn_v6_count=40,
         counters={"rkn_drop": 380, "syn_drop": 32},
@@ -105,7 +106,7 @@ def test_clean_ddos_and_ip_table_screens_render_all_languages(lang: str) -> None
         assert len(cb.encode("utf-8")) <= 64, cb
 
 
-def test_ddos_agent_unban_deletes_from_kernel_sets_and_reban_restores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ddos_agent_unban_rebuilds_scoped_sets_and_reban_restores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     agent = _load_ddos_agent()
     bins = tmp_path / "bins"
     bins.mkdir()
@@ -142,7 +143,9 @@ def test_ddos_agent_unban_deletes_from_kernel_sets_and_reban_restores(tmp_path: 
     rc = agent.main(["unban", *base_flags, "--ip=203.0.113.50"])
     assert rc == 0
     delete_calls = [cmd for cmd in recorded_cmds if len(cmd) >= 3 and cmd[1:3] == ["delete", "element"]]
-    assert len(delete_calls) == len(agent.SETS)
+    assert not delete_calls
+    assert any(cmd[1:2] == ["-f"] for cmd in recorded_cmds)
+    assert "ip saddr @rkn_allow_v4 accept" in (work_dir / "ddos.nft").read_text(encoding="utf-8")
     saved = agent.read_json(str(work_dir / "ddos.json"))
     assert "203.0.113.50" not in saved["manual_bans"]
     assert "203.0.113.50" in saved["rkn_allow"]

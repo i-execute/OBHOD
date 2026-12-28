@@ -35,6 +35,7 @@ def test_new_menu_lists_only_supported_values() -> None:
     html = xscreens.new_menu(view()).to_html()
     for network in NETWORKS:
         assert f"xr:wiz:net:{network}" in html
+    assert i18n.t("XR_NEW_XHTTP_DEFAULT") in html
     for forbidden in (":tls", ":none", "vmess", "trojan", "shadowsocks", "ws", "httpupgrade"):
         assert forbidden not in html
 
@@ -174,26 +175,6 @@ def test_subs_screen_shows_path_format() -> None:
     assert named.count("xr:subs:apply") == 0
     assert "xr:dom:off" in named
     assert i18n.t("XR_SUBS_NO_DOMAIN") not in named
-
-
-def test_subs_credentials_are_shown_only_for_nonworking_providers() -> None:
-    state = XrayState()
-    state.tunnel_host = "obhod.tail1234.ts.net:8443"
-    state.tunnel_enabled = True
-    view_item = xscreens.XrayView(state=state, lang="en", serverless_token_set=True)
-    view_item.state.tgcloud_app_id = "123456"
-    rows = [("__TGCLOUD_VERIFY_ERROR__", "", "")]
-    html = xscreens.subs_screen(view_item, rows).to_html()
-    assert i18n.t("DOM_KEY_INPUT") not in html
-    assert i18n.t("TGCLOUD_KEY_INPUT") in html
-
-    view_item.state.tunnel_enabled = False
-    view_item.state.tunnel_host = ""
-    view_item.serverless_token_set = True
-    html_cloud_only = xscreens.subs_screen(view_item, []).to_html()
-    assert i18n.t("DOM_KEY_INPUT") in html_cloud_only
-    assert i18n.t("TGCLOUD_KEY_INPUT") not in html_cloud_only
-    assert i18n.t("TAILSCALE_DNS_BTN") in html_cloud_only
 
 
 def test_subs_screen_keeps_one_link_in_a_collapsed_block() -> None:
@@ -445,3 +426,21 @@ def test_the_home_screen_has_a_domain_button() -> None:
     html = xscreens.home(view()).to_html()
     assert 'data="xr:dom"' not in html
     assert 'data="xr:subs"' in html
+
+def test_subs_credentials_appear_only_when_tailscale_needs_setup() -> None:
+    state = XrayState()
+    state.tunnel_host = "obhod.tail1234.ts.net:8443"
+    state.tunnel_enabled = True
+    item = xscreens.XrayView(state=state, lang="en")
+    online = xscreens.subs_screen(item, []).to_html()
+    assert i18n.t("DOM_KEY_INPUT") not in online
+    assert "xr:dom:off" in online
+    state.tunnel_enabled = False
+    state.tunnel_host = ""
+    offline = xscreens.subs_screen(item, []).to_html()
+    assert i18n.t("DOM_KEY_INPUT") in offline
+    assert i18n.t("TAILSCALE_DNS_BTN") in offline
+    assert "xr:dom:up" in offline
+    for html in (online, offline):
+        for obsolete in ("tgcloud.ai", "xr_tgcloud_key", "serverless", "BotFather"):
+            assert obsolete not in html
