@@ -495,8 +495,12 @@ def check_telegram_transport() -> list[str]:
     requirements = read(ROOT / "requirements.txt").lower().splitlines()
     if not any(line.strip() == "telethon==1.46.0" for line in requirements):
         problems.append("requirements.txt must pin the reviewed Telethon native-rich transport")
-    if any(line.strip().startswith("goygram") for line in requirements):
-        problems.append("legacy Telegram transport must not be a runtime dependency")
+    packages = {"telethon", "cryptg", "qrcode"}
+    for line in requirements:
+        spec = line.partition("#")[0].strip()
+        if spec and re.split(r"[\[<>=!~;@\s]", spec, maxsplit=1)[0] not in packages:
+            problems.append("requirements.txt contains an unreviewed runtime dependency")
+    allowed = sys.stdlib_module_names | packages | {"BOT", "PIL"}
     for path in python_files():
         try:
             tree = ast.parse(read(path))
@@ -504,9 +508,15 @@ def check_telegram_transport() -> list[str]:
             problems.append("%s cannot be parsed" % path.relative_to(ROOT))
             continue
         for node in ast.walk(tree):
-            modules = [item.name for item in node.names] if isinstance(node, ast.Import) else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
-            if any(name.split(".", 1)[0].lower() == "goygram" for name in modules):
-                problems.append("%s imports the legacy Telegram transport" % path.relative_to(ROOT))
+            if isinstance(node, ast.Import):
+                modules = [item.name for item in node.names]
+            elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                modules = [node.module]
+            else:
+                continue
+            for module in modules:
+                if module.partition(".")[0] not in allowed:
+                    problems.append("%s imports unreviewed module %s" % (path.relative_to(ROOT), module))
     transport = read(ROOT / "BOT" / "telegram.py")
     try:
         calls = [node for node in ast.walk(ast.parse(transport)) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "SetInlineBotResultsRequest"]
