@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 from datetime import datetime
 import hashlib
 import inspect
@@ -17,9 +18,9 @@ import sys
 import time
 from typing import Any
 
-from goygram import GoyGram
+from .telegram import TelethonTransport
 
-from . import antiddos, commands, cores, dscreens, ftscreens, i18n, inline, ipscan, notify, screens, serverless, subs, ui, vkscreens, xscreens
+from . import antiddos, commands, cores, dscreens, ftscreens, i18n, inline, ipscan, network_input, notify, screens, turnscan, ui, vkscreens, xscreens
 from .cloudflared import CloudflaredError
 from .version import VERSION
 from .config import Config, ConfigError
@@ -28,7 +29,8 @@ from .freeturn import FtControl, FtError
 from .ftpanel import FtPanel
 from .guard import DEFAULT_BANTIME, BanState, GuardClient, SshState, ddos_call, ddos_argv, honey_events
 from .models import ModelError, valid_port
-from .panel import PanelError, XrayPanel, state_report
+from .panel import PanelError, XrayPanel
+from .proxy_health_runtime import ProxyHealthRuntime
 from .audit import Audit
 from .seclog import SecurityLog
 from .ratelimit import CALLBACK_LIMIT, CLAIM_LIMIT, EXPENSIVE_LIMIT, INLINE_LIMIT, MESSAGE_LIMIT, Limiter
@@ -38,7 +40,7 @@ from .store import State, Store
 from .update import UpdateError, Updater
 from .scan import vps_subnet_cidr
 from .xrayrpc import XrayControl, XrayError as RpcError
-from .xray import API_PORT, SUB_PORT, current_funnel_port, tailnet_expiry_stage
+from .xray import API_PORT, SUB_PORT, canonical_tunnel_host, current_funnel_port, tailnet_expiry_stage
 from .vkcalls import VKCallsPanel
 
 log = logging.getLogger("obhod.app")
@@ -105,6 +107,10 @@ NAV_PREFIXES = ("nav:", "lang:", "set:", "dbg:dd:ips")
 NAV_ROUTES = ("dbg:home", "dbg:network", "dbg:diagnostics", "dbg:protect", "dbg:scan", "dbg:trace", "dbg:vk", "dbg:scr", "dbg:ports", "dbg:dpi", "dbg:ntf", "dbg:hp", "dbg:dd", "dbg:dd:ntf", "dbg:dd:refresh", "dbg:info", "vk:home", "vk:active", "vk:auth", "core:show", "ft:home", "xr:home", "xr:new", "xr:custom:open", "xr:subscan:new", "xr:subscan:custom", "xr:scan", "xr:subs", "xr:core")
 
 def is_navigation(data: str) -> bool:
+    if data.startswith(("xr:net:", "ft:net")):
+        parts = data.split(":")
+        action = parts[3] if parts[0] == "xr" and len(parts) > 3 else parts[2] if parts[0] == "ft" and len(parts) > 2 else ""
+        return action in {"", "open", "socks5", "auth", "clear-auth", "cancel"}
     if data.startswith(NAV_PREFIXES):
         return True
     if data in NAV_ROUTES:
@@ -158,6 +164,11 @@ def _probe_external_ipv4() -> str:
             _CACHED_PUBLIC_IP = str(candidate)
             return _CACHED_PUBLIC_IP
     return ""
+
+
+def _rkn_fallback_ready(status: Any) -> bool:
+    return bool(status is not None and status.installed and status.enabled and status.table and status.rkn_enabled
+                and getattr(status, "timer_absent", False) is True and not status.timer_configured and not status.timer_active)
 
 
 def public_address() -> str:
@@ -255,7 +266,7 @@ class Bot:
         self.update_notice: dict[str, object] = {}
         self.update_error = ""
         self.update_system: dict[str, Any] = {}
-        self.app: GoyGram | None = None
+        self.app: TelethonTransport | None = None
         self.ban: BanState | None = None
         self.sshd: SshState | None = None
         self.busy = False
@@ -263,6 +274,7 @@ class Bot:
         self.render_seen: dict[tuple[int, int], tuple[str, float]] = {}
         self.quiet_marks: dict[str, float] = {}
         self.jobs: dict[Any, Any] = {}
+        self.closing = False
         self.started_at = time.monotonic()
         self.limiter = Limiter()
         self.audit = Audit(sink=SecurityLog())
@@ -271,13 +283,15 @@ class Bot:
         self.expensive_limit = EXPENSIVE_LIMIT
         self.inline_limit = INLINE_LIMIT
         self.inline_seen: dict[tuple[str, str, str], float] = {}
+        self.subs_lock = asyncio.Lock()
         self.subs_digest = ""
-        self.serverless_digest = ""
-        self.serverless_status = {"status": "unknown", "http_status": 0, "error_type": ""}
+        self.subs_install_pending = False
         self.subs_failed = 0.0
+        self.proxy_health_runtime = ProxyHealthRuntime(self)
         self.notify = notify.Centre(notify.Settings.from_dict(self.state.notify))
         self.notify_task: Any = None
         self.turn_scan_task: Any = None
+        self._turn_listener_proof: tuple[str, int, float, tuple[Any, ...]] | None = None
         self.notify_seen_bans: set[str] = set()
         self.notify_seen_ssh: set[str] = set()
         self.notify_seen_ddos: set[str] = set()
@@ -287,18 +301,17 @@ class Bot:
         self.ddos_state: Any = None
         self.ddos_reported = 0.0
         self.cores_warmed = False
+        self.xray_warmed = False
         self.lang_probed = False
         self.update_step_delay = UPDATE_STEP_DELAY
         ui.use_icons(self.emoji_enabled)
         self.seed_ports()
-        if self.sync_turn_runtime_policy():
-            self.save()
 
     def seed_ports(self) -> None:
         sub = int(getattr(self.cfg, "sub_port", 0) or 0)
         api = int(getattr(self.cfg, "api_port", 0) or 0)
         changed = bool(getattr(self.state.xray, "purged_auto_raw", False))
-        if 1 <= sub <= 65535 and int(self.state.sub_port) == SUB_PORT and sub != SUB_PORT:
+        if 1 <= sub <= 65535 and int(self.state.sub_port) == SUB_PORT and sub != SUB_PORT and not (self.state.xray.sub_enabled or self.state.xray.tunnel_host):
             self.state.sub_port = sub
             self.state.xray.sub_port = sub
             changed = True
@@ -308,48 +321,177 @@ class Bot:
         if changed:
             self.save()
 
-    def turn_policy(self) -> antiddos.Policy:
+    def turn_ports(self) -> list[int]:
+        ports = turnscan.active_ports(self.state.freeturn.active_listen_ports())
+        return ports if ports == [self.state.freeturn.config.listen_port] else []
+
+    def turn_listener_identity(self) -> tuple[Any, ...]:
+        state = self.state.freeturn
+        plan = state.config
+        return (id(state), state.installed, plan.method, plan.backend, plan.mode, plan.listen_port, plan.wg_port, plan.wg_net)
+
+    def turn_listener_verified(self) -> bool:
+        proof = self._turn_listener_proof
+        return bool(proof and proof[0] == "active" and 0 <= time.monotonic() - proof[2] <= 90 and proof[3] == self.turn_listener_identity() and self.turn_ports() == [proof[1]])
+
+    async def refresh_turn_listener_scope(self) -> str:
+        state = self.state.freeturn
+        initial = self.turn_listener_identity()
+        scope, port = "unknown", 0
+        observe = getattr(self.freeturn.control, "turn_listener_scope", None)
+        if callable(observe):
+            try:
+                observed, observed_port, method, backend, mode = await asyncio.wait_for(observe(), 65.0)
+                if observed == "active" and type(observed_port) is int and 1 <= observed_port <= 65535 and state.installed and (method, backend, mode, observed_port) == (state.config.method, state.config.backend, state.config.mode, state.config.listen_port):
+                    scope, port = "active", observed_port
+                elif observed == "inactive" and type(observed_port) is int and observed_port == 0:
+                    scope = "inactive"
+            except Exception as exc:
+                log.debug("managed FreeTurn listener observation failed: %s", type(exc).__name__)
+        if initial != self.turn_listener_identity() or self.freeturn.state is not state:
+            scope, port = "unknown", 0
+        if scope == "active":
+            state.running = True
+            state.listening = True
+            state.listen_ports = [port]
+        elif scope == "inactive":
+            state.listening = False
+            state.listen_ports = []
+        self._turn_listener_proof = (scope, port, time.monotonic(), initial)
+        return scope
+
+    def turn_policy(self, scan: turnscan.State | None = None) -> antiddos.Policy:
         policy = antiddos.Policy.from_dict(self.state.ddos)
-        ports = self.state.freeturn.active_listen_ports()
+        observed = self.state.turn_scan if scan is None else scan
+        plan = self.state.freeturn.config
+        ports = self.turn_ports() if self.turn_listener_verified() and plan.method == "systemd" and plan.backend == "new" else []
         policy.freeturn_ports = ports
-        policy.turn_allow = list(self.state.turn_scan.cidrs) if ports else []
+        policy.turn_allow = turnscan.collect(observed.cidrs) if ports and observed.ports == ports else []
         return policy.normalise()
 
-    def sync_turn_runtime_policy(self) -> bool:
-        desired = self.turn_policy().to_dict()
-        current = self.state.ddos if isinstance(self.state.ddos, dict) else {}
-        if current == desired:
-            return False
-        self.state.ddos = desired
-        return True
+    @staticmethod
+    def turn_status_verified(status: antiddos.Status) -> bool:
+        return bool(status.installed and status.enabled and status.table and status.table_inspection == "present" and status.transaction_state == "none" and status.saved_policy_consistency == "matched" and status.live_rate_consistency == "matched" and re.fullmatch(r"[0-9a-f]{64}", status.policy_sha256))
 
-    async def sync_freeturn_ddos(self, force: bool = False) -> bool:
-        changed = self.sync_turn_runtime_policy()
-        if changed:
-            self.save()
-        policy = self.turn_policy()
-        if not policy.enabled:
-            return changed
+    async def compensate_turn_sync(self, previous: antiddos.Status, confirmed: antiddos.Status) -> None:
+        if not self.turn_status_verified(confirmed):
+            return
+        ports = list(previous.policy.freeturn_ports)
+        addresses = list(previous.policy.turn_allow)
+        active = self.turn_ports()
+        bound = self.state.turn_scan
+        if (ports and ports != active) or (addresses and (bound.ports != ports or set(turnscan.collect(bound.cidrs)) != set(addresses))):
+            if set(confirmed.policy.freeturn_ports) <= set(active):
+                return
+            ports, addresses = [], []
+        if addresses and turnscan.collect(addresses) != addresses:
+            return
         try:
-            status = self.ddos_state
-            if status is None:
-                status = await ddos_call(self.guard, self.state.ssh, ddos_argv("status"), 60)
-            if status.installed and status.enabled and (force or antiddos.firewall_policy_differs(policy, status.policy)):
-                status = await ddos_call(self.guard, self.state.ssh, ddos_argv("install", policy), 180)
+            args = ["turn-sync", "--expected-policy-sha=" + confirmed.policy_sha256, "--freeturn-ports=" + ",".join(map(str, ports)), "--turn-allow=" + ",".join(addresses)]
+            restored = await ddos_call(self.guard, self.state.ssh, args, 180)
+            self.ddos_state = restored
+            self.debug.ddos = restored
+            unchanged = copy.deepcopy(restored.policy)
+            unchanged.freeturn_ports = list(confirmed.policy.freeturn_ports)
+            unchanged.turn_allow = list(confirmed.policy.turn_allow)
+            if not self.turn_status_verified(restored) or set(restored.policy.freeturn_ports) != set(ports) or set(restored.policy.turn_allow) != set(addresses) or antiddos.firewall_policy_differs(unchanged, confirmed.policy):
+                log.warning("FreeTurn relay compensation unconfirmed")
+        except Exception as exc:
+            log.warning("FreeTurn relay compensation failed: %s", type(exc).__name__)
+
+    async def _sync_freeturn_ddos(self, scan: turnscan.State | None = None, *, observed: str | None = None) -> bool:
+        scope = observed if observed is not None else await self.refresh_turn_listener_scope()
+        proof = self._turn_listener_proof
+        if scope == "unknown" or proof is None or proof[3] != self.turn_listener_identity() or (scope == "active" and not self.turn_listener_verified()):
+            return False
+        rejected_sample = bool(scan is not None and (scope != "active" or scan.ports != self.turn_ports()))
+        if rejected_sample:
+            scan = None
+        policy = self.turn_policy(scan)
+        active = self.turn_ports()
+        if not policy.enabled:
+            policy.freeturn_ports = []
+            policy.turn_allow = []
+        try:
+            status = await ddos_call(self.guard, self.state.ssh, ddos_argv("status"), 60)
             self.ddos_state = status
             self.debug.ddos = status
+            verified = self.turn_status_verified(status)
+            absent = (not status.table and status.table_inspection == "absent" and status.transaction_state == "none" and (not status.installed or not status.enabled))
+            if not verified and not (absent and not policy.freeturn_ports and scan is None):
+                return False
+            if verified and not policy.enabled and active:
+                return False
+            wanted = (set(policy.freeturn_ports), set(policy.turn_allow))
+            previous = (set(status.policy.freeturn_ports), set(status.policy.turn_allow)) if verified else (set(), set())
+            if scan is None and policy.freeturn_ports and self.state.turn_scan.ports != policy.freeturn_ports and previous[0] == wanted[0]:
+                return False
+            changed_status = None
+            if proof[3] != self.turn_listener_identity():
+                return False
+            if wanted != previous:
+                args = ["turn-sync", "--expected-policy-sha=" + status.policy_sha256, "--freeturn-ports=" + ",".join(map(str, policy.freeturn_ports)), "--turn-allow=" + ",".join(policy.turn_allow)]
+                confirmed = await ddos_call(self.guard, self.state.ssh, args, 180)
+                self.ddos_state = confirmed
+                self.debug.ddos = confirmed
+                observed = (set(confirmed.policy.freeturn_ports), set(confirmed.policy.turn_allow))
+                restored = copy.deepcopy(confirmed.policy)
+                restored.freeturn_ports = list(status.policy.freeturn_ports)
+                restored.turn_allow = list(status.policy.turn_allow)
+                if not self.turn_status_verified(confirmed) or observed != wanted or antiddos.firewall_policy_differs(restored, status.policy):
+                    return False
+                changed_status = confirmed
+            if self.turn_ports() != active or proof[3] != self.turn_listener_identity():
+                if changed_status is not None:
+                    await self.compensate_turn_sync(status, changed_status)
+                return False
+            previous_policy = self.state.ddos
+            previous_scan = self.state.turn_scan
+            saved = antiddos.Policy.from_dict(previous_policy)
+            saved.freeturn_ports = list(policy.freeturn_ports)
+            saved.turn_allow = list(policy.turn_allow)
+            self.state.ddos = saved.to_dict()
+            if scan is not None:
+                self.state.turn_scan = scan
+            try:
+                if self.state.ddos != previous_policy or scan is not None:
+                    self.save()
+            except Exception:
+                self.state.ddos = previous_policy
+                self.state.turn_scan = previous_scan
+                if changed_status is not None:
+                    await self.compensate_turn_sync(status, changed_status)
+                raise
+            return not rejected_sample
         except Exception as exc:
-            log.debug("freeturn ddos sync skipped: %s", type(exc).__name__)
-        return changed
+            log.warning("FreeTurn relay policy sync failed: %s", type(exc).__name__)
+            return False
+
+    async def sync_freeturn_ddos(self, force: bool = False, *, observed: str | None = None) -> bool:
+        result = await network_input.finish_transaction(self._sync_freeturn_ddos(observed=observed))
+        if not result and self.state.turn_scan.error != "policy_unconfirmed":
+            self.state.turn_scan.failed("policy_unconfirmed")
+            self.save()
+        return result
 
     async def turn_scan_once(self) -> bool:
         scan = self.state.turn_scan
-        if not self.state.freeturn.active_listen_ports():
-            scan.cidrs = []
-            scan.error = ""
-            scan.schedule()
-            self.sync_turn_runtime_policy()
+        scope = await self.refresh_turn_listener_scope()
+        if scope == "unknown":
+            scan.failed("listener_unconfirmed")
             self.save()
+            return False
+        plan = self.state.freeturn.config
+        ports = self.turn_ports() if plan.method == "systemd" and plan.backend == "new" else []
+        if not ports:
+            if await self.sync_freeturn_ddos(observed=scope):
+                scan.schedule()
+            else:
+                scan.failed("policy_unconfirmed")
+            self.save()
+            return False
+        previous_ports = antiddos.Policy.from_dict(self.state.ddos).freeturn_ports
+        if previous_ports and previous_ports != ports and not await self.sync_freeturn_ddos(observed=scope):
             return False
         control = getattr(self.freeturn, "control", None)
         peers = getattr(control, "relay_peers", None)
@@ -357,16 +499,23 @@ class Bot:
             scan.failed("relay_peers_unavailable")
             self.save()
             return False
+        candidate = copy.deepcopy(scan)
         try:
-            addresses, hosts = await peers()
-            scan.record(addresses, hosts)
+            addresses, _hosts = await asyncio.wait_for(peers(), 130.0)
+            found = candidate.record(addresses, ports=ports)
+            if not found or self.turn_ports() != ports:
+                scan.failed(candidate.error or "listener_changed")
+                self.save()
+                return False
         except Exception as exc:
             scan.failed(type(exc).__name__)
             self.save()
             log.debug("turn relay scan skipped: %s", type(exc).__name__)
             return False
-        await self.sync_freeturn_ddos()
-        self.save()
+        if not await network_input.finish_transaction(self._sync_freeturn_ddos(candidate)):
+            scan.failed("policy_unconfirmed")
+            self.save()
+            return False
         return True
 
     async def turn_scan_start(self) -> None:
@@ -375,12 +524,33 @@ class Bot:
         self.turn_scan_task = asyncio.create_task(self.turn_scan_loop())
 
     async def turn_scan_loop(self) -> None:
-        while True:
+        while not self.closing:
             try:
-                scan = self.state.turn_scan
-                if scan.due():
-                    await self.turn_scan_once()
-                delay = max(1, int(self.state.turn_scan.next_scan_at - time.time()))
+                due = self.state.turn_scan.due()
+                proof = self._turn_listener_proof
+                local_scope = antiddos.Policy.from_dict(self.state.ddos).freeturn_ports
+                live_scope = getattr(getattr(self.ddos_state, "policy", None), "freeturn_ports", [])
+                refresh = proof is None or self.state.freeturn.installed or bool(local_scope or live_scope)
+                if due or refresh:
+                    lock = self.action_lock()
+                    if lock.locked():
+                        await asyncio.sleep(30)
+                        continue
+                    async with lock:
+                        if self.state.turn_scan.due():
+                            await self.turn_scan_once()
+                        elif refresh:
+                            scope = await self.refresh_turn_listener_scope()
+                            if scope == "unknown":
+                                if self.state.turn_scan.error != "listener_unconfirmed":
+                                    self.state.turn_scan.failed("listener_unconfirmed")
+                                    self.save()
+                            elif scope == "inactive" and (proof is None or proof[0] != "inactive" or local_scope or live_scope):
+                                await self.sync_freeturn_ddos(observed=scope)
+                                self.save()
+                            elif scope == "active" and (proof is None or proof[0] != "active" or proof[1] != self.turn_ports()[0] or local_scope and local_scope != self.turn_ports()):
+                                await self.turn_scan_once()
+                delay = min(60, max(1, int(self.state.turn_scan.next_scan_at - time.time())))
                 await asyncio.sleep(delay)
             except asyncio.CancelledError:
                 return
@@ -388,15 +558,29 @@ class Bot:
                 self.state.turn_scan.failed(type(exc).__name__)
                 self.save()
                 log.debug("turn relay loop skipped: %s", type(exc).__name__)
+                await asyncio.sleep(30)
 
     async def stop_background_tasks(self) -> None:
-        tasks = [task for task in (self.notify_task, self.turn_scan_task) if task is not None and not task.done()]
+        self.closing = True
+        self.proxy_health_runtime.stop()
+        tasks = {task for task in (self.notify_task, self.turn_scan_task, self.proxy_health_runtime.task) if task is not None and not task.done()}
+        tasks.update(task for task in self.jobs if not task.done() and task is not asyncio.current_task())
         for task in tasks:
             task.cancel()
+        deadline = time.monotonic() + 70.0
+        interrupted = False
+        while tasks and time.monotonic() < deadline:
+            try:
+                _, tasks = await asyncio.wait(tasks, timeout=max(0.0, deadline - time.monotonic()))
+            except asyncio.CancelledError:
+                interrupted = True
+                tasks = {task for task in tasks if not task.done()}
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            log.warning("shutdown budget elapsed with %d unfinished jobs", len(tasks))
         self.notify_task = None
         self.turn_scan_task = None
+        if interrupted:
+            raise asyncio.CancelledError
 
     def is_busy(self) -> bool:
         if not self.busy:
@@ -493,6 +677,7 @@ class Bot:
             self.state.hostname = fresh_hostname
             tag_changed = self.xray.refresh_hostname_tag(fresh_hostname)
         detected_ip = public_address()
+        self.current_egress_ip = detected_ip or ""
         address_changed = self.xray.adopt_public_ip(detected_ip) if detected_ip else False
         try:
             tunnel_changed = await self.xray.refresh_tunnel_meta()
@@ -541,52 +726,61 @@ class Bot:
     def subs_payload(self) -> dict[str, Any]:
         return self.state.xray.sub_registry(self.address(), [], title=self.xray.subscription_title())
 
-    async def subs_sync(self, force: bool = False) -> bool:
-        state = self.state.xray
-        tunnel_domain = state.tunnel_host if state.tunnel_enabled else ""
-        serverless_token = self.xray.tgcloud_token
-        if not tunnel_domain and not serverless_token:
-            return False
-        host = state.address(self.address())
-        if not host:
-            log.debug("subscription sync skipped: no public Xray address")
-            return False
-        try:
-            bundle = subs.aggregate(state, [], host, state.sub_port, title=self.xray.subscription_title())
-        except Exception as exc:
-            log.debug("the subscription bundle was skipped: %s", exc)
-            return False
-        changed = False
-        if tunnel_domain and (state.sub_enabled or force):
+    async def subs_sync(self, force: bool = False, *, install: bool = False) -> bool:
+        async with self.subs_lock:
+            state = self.state.xray
+            install = install or (self.subs_install_pending and state.sub_enabled)
+            tunnel_domain = self.xray.public_domain()
+            if not tunnel_domain or state.tunnel_expired:
+                return False
+            if not (state.sub_enabled or force or install):
+                return False
+            host = state.address(self.address())
+            if not host and not install:
+                log.debug("subscription sync skipped: no public Xray address")
+                return False
             try:
-                registry = self.subs_payload()
-                digest = hashlib.sha256(json.dumps(registry, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
-                if force or digest != self.subs_digest:
-                    await self.control.sub_sync(self.state.ssh, registry, state.sub_port, tunnel_domain)
-                    self.subs_digest = digest
-                    changed = True
-            except Exception as exc:
-                self.subs_failed = time.monotonic()
-                log.warning("the Tailscale subscription registry was not pushed: %s", getattr(exc, "message", type(exc).__name__))
-        if serverless_token:
-            try:
-                content = serverless.subscription_file(bundle.links)
-                files = {}
-                if content:
-                    files[serverless.subscription_path(bundle.id, bundle.key)] = content
-                digest = hashlib.sha256((state.tgcloud_app_id + "\0" + bundle.id + "\0" + bundle.key + "\0").encode("ascii") + content).hexdigest()
-                if force or digest != self.serverless_digest:
+                port = await self.xray.prepare_sub_port() if install else int(state.sub_port)
+                state.ensure_sub_all()
+                registry = state.sub_registry(host, [], title=self.xray.subscription_title())
+                digest = hashlib.sha256(json.dumps([tunnel_domain, port, registry], ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+                if not (force or install or digest != self.subs_digest):
+                    return False
+                self.subs_digest = ""
+                self.save()
+                if install:
+                    self.subs_install_pending = True
+                    await network_input.finish_transaction(self.control.sub_install(self.state.ssh, port, tunnel_domain))
+                    if self.xray.public_domain() != tunnel_domain or state.tunnel_expired or int(state.sub_port) != port:
+                        return False
+                    host = state.address(self.address())
+                    registry = state.sub_registry(host, [], title=self.xray.subscription_title())
+                    digest = hashlib.sha256(json.dumps([tunnel_domain, port, registry], ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+                    self.save()
+                result = await network_input.finish_transaction(self.control.sub_sync(self.state.ssh, registry, port, tunnel_domain))
+                if not (result.installed and result.listening and result.port == port and result.entries == len(registry.get("entries", {}))):
+                    self.subs_failed = time.monotonic()
+                    self.subs_digest = ""
+                    return False
+                if self.xray.public_domain() != tunnel_domain or state.tunnel_expired or int(state.sub_port) != port:
+                    self.subs_digest = ""
+                    return False
+                if not state.sub_enabled:
+                    state.sub_enabled = True
                     try:
-                        await asyncio.to_thread(serverless.publish_static, serverless_token, files, title=self.xray.subscription_title())
-                    except TypeError as exc:
-                        if "title" not in str(exc):
-                            raise
-                        await asyncio.to_thread(serverless.publish_static, serverless_token, files)
-                    self.serverless_digest = digest
-                    changed = True
+                        self.save()
+                    except Exception:
+                        state.sub_enabled = False
+                        raise
+                self.subs_digest = digest
+                self.subs_install_pending = False
+                self.subs_failed = 0.0
+                return True
             except Exception as exc:
-                log.warning("the Telegram Serverless subscription was not pushed: %s", getattr(exc, "message", type(exc).__name__))
-        return changed
+                self.subs_digest = ""
+                self.subs_failed = time.monotonic()
+                log.warning("the Tailscale subscription registry was not pushed: %s", type(exc).__name__)
+                return False
 
     def view(self, notice: str = "", error: str = "", busy: str = "") -> screens.View:
         notice = notice or self.update_notice_text()
@@ -609,12 +803,14 @@ class Bot:
     def sshd_view(self, notice: str = "", error: str = "") -> screens.View:
         return self.view(notice=notice, error=error)
 
-    async def boot(self) -> GoyGram:
-        app = GoyGram(
+    async def boot(self) -> TelethonTransport:
+        app = TelethonTransport(
             bot_token=self.cfg.bot_token,
             api_id=self.cfg.api_id,
             api_hash=self.cfg.api_hash,
             session_name=self.cfg.session_name,
+            state_dir=self.cfg.state_dir,
+            timeout=getattr(self.cfg, "connect_timeout", 12.0),
             default_transport="mtproto",
             intake="mtproto",
             app_name="OBHOD",
@@ -640,17 +836,16 @@ class Bot:
         while True:
             try:
                 await asyncio.sleep(span)
+                if not self.closing and self.proxy_health_runtime.task is not None and self.proxy_health_runtime.task.done():
+                    self.proxy_health_runtime.start()
+                await self.subs_sync()
+                await self.retry_xray_warm()
                 await self.notify_poll()
                 if (
-                    self.ddos_state is not None
-                    and self.ddos_state.installed
-                    and self.ddos_state.enabled
-                    and self.ddos_state.rkn_enabled
-                    and not self.ddos_state.timer_active
-                    and (not self.ddos_state.timer_configured or self.ddos_state.timer_mode != "off")
+                    _rkn_fallback_ready(self.ddos_state)
                     and self.quiet("rkn_auto_sync", 43200.0)
                 ):
-                    await self.debug.auto_sync_rkn()
+                    await self.debug.auto_sync_rkn(automatic=True)
             except asyncio.CancelledError:
                 return
             except Exception as exc:
@@ -806,6 +1001,13 @@ class Bot:
         return stage
 
     async def freeturn_warmup(self) -> None:
+        if self.freeturn.state.config.egress == "proxy" and callable(getattr(self.freeturn.control, "network_probe", None)):
+            try:
+                await self.freeturn.network_config(discover=True)
+            except Exception as exc:
+                log.warning("FreeTurn route warmup failed: %s", type(exc).__name__)
+            self.freeturn.save()
+            return
         probe_fn = getattr(self.freeturn.control, "probe", None)
         if asyncio.iscoroutine(probe_fn):
             probe_fn.close()
@@ -815,10 +1017,16 @@ class Bot:
         try:
             state = await probe_fn()
         except Exception as exc:
-            log.debug("freeturn warmup skipped: %s", exc)
+            log.debug("freeturn warmup skipped: %s", type(exc).__name__)
+            if self.freeturn.state.installed and self.freeturn.state.config.egress == "proxy":
+                self.freeturn.state.egress_status = {"mode": "mismatch", "ready": False}
+                await self.freeturn.ensure_network_consistency()
+                self.freeturn.save()
             return
         saved_transport = self.freeturn.draft.transport
-        self.freeturn.state = state
+        saved_socks5 = copy.deepcopy(self.freeturn.draft.socks5)
+        self.freeturn.state = self.freeturn.merge_remote_proxy(state, saved_socks5)
+        await self.freeturn.ensure_network_consistency()
         self.freeturn.state.config.transport = saved_transport
         self.freeturn.draft = state.config.from_dict(state.config.to_dict())
         self.freeturn.draft.transport = saved_transport
@@ -879,6 +1087,7 @@ class Bot:
                 or policy_mismatch
                 or status.saved_policy_consistency in ("mismatch", "unknown")
                 or status.live_rate_consistency in ("mismatch", "unknown")
+                or (status.table and status.live_rkn_consistency != "matched")
             )
             self.ddos_state = status
             self.debug.ddos = status
@@ -893,8 +1102,8 @@ class Bot:
                 self.ddos_state = status
                 self.debug.ddos = status
                 outcomes["ddos"] = "on" if policy.enabled and status.enabled and status.table else "off"
-                if self.app is not None and policy.enabled and status.enabled and status.table and status.rkn_enabled and (not status.timer_configured or status.timer_mode != "off") and self.quiet("rkn_auto_sync", 43200.0):
-                    await self.track(self.debug.auto_sync_rkn(), "rkn_boot_sync")
+                if self.app is not None and policy.enabled and _rkn_fallback_ready(status) and self.quiet("rkn_auto_sync", 43200.0):
+                    await self.track(self.debug.auto_sync_rkn(automatic=True), "rkn_boot_sync")
         except Exception as exc:
             log.debug("auto ddos skipped: %s", exc)
             outcomes["ddos"] = "skip"
@@ -947,13 +1156,6 @@ class Bot:
             return True
         if not isinstance(me, dict):
             return True
-        bot_id = me.get("id")
-        if str(bot_id or "").isdigit():
-            self.serverless_status = await asyncio.to_thread(serverless.check_app, bot_id)
-            if self.serverless_status.get("status") == "missing":
-                banner = i18n.t("TUI_SERVERLESS_WARN", "en", app_id=bot_id)
-                print(terminal_alert(banner, "warn"), file=sys.stderr, flush=True)
-                log.warning("%s", banner)
         supports = me.get("supports_inline_queries")
         if supports is None and "bot_inline_placeholder" in me:
             supports = me.get("bot_inline_placeholder") is not None
@@ -972,76 +1174,125 @@ class Bot:
             return
         if isinstance(self.xray.control, XrayControl) and os.geteuid() != 0:
             return
+        raw_host = canonical_tunnel_host(xr.tunnel_host)
+        if not raw_host:
+            return
         xr.ensure_sub_all()
-        raw_host = xr.tunnel_host.strip().lower()
         port = int(xr.sub_port)
         https_port = current_funnel_port(raw_host)
         if xr.tunnel_enabled:
             try:
-                await self.xray.call_tunnel_up("", raw_host.split(":", 1)[0], port, https_port)
+                if isinstance(self.xray.control, XrayControl):
+                    current = await self.xray.control.tunnel_status(self.state.ssh)
+                    if (canonical_tunnel_host(current.hostname) != raw_host.split(":", 1)[0]
+                            or not current.installed or current.expired or current.backend != "Running"):
+                        return
+                    if current.url and self.xray.confirmed_tunnel_domain(current, port) != raw_host:
+                        return
+                tunnel = await self.xray.call_tunnel_up("", raw_host.split(":", 1)[0], port, https_port)
+                if isinstance(self.xray.control, XrayControl) and self.xray.confirmed_tunnel_domain(tunnel, port) != raw_host:
+                    return
             except Exception as exc:
-                log.debug("tunnel warmup skipped: %s", exc)
+                log.debug("tunnel warmup skipped: %s", type(exc).__name__)
+                if isinstance(self.xray.control, XrayControl):
+                    return
+
         try:
-            await self.subs_sync(force=True)
+            await self.subs_sync(force=True, install=True)
         except Exception as exc:
-            log.debug("subs warmup skipped: %s", exc)
+            log.debug("subs warmup skipped: %s", type(exc).__name__)
+
+    async def ensure_xray_warm(self) -> None:
+        if self.xray_warmed:
+            return
+        if self.state.xray.inbounds or not self.xray.core:
+            observed = await self.xray.reconcile_network_startup()
+            protected = [item for item in self.state.xray.inbounds if item.socks5.enabled]
+            self.xray_warmed = observed and all(
+                self.xray.network_route_status.get(item.id) in {"verified", "blocked", "fallback"}
+                for item in protected
+            )
+        else:
+            self.xray_warmed = True
+
+    async def retry_xray_warm(self) -> None:
+        if self.xray_warmed or not any(item.socks5.enabled for item in self.state.xray.inbounds):
+            return
+        lock = self.action_lock()
+        if lock.locked() or not self.quiet("xray_route_warm_retry", 120.0):
+            return
+        async with lock:
+            await self.ensure_xray_warm()
 
     async def ensure_cores_warm(self) -> None:
         if self.cores_warmed:
             return
         self.cores_warmed = True
-        if not self.xray.core and (not isinstance(self.xray.control, XrayControl) or os.geteuid() == 0):
-            try:
-                probed = await self.xray.control.probe(self.state.ssh)
-                self.xray.core = state_report(probed)
-                self.state.last_probe = dict(self.xray.core)
-                self.save()
-            except Exception as exc:
-                log.debug("xray warmup skipped: %s", exc)
+        await self.ensure_xray_warm()
         await self.ensure_subs_warm()
-        if not self.freeturn.state.installed and (
+        if self.freeturn.state.config.egress == "proxy" or (not self.freeturn.state.installed and (
             not isinstance(self.freeturn.control, FtControl)
             or self.state.freeturn.configured
             or os.path.isfile("/opt/free-turn-proxy/install.conf")
             or os.path.isfile("/etc/systemd/system/free-turn-proxy.service")
-        ):
+        )):
             await self.freeturn_warmup()
 
     async def run(self) -> None:
+        if any(item.socks5.enabled for item in self.state.xray.inbounds):
+            async with self.action_lock():
+                try:
+                    await asyncio.wait_for(self.ensure_xray_warm(), timeout=100.0)
+                except asyncio.TimeoutError:
+                    log.warning("Xray pre-auth route reconciliation exceeded its startup budget")
+        if self.freeturn.state.installed and self.freeturn.state.config.egress == "proxy":
+            async with self.action_lock():
+                try:
+                    await asyncio.wait_for(network_input.finish_transaction(self.freeturn.network_config()), timeout=450.0)
+                except Exception as exc:
+                    log.warning("FreeTurn pre-auth route reconciliation failed: %s", type(exc).__name__)
         app = await self.boot()
         try:
-            await self.refresh_runtime_identity("startup")
-        except Exception as exc:
-            log.debug("startup runtime identity refresh skipped: %s", type(exc).__name__)
-        await self.check_inline_mode()
-        if self.xray.tgcloud_token and not self.serverless_digest:
-            try:
-                await self.subs_sync(force=True)
-            except Exception as exc:
-                log.warning("Telegram Serverless startup sync skipped: %s", type(exc).__name__)
-        await self.verify_update()
-        try:
-            await self.register_commands()
-        except Exception as exc:
-            log.warning("the command menu was skipped: %s", exc)
-        try:
-            await self.notify_start()
-        except Exception as exc:
-            log.warning("the notification poller was skipped: %s", exc)
-        try:
-            await self.turn_scan_start()
-        except Exception as exc:
-            log.warning("the turn relay scanner was skipped: %s", exc)
-        if os.geteuid() == 0:
-            try:
-                await self.track(self.ensure_cores_warm(), "cores_warmup")
-                await self.track(self.auto_protect(), "auto_protect")
-            except Exception as exc:
-                log.debug("cores warmup not scheduled: %s", exc)
-        try:
+            async with self.action_lock():
+                connect = getattr(app, "connect", None)
+                if callable(connect):
+                    await connect()
+                await self.verify_update()
+                if self.state.xray.inbounds:
+                    await self.ensure_xray_warm()
+                try:
+                    await self.refresh_runtime_identity("startup")
+                except Exception as exc:
+                    log.debug("startup runtime identity refresh skipped: %s", type(exc).__name__)
+                await self.check_inline_mode()
+                try:
+                    await self.register_commands()
+                except Exception as exc:
+                    log.warning("the command menu was skipped: %s", exc)
+                try:
+                    await self.notify_start()
+                except Exception as exc:
+                    log.warning("the notification poller was skipped: %s", exc)
+                try:
+                    await self.turn_scan_start()
+                except Exception as exc:
+                    log.warning("the turn relay scanner was skipped: %s", exc)
+                if os.geteuid() == 0:
+                    try:
+                        await self.track(self.serialized(self.ensure_cores_warm), "cores_warmup")
+                        await self.track(self.serialized(self.auto_protect), "auto_protect")
+                    except Exception as exc:
+                        log.debug("cores warmup not scheduled: %s", exc)
+                    if isinstance(self.control, XrayControl):
+                        self.proxy_health_runtime.start()
             await app.run()
         finally:
-            await self.stop_background_tasks()
+            try:
+                await self.stop_background_tasks()
+            finally:
+                close = getattr(app, "close", None)
+                if callable(close):
+                    await close()
 
     async def verify_update(self) -> None:
         if getattr(self.state.xray, "purged_auto_raw", False):
@@ -1356,7 +1607,7 @@ class Bot:
             changed
             and self.app is not None
             and callable(getattr(self.app, "set_my_commands", None))
-            and (not isinstance(self.app, GoyGram) or getattr(getattr(self.app, "api", None), "_session", None) is not None)
+            and (not isinstance(self.app, TelethonTransport) or bool(getattr(self.app, "connected", False)))
         ):
             try:
                 await self.register_commands()
@@ -1391,7 +1642,7 @@ class Bot:
                 await self.toast(evt, self.tr()("DENIED_BODY"), alert=True)
         return False
 
-    def input_values(self) -> dict[str, str]:
+    def input_values(self, ctx: str = "") -> dict[str, str]:
         state = self.state
         xr = state.xray
         ft_cfg = getattr(self.freeturn, "draft", None) or state.freeturn.config
@@ -1413,6 +1664,10 @@ class Bot:
             "xr_host_header": "",
             "xr_service": "",
             "xr_padding": "",
+            "xr_socks5_host": "",
+            "xr_socks5_port": "1080",
+            "xr_socks5_username": "",
+            "xr_socks5_pass": "",
             "xr_mldsa65_seed": "",
             "xr_mldsa65_verify": "",
             "xr_subnet_cidr": self.xray.last_subnet or vps_subnet_cidr(self.address()),
@@ -1447,12 +1702,15 @@ class Bot:
             "xr_mask_address": xr.mask_address or "off",
             "xr_tunnel_host": xr.tunnel_host,
             "xr_tunnel_key": "",
-            "xr_tgcloud_key": "",
             "ft_port": str(ft_cfg.listen_port),
             "ft_wg_port": str(ft_cfg.wg_port),
             "ft_wg_net": ft_cfg.wg_net,
             "ft_host": ft_cfg.host or xr.sub_address,
             "ft_connect": ft_cfg.connect,
+            "ft_socks5_host": "",
+            "ft_socks5_port": "1080",
+            "ft_socks5_username": "",
+            "ft_socks5_pass": "",
             "ft_key": "",
             "ft_client": "",
         }
@@ -1473,6 +1731,19 @@ class Bot:
             values["xr_service"] = inbound.service_name
             values["xr_padding"] = inbound.encryption.padding
             values["xr_mldsa65_verify"] = inbound.mldsa65_verify
+        inbound = self.xray.active_socks5_input(ctx)
+        if inbound is not None:
+            config = self.xray.socks5_drafts[inbound.id]
+            values["xr_socks5_host"] = network_input.safe_host(config.host)
+            values["xr_socks5_port"] = str(config.port)
+            values["xr_socks5_username"] = "set" if config.username else ""
+            values["xr_socks5_pass"] = "set" if config.password else ""
+        if self.freeturn.active_network_input(ctx):
+            config = self.freeturn.network_draft
+            values["ft_socks5_host"] = network_input.safe_host(config.host)
+            values["ft_socks5_port"] = str(config.port)
+            values["ft_socks5_username"] = "set" if config.username else ""
+            values["ft_socks5_pass"] = "set" if config.password else ""
         return values
 
     def default_scan_target(self) -> str:
@@ -1631,71 +1902,13 @@ class Bot:
         if inline_id is None or self.app is None:
             return False
         markup = reply_markup if reply_markup is not None else fallback_kbd
-        if not isinstance(self.app, GoyGram) and inspect.getattr_static(self.app, "edit_inline_rich", None) is not None:
-            hook = getattr(self.app, "edit_inline_rich")
-            await hook(inline_id, rich, reply_markup=markup)
-            return True
-        mt_id = inline_id if isinstance(inline_id, dict) else None
-        if mt_id is None and isinstance(inline_id, str) and getattr(self.app, "bot", None) is None:
-            mt_id = self.unpack_inline_id(inline_id)
-        if mt_id is not None and callable(getattr(self.app, "mt_req", None)):
-            payload_mt = rich.to_tl() if hasattr(rich, "to_tl") else {"_": "inputRichMessageHTML", "html": str(rich)}
-            req_kw: dict[str, Any] = {
-                "id": mt_id,
-                "message": "",
-                "rich_message": payload_mt,
-            }
-            if markup:
-                req_kw["reply_markup"] = inline.inline_kbd(markup, "mt")
-            try:
-                await self.app.mt_req("messages.editInlineBotMessage", **req_kw)
+        try:
+            return bool(await self.app.edit_inline_rich(inline_id, rich, reply_markup=markup))
+        except Exception as exc:
+            if "MESSAGE_NOT_MODIFIED" in str(exc) or "message is not modified" in str(exc).lower():
                 return True
-            except Exception as exc:
-                if "MESSAGE_NOT_MODIFIED" in str(exc):
-                    return True
-                log.debug("mt inline rich edit failed, retrying without message field: %s", exc)
-                req_kw_no_msg = {k: v for k, v in req_kw.items() if k != "message"}
-                try:
-                    await self.app.mt_req("messages.editInlineBotMessage", **req_kw_no_msg)
-                    return True
-                except Exception as exc_retry:
-                    if "MESSAGE_NOT_MODIFIED" in str(exc_retry):
-                        return True
-                    log.debug("mt inline rich retry failed: %s", exc_retry)
-        bot_inline_id = inline_id if isinstance(inline_id, str) else ""
-        if not bot_inline_id and isinstance(mt_id, dict) and getattr(self.app, "bot", None) is not None:
-            bot_inline_id = self.pack_inline_id(mt_id)
-        if bot_inline_id and callable(getattr(self.app, "bot_req", None)):
-            payload_bot = rich.to_msg() if hasattr(rich, "to_msg") else {"html": str(rich)}
-            bot_kw: dict[str, Any] = {
-                "inline_message_id": bot_inline_id,
-                "rich_message": payload_bot,
-            }
-            if markup:
-                bot_kw["reply_markup"] = inline.inline_kbd(markup, "bot")
-            try:
-                await self.app.bot_req("editMessageText", **bot_kw)
-                return True
-            except Exception as exc:
-                if "message is not modified" in str(exc).lower():
-                    return True
-                log.warning("bot inline rich edit failed: %s", exc)
-        if mt_id is not None and callable(getattr(self.app, "mt_req", None)):
-            try:
-                from goygram.sugar import html_to_entities
-
-                html_text = rich.to_html() if hasattr(rich, "to_html") else str(rich)
-                plain, ents = html_to_entities(html_text)
-                data: dict[str, Any] = {"id": mt_id, "no_webpage": True, "message": plain[:4000]}
-                if ents:
-                    data["entities"] = ents
-                if markup:
-                    data["reply_markup"] = inline.inline_kbd(markup, "mt")
-                await self.app.mt_req("messages.editInlineBotMessage", **data)
-                return True
-            except Exception as exc2:
-                log.warning("mt inline fallback edit failed: %s", exc2)
-        return False
+            log.warning("inline edit failed: %s", type(exc).__name__)
+            return False
 
     async def run_callback_ipscan(
         self,
@@ -1733,7 +1946,15 @@ class Bot:
             token, _rest = inline.parse_query(stripped)
             ident, _ctx, _mode = inline.resolve(token) if token else ("", "", "")
             if token and ident:
-                results = inline.results_for(query, src=src, current=self.input_values(), lang=self.language)
+                peer_type = getattr(evt, "peer_type", None)
+                private = type(peer_type).__name__ == "InlineQueryPeerTypeSameBotPM"
+                denied = inline.private_field(ident) and not private
+                if denied:
+                    results = [inline.private_proxy_article(self.language, src, subscription=inline.subscription_field(ident))]
+                else:
+                    results = inline.results_for(query, src=src, current=self.input_values(_ctx), lang=self.language)
+            elif inline.looks_like_input_query(query):
+                results = [inline.stale_article("", self.language, src)]
             else:
                 results = await ipscan.inline_results(
                     stripped,
@@ -1744,7 +1965,7 @@ class Bot:
         try:
             await evt.answer(results=results, cache_time=0, is_personal=True)
         except Exception as exc:
-            log.warning("inline answer failed: %s", exc)
+            log.warning("inline answer failed: %s", type(exc).__name__)
 
     async def on_chosen(self, evt: object) -> None:
         utype = str(getattr(evt, "update_type", "") or "")
@@ -1772,11 +1993,19 @@ class Bot:
         query = str(payload.get("query") or raw_upd.get("query") or getattr(evt, "query", "") or "")
         if rid.startswith("ipscan:"):
             return
+        if inline.PROXY_RESULT_RE.fullmatch(rid):
+            picked = inline.consume_proxy_result(rid, query if query else None)
+            if picked is not None:
+                token, value = picked
+                await self.apply_inline_value(token, inline.KIND_INPUT, value, -1, "proxy")
+            return
         kind, token, index = inline.parse_option_id(rid)
         if not kind:
             kind, token, index = inline.parse_result_id(rid)
         if not kind:
             log.warning("an inline result id is not recognised: %s", rid[:48])
+            return
+        if kind == inline.KIND_STALE or inline.private_field(inline.resolve(token)[0]):
             return
         try:
             value = inline.value_for(kind, token, index, query, self.language)
@@ -1796,14 +2025,20 @@ class Bot:
         if not ident:
             log.warning("an inline token is not registered any more")
             return
-        if self.recent_inline(ident, ctx, value):
+        if inline.private_field(ident):
+            if source != "proxy":
+                return
+            if self.is_busy():
+                await self.send(self.admin_id, screens.error_screen(self.view(), self.tr()("ERR_INPUT_TITLE"), self.tr()("TOAST_BUSY")))
+                return
+        elif self.recent_inline(ident, ctx, value):
             log.debug("a duplicate inline value was skipped: %s", ident)
             return
         await self.dispatch_input(self.admin_id, ident, ctx, value)
 
     def recent_inline(self, ident: str, ctx: str, value: str) -> bool:
         now = time.monotonic()
-        stamp = (ident, ctx, value)
+        stamp = (ident, ctx, inline.input_fingerprint(ident, value))
         for key, moment in list(self.inline_seen.items()):
             if now - moment > INLINE_DUPLICATE_WINDOW:
                 del self.inline_seen[key]
@@ -1872,7 +2107,8 @@ class Bot:
             return
         found = commands.known(cmd)
         if found is not None:
-            await self.command_screen(chat_id, found, t)
+            async with self.action_lock():
+                await self.command_screen(chat_id, found, t)
             return
         return
 
@@ -1907,6 +2143,16 @@ class Bot:
     async def on_marker(self, evt: object, text: str) -> None:
         chat_id = int(getattr(evt, "chat_id", 0) or 0)
         msg_id = int(getattr(evt, "msg_id", 0) or getattr(evt, "id", 0) or 0)
+        opaque = inline.proxy_marker_id(text)
+        if opaque:
+            await self.drop_marker(chat_id, msg_id)
+            if chat_id != self.admin_id:
+                return
+            picked = inline.consume_proxy_result(opaque)
+            if picked is not None:
+                token, value = picked
+                await self.apply_inline_value(token, inline.KIND_INPUT, value, -1, "proxy")
+            return
         has_legacy = inline.SEPARATOR in str(text or "")
         token, kind, index, body = inline.parse_payload(text) if has_legacy else ("", "", -1, "")
         pending_evt = getattr(self, "_marker_event", None)
@@ -1918,7 +2164,7 @@ class Bot:
         await self.drop_marker(chat_id, msg_id)
         if not has_legacy:
             token, kind, index, body = inline.consume_pending()
-        if not token:
+        if not token or inline.private_field(inline.resolve(token)[0]):
             return
         if self.is_busy():
             await self.send(chat_id, screens.error_screen(self.view(), self.tr()("ERR_INPUT_TITLE"), self.tr()("TOAST_BUSY")))
@@ -1931,27 +2177,11 @@ class Bot:
         await self.apply_inline_value(token, kind, value, index, "marker")
 
     async def dispatch_input(self, chat_id: int, ident: str, ctx: str, value: str) -> None:
-        if not chat_id:
-            return
-        if ident == "xr_tgcloud_key" and str(value or "").strip():
-            if not self.busy_begin():
-                await self.send(chat_id, screens.error_screen(self.view(), self.tr()("ERR_INPUT_TITLE"), self.tr()("TOAST_BUSY")))
-                return
-            progress_id = 0
-            try:
-                progress_id = await self.send(chat_id, xscreens.busy_screen(self.tr()("TGCLOUD_CONNECTING"), self.language))
-                await self.xray.apply_input(chat_id, ident, ctx, value)
-                self.audit.note(self.admin_id, "input:%s" % ident, "ok")
-            except Exception as exc:
-                self.audit.note(self.admin_id, "input:%s" % ident, "failed")
-                log.exception("Telegram Serverless input failed")
-                await self.send(chat_id, screens.error_screen(self.view(), self.tr()("ERR_CRASH_TITLE"), "%s: %s" % (type(exc).__name__, exc)))
-            finally:
-                try:
-                    if progress_id:
-                        await self.drop_marker(chat_id, progress_id)
-                finally:
-                    self.busy_end()
+        async with self.action_lock():
+            await self._dispatch_input(chat_id, ident, ctx, value)
+
+    async def _dispatch_input(self, chat_id: int, ident: str, ctx: str, value: str) -> None:
+        if not chat_id or inline.subscription_field(ident) and chat_id != self.admin_id:
             return
         actor = self.admin_id
         try:
@@ -1971,26 +2201,26 @@ class Bot:
             self.audit.note(actor, "input:%s" % ident, "ok")
         except (PanelError, ModelError, ConfigError, RpcError, ShellError, FtError) as exc:
             self.audit.note(actor, "input:%s" % ident, "failed")
-            message = getattr(exc, "message", str(exc))
+            if ident == "xr_tunnel_key":
+                message = self.tr()("DOM_OPERATION_FAILED")
+            else:
+                message = self.tr()("XR_SOCKS5_INVALID_SETTINGS") if inline.proxy_field(ident) else getattr(exc, "message", str(exc))
             await self.send(chat_id, screens.error_screen(self.view(), self.tr()("ERR_INPUT_TITLE"), message))
+        except Exception as exc:
+            if ident != "xr_tunnel_key" and not inline.proxy_field(ident):
+                raise
+            self.audit.note(actor, "input:%s" % ident, "failed")
+            log.warning("private network input failed: %s", type(exc).__name__)
+            key = "DOM_OPERATION_FAILED" if ident == "xr_tunnel_key" else "XR_SOCKS5_INVALID_SETTINGS"
+            await self.send(chat_id, screens.error_screen(self.view(), self.tr()("ERR_INPUT_TITLE"), self.tr()(key)))
 
     async def drop_marker(self, chat_id: int, msg_id: int) -> None:
         if not msg_id or self.app is None:
             return
-        delete = getattr(self.app, "delete_msg", None) or getattr(self.app, "delete", None)
-        deleted = False
-        if delete is not None:
-            try:
-                await delete(chat_id, msg_id)
-                deleted = True
-            except Exception as exc:
-                log.debug("marker delete failed: %s", exc)
-        bot_req = getattr(self.app, "bot_req", None)
-        if not deleted and callable(bot_req) and getattr(self.app, "bot", None) is not None:
-            try:
-                await bot_req("deleteMessage", chat_id=chat_id, message_id=int(msg_id))
-            except Exception as exc:
-                log.debug("bot api marker delete failed: %s", exc)
+        try:
+            await self.app.delete_msg(chat_id, msg_id)
+        except Exception as exc:
+            log.debug("marker delete failed: %s", type(exc).__name__)
 
     async def ssh_input(self, chat_id: int, ident: str, value: str) -> None:
         text = (value or "").strip()
@@ -2014,6 +2244,16 @@ class Bot:
         data = str(getattr(evt, "data", "") or "")
         chat_id, msg_id = self.callback_target(evt)
         who = int(getattr(evt, "from_id", 0) or 0)
+        parts = data.split(":")
+        subscription_route = parts[:2] in (["xr", "subs"], ["xr", "dom"], ["nav", "subs"]) or (
+            parts[:2] == ["xr", "edit"] and len(parts) > 3 and inline.subscription_field(parts[3])
+        )
+        if subscription_route and chat_id != who:
+            await self.toast(evt, self.tr()("XR_SUBS_PRIVATE"), alert=True)
+            return
+        if data.startswith(("xr:net:", "ft:net", "ft:socks5", "ft:cyc:egress")) and chat_id != who:
+            await self.toast(evt, self.tr()("XR_SOCKS5_PRIVATE"), alert=True)
+            return
         if data.startswith("ipscan:"):
             inline_id = self.extract_inline_id(evt)
             target = data.split(":", 2)[2] if data.count(":") >= 2 else "self"
@@ -2069,23 +2309,21 @@ class Bot:
             if busy:
                 self.busy_end()
 
-    async def busy_wait(self) -> None:
-        await self.idle()
-        self.busy_end()
-
     async def idle(self, limit: float = ACTION_TIMEOUT) -> None:
         deadline = time.monotonic() + limit
         while self.jobs and time.monotonic() < deadline:
             await asyncio.gather(*list(self.jobs), return_exceptions=True)
 
     async def track(self, job: Any, label: str) -> None:
+        if self.closing or label == "inline" and len(self.jobs) >= JOB_CACHE:
+            if asyncio.iscoroutine(job):
+                job.close()
+            elif callable(getattr(job, "cancel", None)):
+                job.cancel()
+            return
         task = asyncio.create_task(job) if asyncio.iscoroutine(job) else job
         self.jobs[task] = label
         task.add_done_callback(self.job_done)
-        if len(self.jobs) > JOB_CACHE:
-            extra = len(self.jobs) - JOB_CACHE
-            for item in sorted(self.jobs, key=lambda task_item: self.jobs[task_item])[:extra]:
-                self.jobs.pop(item, None)
 
     def job_done(self, task: Any) -> None:
         self.jobs.pop(task, None)
@@ -2093,7 +2331,11 @@ class Bot:
             return
         error = task.exception()
         if error is not None:
-            log.warning("a background job failed: %s", error)
+            log.warning("a background job failed: %s", type(error).__name__)
+
+    async def serialized(self, job: Any) -> Any:
+        async with self.action_lock():
+            return await job()
 
     async def handle_callback(self, chat_id: int, msg_id: int, data: str) -> None:
         lock = self.action_lock()
@@ -2105,14 +2347,16 @@ class Bot:
     def action_lock(self) -> "asyncio.Lock":
         loop = asyncio.get_running_loop()
         lock = getattr(self, "_action_lock", None)
-        if lock is None or getattr(lock, "_loop", loop) is not loop:
+        if lock is None or getattr(self, "_action_lock_loop", None) is not loop:
             lock = asyncio.Lock()
             self._action_lock = lock
+            self._action_lock_loop = loop
         return lock
 
     async def run_callback(self, chat_id: int, msg_id: int, data: str) -> None:
         try:
-            await asyncio.wait_for(self.route(chat_id, msg_id, data), ACTION_TIMEOUT)
+            network_route = str(data).startswith(("xr:net:", "ft:net"))
+            await asyncio.wait_for(self.route(chat_id, msg_id, data), max(ACTION_TIMEOUT, 1500.0) if network_route else ACTION_TIMEOUT)
         except asyncio.TimeoutError:
             await self.stuck(chat_id, msg_id, data)
             return
@@ -2124,7 +2368,7 @@ class Bot:
             log.exception("callback failed: %s", data)
             await self.render(chat_id, msg_id, screens.error_screen(self.view(), self.tr()("ERR_CRASH_TITLE"), f"{type(exc).__name__}: {exc}"))
             return
-        if data.startswith("xr:") and not data.startswith(("xr:home", "xr:in:nav", "xr:qr:")):
+        if data.startswith("xr:") and not data.startswith(("xr:home", "xr:in:nav", "xr:qr:", "xr:net:")):
             try:
                 await self.subs_sync()
             except Exception as exc:
@@ -2140,7 +2384,7 @@ class Bot:
 
     def slow_action(self, data: str) -> bool:
         text = str(data or "")
-        if not text.startswith(LOADING_MARKS) or text.startswith("xr:qr:"):
+        if not text.startswith(LOADING_MARKS) or text.startswith(("xr:qr:", "xr:net:", "ft:net")):
             return False
         return text not in LOADING_SKIP
 
@@ -2150,13 +2394,18 @@ class Bot:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            log.exception("the route %s failed", str(data)[:40])
+            network_route = str(data).startswith(("xr:net:", "ft:net", "ft:socks5", "ft:cyc:egress"))
+            subscription_route = str(data).split(":")[:2] in (["xr", "dom"], ["xr", "subs"])
+            if network_route or subscription_route:
+                log.warning("private route failed: %s", type(exc).__name__)
+            else:
+                log.exception("the route %s failed", str(data)[:40])
             self.audit.note(self.admin_id, str(data)[:32], "crash")
             try:
                 await self.render(
                     chat_id,
                     msg_id,
-                    screens.error_screen(self.view(), self.tr()("ERR_CRASH_TITLE"), f"{type(exc).__name__}: {exc}"),
+                    screens.error_screen(self.view(), self.tr()("ERR_CRASH_TITLE"), self.tr()("XR_SOCKS5_SAVE_FAILED") if network_route else self.tr()("DOM_OPERATION_FAILED") if subscription_route else f"{type(exc).__name__}: {exc}"),
                 )
             except Exception as finer:
                 log.warning("the crash screen was not shown: %s", finer)
@@ -2223,7 +2472,7 @@ class Bot:
             if (
                 self.app is not None
                 and callable(getattr(self.app, "set_my_commands", None))
-                and (not isinstance(self.app, GoyGram) or getattr(getattr(self.app, "api", None), "_session", None) is not None)
+                and (not isinstance(self.app, TelethonTransport) or bool(getattr(self.app, "connected", False)))
             ):
                 try:
                     await self.register_commands()

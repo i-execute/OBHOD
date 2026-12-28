@@ -20,12 +20,19 @@ from BOT.xray import XrayState
 
 ROOT = Path(__file__).resolve().parent.parent
 AGENT = ROOT / "Storage" / "remote" / "freeturn_agent.py"
+GUARD_HARNESS = "import importlib.util,sys; p=importlib.util.spec_from_file_location('ft_agent',sys.argv[1]); m=importlib.util.module_from_spec(p); p.loader.exec_module(m); m.guard_managed_listener=lambda *_args: True; sys.exit(m.main(sys.argv[2:]))"
 
 IPTABLES_STUB = '''#!/usr/bin/env python3
 import json, os, sys
 state = os.environ["STUB_STATE"]
 s = json.load(open(state)) if os.path.exists(state) else {"rules": [], "chains": []}
 args = sys.argv[1:]
+fail_path=os.environ.get("GUARD_TEST_FAIL")
+if fail_path and os.path.exists(fail_path):
+    failures=json.load(open(fail_path))
+    for index, pattern in enumerate(failures):
+        if pattern in " ".join(args):
+            failures.pop(index); json.dump(failures,open(fail_path,"w")); sys.exit(9)
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write(" ".join(args) + "\\n")
 def save(): json.dump(s, open(state, "w"))
@@ -60,7 +67,8 @@ if args[0] == "-C":
 if args[0] == "-A":
     s["rules"].append(body(args[1:])); save(); sys.exit(0)
 if args[0] == "-I":
-    s["rules"].insert(0, body(args[1:], positional=True)); save(); sys.exit(0)
+    at = int(args[2])-1 if len(args)>2 and args[2].isdigit() else 0
+    s["rules"].insert(at, body(args[1:], positional=True)); save(); sys.exit(0)
 if args[0] == "-D":
     rule = body(args[1:], positional=True)
     if rule in s["rules"]:
@@ -78,6 +86,8 @@ def agent_env(tmp_path: Path) -> dict[str, str]:
     os.chmod(binary, 0o755)
     return {
         "PATH": "%s:/usr/local/bin:/usr/bin:/bin" % bindir,
+        "OBHOD_STATE_DIR": str(tmp_path / "private-state"),
+        "GUARD_TEST_FAIL": str(tmp_path / "failure.json"),
         "STUB_STATE": str(tmp_path / "state.json"),
         "STUB_LOG": str(tmp_path / "calls.log"),
         "LANG": "C.UTF-8",
@@ -86,7 +96,7 @@ def agent_env(tmp_path: Path) -> dict[str, str]:
 
 def run_agent(tmp_path: Path, *args: str) -> dict[str, Any]:
     done = subprocess.run(
-        [sys.executable, str(AGENT), *args],
+        [sys.executable, "-c", GUARD_HARNESS, str(AGENT), *args],
         capture_output=True,
         text=True,
         timeout=60,
@@ -111,8 +121,8 @@ def test_the_agent_limits_the_port_to_the_given_ranges(tmp_path: Path) -> None:
     assert applied["data"]["mode"] == "vk"
     assert applied["data"]["cidrs"] == 2
     calls = Path(tmp_path / "calls.log").read_text(encoding="utf-8")
-    assert "-s 87.240.128.0/18 -j ACCEPT" in calls
-    assert "-s 93.186.224.0/21 -j ACCEPT" in calls
+    assert "-s 87.240.128.0/18 -m comment --comment obhod-ft-56272-udp -j ACCEPT" in calls
+    assert "-s 93.186.224.0/21 -m comment --comment obhod-ft-56272-udp -j ACCEPT" in calls
     assert "-j DROP" in calls
     assert "--dport 56272 -j ACCEPT" not in calls.split("OBHOD-FT")[0].replace("-j DROP", "")
 
@@ -122,7 +132,7 @@ def test_the_agent_removes_the_world_rule_when_it_limits(tmp_path: Path) -> None
     run_agent(tmp_path, "fw-guard", "--mode=vk", "--port=56272", "--cidrs=87.240.128.0/18")
     state = json.loads(Path(tmp_path / "state.json").read_text(encoding="utf-8"))
     flat = [" ".join(item) for item in state["rules"]]
-    world = [item for item in flat if item.startswith("INPUT") and item.endswith("ACCEPT")]
+    world = [item for item in flat if item.startswith("INPUT") and "-s 0.0.0.0/0" in item and item.endswith("ACCEPT")]
     assert world == [], flat
 
 
@@ -282,7 +292,7 @@ def test_a_destructive_mode_asks_first(tmp_path: Path) -> None:
     applied: list[tuple] = []
 
     class GuardControl:
-        async def firewall(self, mode: str, port: int, cidrs: str = "", proto: str = "udp", timeout: float = 0) -> FtGuard:
+        async def firewall(self, mode: str, port: int, cidrs: str = "", proto: str = "udp", timeout: float = 0, keep: str = "") -> FtGuard:
             applied.append((mode, port, cidrs))
             return FtGuard(port=port, backend="ufw", mode=mode)
 
@@ -321,7 +331,7 @@ def test_apply_does_not_automatically_change_the_freeturn_firewall(tmp_path: Pat
     applied: list[tuple] = []
 
     class GuardControl(FakeFtControl):
-        async def firewall(self, mode: str, port: int, cidrs: str = "", proto: str = "udp", timeout: float = 0) -> FtGuard:
+        async def firewall(self, mode: str, port: int, cidrs: str = "", proto: str = "udp", timeout: float = 0, keep: str = "") -> FtGuard:
             applied.append((mode, port, cidrs, proto))
             return FtGuard(port=port, proto=proto, backend="nftables", mode=mode, rules=10, cidrs=2)
 
@@ -338,7 +348,7 @@ def test_the_panel_applies_the_range_list(tmp_path: Path, monkeypatch: pytest.Mo
     applied: list[tuple] = []
 
     class GuardControl:
-        async def firewall(self, mode: str, port: int, cidrs: str = "", proto: str = "udp", timeout: float = 0) -> FtGuard:
+        async def firewall(self, mode: str, port: int, cidrs: str = "", proto: str = "udp", timeout: float = 0, keep: str = "") -> FtGuard:
             applied.append((mode, port, cidrs))
             return FtGuard(port=port, backend="firewalld", mode="vk" if mode == "vk" else mode, rules=96, cidrs=2)
 
@@ -361,7 +371,7 @@ def test_the_panel_refuses_to_limit_without_a_list(tmp_path: Path, monkeypatch: 
     applied: list[tuple] = []
 
     class GuardControl:
-        async def firewall(self, mode: str, port: int, cidrs: str = "", proto: str = "udp", timeout: float = 0) -> FtGuard:
+        async def firewall(self, mode: str, port: int, cidrs: str = "", proto: str = "udp", timeout: float = 0, keep: str = "") -> FtGuard:
             applied.append((mode, port, cidrs))
             return FtGuard(port=port, backend="ufw", mode="open")
 
@@ -378,7 +388,7 @@ def test_the_panel_reads_the_status(tmp_path: Path) -> None:
     from tests.fakes import make_bot
 
     class GuardControl:
-        async def firewall(self, mode: str, port: int, cidrs: str = "", proto: str = "udp", timeout: float = 0) -> FtGuard:
+        async def firewall(self, mode: str, port: int, cidrs: str = "", proto: str = "udp", timeout: float = 0, keep: str = "") -> FtGuard:
             return FtGuard(port=port, backend="iptables", mode="vk", rules=97, cidrs=95)
 
     bot = make_bot(tmp_path)
@@ -397,7 +407,7 @@ def test_a_newline_in_the_range_list_is_refused(tmp_path: Path) -> None:
 
 
 def test_too_many_ranges_are_refused(tmp_path: Path) -> None:
-    ranges = ",".join("172.%d.%d.0/24" % (16 + index // 250, index % 250) for index in range(600))
+    ranges = ",".join("87.%d.%d.0/24" % (16 + index // 250, index % 250) for index in range(600))
     answer = run_agent(tmp_path, "fw-guard", "--mode=vk", "--port=56272", "--cidrs=%s" % ranges)
     assert answer["result"] == "err"
     assert "too many" in answer["msg"]
@@ -414,6 +424,12 @@ import json, os, sys
 state = os.environ["FW_STATE"]
 data = json.load(open(state)) if os.path.exists(state) else {"permanent": [], "runtime": []}
 args = list(sys.argv[1:])
+fail_path=os.environ.get("GUARD_TEST_FAIL")
+if fail_path and os.path.exists(fail_path):
+    failures=json.load(open(fail_path))
+    for index, pattern in enumerate(failures):
+        if pattern in " ".join(args):
+            failures.pop(index); json.dump(failures,open(fail_path,"w")); sys.exit(9)
 with open(os.environ["FW_LOG"], "a") as fh:
     fh.write(" ".join(args) + "\\n")
 permanent = "--permanent" in args
@@ -422,6 +438,12 @@ rest = [a for a in args if a != "--permanent"]
 def save(): json.dump(data, open(state, "w"))
 if "--state" in rest:
     print("running"); sys.exit(0)
+if "--get-default-zone" in rest:
+    print(data.get("zone", "public")); sys.exit(0)
+if "--get-active-zones" in rest:
+    print(data.get("zones", data.get("zone", "public"))); sys.exit(0)
+if "--zone=" + data.get("zone", "public") not in rest:
+    sys.exit(8)
 if "--list-rich-rules" in rest:
     print("\\n".join(data[key])); sys.exit(0)
 for item in rest:
@@ -455,6 +477,8 @@ def firewalld_env(tmp_path: Path) -> dict[str, str]:
     os.chmod(binary, 0o755)
     return {
         "PATH": "%s:/usr/local/bin:/usr/bin:/bin" % bindir,
+        "OBHOD_STATE_DIR": str(tmp_path / "private-state"),
+        "GUARD_TEST_FAIL": str(tmp_path / "failure.json"),
         "FW_STATE": str(tmp_path / "fw.json"),
         "FW_LOG": str(tmp_path / "fw.log"),
         "LANG": "C.UTF-8",
@@ -463,7 +487,7 @@ def firewalld_env(tmp_path: Path) -> dict[str, str]:
 
 def run_firewalld(tmp_path: Path, *args: str) -> dict[str, Any]:
     done = subprocess.run(
-        [sys.executable, str(AGENT), *args],
+        [sys.executable, "-c", GUARD_HARNESS, str(AGENT), *args],
         capture_output=True,
         text=True,
         timeout=60,
@@ -479,6 +503,12 @@ import json, os, re, sys
 path = os.environ["UFW_STATE"]
 data = json.load(open(path)) if os.path.exists(path) else {"rules": []}
 args = list(sys.argv[1:])
+fail_path=os.environ.get("GUARD_TEST_FAIL")
+if fail_path and os.path.exists(fail_path):
+    failures=json.load(open(fail_path))
+    for index, pattern in enumerate(failures):
+        if pattern in " ".join(args):
+            failures.pop(index); json.dump(failures,open(fail_path,"w")); sys.exit(9)
 with open(os.environ["UFW_LOG"], "a") as fh:
     fh.write(" ".join(args) + chr(10))
 def save(): json.dump(data, open(path, "w"))
@@ -492,7 +522,7 @@ def show(numbered):
     print("     --                         ------      ----")
     for index, rule in enumerate(data["rules"], start=1):
         head = "[%2d] " % index if numbered else ""
-        print(head + ("%s/%s" % (rule["port"], rule["proto"])).ljust(27) + rule["action"].ljust(12) + rule["from"])
+        print(head + ("%s/%s" % (rule["port"], rule["proto"])).ljust(27) + rule["action"].ljust(12) + rule["from"] + (" # " + rule["tag"] if rule.get("tag") else ""))
 if args[:1] == ["status"]:
     show("numbered" in args); sys.exit(0)
 if args[:2] == ["--force", "delete"]:
@@ -502,9 +532,13 @@ if args[:2] == ["--force", "delete"]:
         if 0 <= index < len(data["rules"]):
             data["rules"].pop(index); save(); print("Rule deleted"); sys.exit(0)
         sys.exit(1)
-    spec = args[3] if len(args) > 3 else ""
+    body=args[2:]
+    source=body[body.index("from")+1]
+    port=body[body.index("port")+1]
+    proto=body[body.index("proto")+1]
+    tag=body[body.index("comment")+1]
     for index, rule in enumerate(data["rules"]):
-        if rule["action"] == target.upper() and "%s/%s" % (rule["port"], rule["proto"]) == spec:
+        if rule["action"] == target.upper() and rule["port"]==port and rule["proto"]==proto and rule["from"]==source and rule.get("tag")==tag:
             data["rules"].pop(index); save(); print("Rule deleted"); sys.exit(0)
     sys.exit(1)
 if args[:1] in (["allow"], ["deny"]):
@@ -514,7 +548,8 @@ if args[:1] == ["insert"]:
     source = body[body.index("from") + 1]
     port = body[body.index("port") + 1]
     proto = body[body.index("proto") + 1] if "proto" in body else "any"
-    data["rules"].insert(int(args[1]) - 1, {"port": port, "proto": proto, "action": "ALLOW", "from": source})
+    tag=body[body.index("comment")+1] if "comment" in body else ""
+    data["rules"].insert(int(args[1]) - 1, {"port": port, "proto": proto, "action": body[0].upper(), "from": source, "tag":tag})
     save(); print("Rule inserted"); sys.exit(0)
 sys.exit(1)
 """
@@ -528,6 +563,8 @@ def ufw_env(tmp_path: Path) -> dict[str, str]:
     os.chmod(binary, 0o755)
     return {
         "PATH": "%s:/usr/local/bin:/usr/bin:/bin" % bindir,
+        "OBHOD_STATE_DIR": str(tmp_path / "private-state"),
+        "GUARD_TEST_FAIL": str(tmp_path / "failure.json"),
         "UFW_STATE": str(tmp_path / "ufw.json"),
         "UFW_LOG": str(tmp_path / "ufw.log"),
         "LANG": "C.UTF-8",
@@ -536,7 +573,7 @@ def ufw_env(tmp_path: Path) -> dict[str, str]:
 
 def run_ufw(tmp_path: Path, *args: str) -> dict[str, Any]:
     done = subprocess.run(
-        [sys.executable, str(AGENT), *args],
+        [sys.executable, "-c", GUARD_HARNESS, str(AGENT), *args],
         capture_output=True,
         text=True,
         timeout=60,
@@ -578,8 +615,8 @@ def test_ufw_leaves_nothing_behind_when_closed(tmp_path: Path) -> None:
     run_ufw(tmp_path, "fw-guard", "--mode=vk", "--port=%d" % port, "--cidrs=87.240.128.0/18")
     closed = run_ufw(tmp_path, "fw-guard", "--mode=closed", "--port=%d" % port)
     assert closed["data"]["mode"] == "closed"
-    assert ufw_rules(tmp_path) == []
-    assert ufw_verdict(tmp_path, port, "87.240.128.9") == "DEFAULT"
+    assert len(ufw_rules(tmp_path)) == 1
+    assert ufw_verdict(tmp_path, port, "87.240.128.9") == "DENY"
 
 
 def test_ufw_guards_the_whole_pair_of_protocols(tmp_path: Path) -> None:
@@ -593,7 +630,7 @@ def test_ufw_guards_the_whole_pair_of_protocols(tmp_path: Path) -> None:
 def test_ufw_status_is_not_fooled_by_a_shorter_port(tmp_path: Path) -> None:
     run_ufw(tmp_path, "fw-guard", "--mode=open", "--port=56000")
     found = run_ufw(tmp_path, "fw-guard", "--mode=status", "--port=5600")
-    assert found["data"]["mode"] == "closed"
+    assert found["data"]["mode"] == "unknown"
 
 
 def test_firewalld_keeps_the_runtime_and_the_permanent_config_in_step(tmp_path: Path) -> None:
@@ -618,8 +655,7 @@ def test_firewalld_open_puts_the_port_back(tmp_path: Path) -> None:
     answer = run_firewalld(tmp_path, "fw-guard", "--mode=open", "--port=56272")
     assert answer["data"]["mode"] == "open"
     state = json.loads(Path(tmp_path / "fw.json").read_text(encoding="utf-8"))
-    assert "port:56272/udp" in state["permanent"]
-    assert "port:56272/udp" in state["runtime"]
+    assert all(any("0.0.0.0/0" in item and item.endswith("accept") for item in state[scope]) for scope in ("runtime","permanent"))
     assert not [item for item in state["runtime"] if "drop" in item]
 
 
@@ -628,7 +664,7 @@ def test_firewalld_closed_leaves_nothing(tmp_path: Path) -> None:
     answer = run_firewalld(tmp_path, "fw-guard", "--mode=closed", "--port=56272")
     assert answer["data"]["mode"] == "closed"
     state = json.loads(Path(tmp_path / "fw.json").read_text(encoding="utf-8"))
-    assert state["runtime"] == [] and state["permanent"] == []
+    assert all(len(state[scope]) == 1 and state[scope][0].endswith("drop") for scope in ("runtime","permanent"))
 
 
 def test_the_tcp_mode_guards_the_tcp_port(tmp_path: Path) -> None:
@@ -636,16 +672,16 @@ def test_the_tcp_mode_guards_the_tcp_port(tmp_path: Path) -> None:
     assert answer["result"] == "ok", answer
     assert answer["data"]["proto"] == "tcp"
     log = Path(tmp_path / "calls.log").read_text(encoding="utf-8")
-    assert "-I INPUT 1 -p tcp --dport 56272 -j OBHOD-FT" in log
-    assert "-I INPUT 1 -p udp --dport 56272 -j OBHOD-FT" not in log
+    assert "-I INPUT 1 -p tcp --dport 56272 -s 87.240.128.0/18 -m comment --comment obhod-ft-56272-tcp -j ACCEPT" in log
+    assert "obhod-ft-56272-udp" not in log
 
 
 def test_the_both_mode_guards_both(tmp_path: Path) -> None:
     answer = run_agent(tmp_path, "fw-guard", "--mode=vk", "--port=56272", "--cidrs=87.240.128.0/18", "--proto=both")
     assert answer["data"]["proto"] == "both"
     log = Path(tmp_path / "calls.log").read_text(encoding="utf-8")
-    assert "-I INPUT 1 -p udp --dport 56272 -j OBHOD-FT" in log
-    assert "-I INPUT 1 -p tcp --dport 56272 -j OBHOD-FT" in log
+    assert "obhod-ft-56272-udp -j ACCEPT" in log
+    assert "obhod-ft-56272-tcp -j ACCEPT" in log
 
 
 def test_a_bad_protocol_is_refused(tmp_path: Path) -> None:
@@ -660,7 +696,7 @@ def test_the_panel_guards_the_protocol_of_the_plan(tmp_path: Path) -> None:
     seen: list[str] = []
 
     class GuardControl:
-        async def firewall(self, mode: str, port: int, cidrs: str = "", proto: str = "udp", timeout: float = 0) -> FtGuard:
+        async def firewall(self, mode: str, port: int, cidrs: str = "", proto: str = "udp", timeout: float = 0, keep: str = "") -> FtGuard:
             seen.append(proto)
             return FtGuard(port=port, proto=proto, backend="ufw", mode="open" if mode == "status" else mode)
 
@@ -772,7 +808,7 @@ def test_fetch_asn_accepts_gzipped_payload(monkeypatch: pytest.MonkeyPatch) -> N
 
     hdrs = Message()
     hdrs["Content-Encoding"] = "gzip"
-    payload = gzip_mod.compress(b'{"data": {"prefixes": [{"prefix": "87.240.128.0/18"}]}}')
+    payload = gzip_mod.compress(b'{"status":"ok","status_code":200,"data": {"resource":"AS47541","prefixes": [{"prefix": "87.240.128.0/18"}]}}')
 
     class GzipReply:
         headers = hdrs
@@ -786,58 +822,143 @@ def test_fetch_asn_accepts_gzipped_payload(monkeypatch: pytest.MonkeyPatch) -> N
         def read(self, _limit: int = 0) -> bytes:
             return payload
 
-    monkeypatch.setattr(fwguard.urllib.request, "urlopen", lambda req, timeout=0: GzipReply())
+    monkeypatch.setattr(fwguard.urllib.request, "build_opener", lambda *_args: type("Opener", (), {"open": lambda self, req, timeout=0: GzipReply()})())
     found, reason = fwguard.fetch_asn(47541)
     assert reason == ""
     assert found == ["87.240.128.0/18"]
 
 
-def test_ufw_and_iptables_guard_status_never_confuse_tcp_or_orphan_chain_with_open_udp(monkeypatch: pytest.MonkeyPatch) -> None:
-    import importlib.util as imp_util
-
-    spec = imp_util.spec_from_file_location("ft_agent_fw", AGENT)
-    assert spec and spec.loader
-    agent_mod = imp_util.module_from_spec(spec)
-    spec.loader.exec_module(agent_mod)
-
-    ufw_tcp_only = (
-        "Status: active\n\n"
-        "     To                         Action      From\n"
-        "     --                         ------      ----\n"
-        "[ 1] 56000/tcp                  ALLOW IN    Anywhere\n"
-    )
-    monkeypatch.setattr(agent_mod, "tool_text", lambda cmd: ufw_tcp_only if cmd[:2] == ["ufw", "status"] else "")
-    mode, rules = agent_mod.guard_status("ufw", 56000, ["udp"])
-    assert mode == "closed"
-    assert rules == 0
-
-    ufw_udp_vk = (
-        "Status: active\n\n"
-        "     To                         Action      From\n"
-        "     --                         ------      ----\n"
-        "[ 1] 56000/tcp                  ALLOW IN    Anywhere\n"
-        "[ 2] 56000/udp                  ALLOW IN    91.231.135.0/24\n"
-    )
-    monkeypatch.setattr(agent_mod, "tool_text", lambda cmd: ufw_udp_vk if cmd[:2] == ["ufw", "status"] else "")
-    mode_vk, rules_vk = agent_mod.guard_status("ufw", 56000, ["udp"])
-    assert mode_vk == "vk"
-    assert rules_vk == 1
-
-    def fake_ipt_run(cmd: list[str], timeout: int = 30) -> tuple[int, str]:
-        if cmd[:3] == ["iptables", "-L", agent_mod.GUARD_CHAIN]:
-            return 0, "Chain OBHOD-FT"
-        if cmd[:4] == ["iptables", "-C", "INPUT", "-p"]:
-            return 1, "No chain/target/match"
-        return 0, ""
-
-    monkeypatch.setattr(agent_mod, "run_tool", fake_ipt_run)
-    monkeypatch.setattr(
-        agent_mod,
-        "tool_text",
-        lambda cmd: "-N OBHOD-FT\n-A OBHOD-FT -s 91.231.135.0/24 -j ACCEPT\n-A OBHOD-FT -j DROP\n",
-    )
-    ipt_mode, ipt_rules = agent_mod.guard_status("iptables", 56000, ["udp"])
-    assert ipt_mode == "closed"
-    assert ipt_rules == 0
+def test_ufw_and_iptables_guard_status_never_claim_foreign_rules(tmp_path):
+    first = tmp_path / "ufw"
+    first.mkdir()
+    (first / "ufw.json").write_text(json.dumps({"rules": [{"port":"56000", "proto":"tcp", "action":"ALLOW", "from":"Anywhere"},{"port":"56000", "proto":"udp", "action":"ALLOW", "from":"91.231.135.0/24"}]}))
+    assert run_ufw(first, "fw-guard", "--mode=status", "--port=56000")["data"]["mode"] == "unknown"
+    second = tmp_path / "ipt"
+    second.mkdir()
+    (second / "state.json").write_text(json.dumps({"rules": [["OBHOD-FT", "-s", "91.231.135.0/24", "-j", "ACCEPT"]], "chains":["OBHOD-FT"]}))
+    assert run_agent(second, "fw-guard", "--mode=status", "--port=56000")["data"]["mode"] == "unknown"
 
 
+def test_iptables_foreign_same_port_refused_and_other_port_preserved(tmp_path):
+    foreign=["INPUT","-p","udp","--dport","56272","-j","ACCEPT"]
+    other=["INPUT","-p","tcp","--dport","56273","-j","ACCEPT"]
+    state={"rules":[foreign,other],"chains":["OBHOD-FT"]}
+    target=tmp_path/"state.json"
+    target.write_text(json.dumps(state))
+    assert run_agent(tmp_path,"fw-guard","--mode=closed","--port=56272")["result"]=="err"
+    assert json.loads(target.read_text())==state
+    assert run_agent(tmp_path,"fw-guard","--mode=vk","--port=56273","--cidrs=87.240.128.0/18")["result"]=="ok"
+    result=json.loads(target.read_text())
+    assert foreign in result["rules"] and other in result["rules"] and result["chains"]==["OBHOD-FT"]
+
+
+def test_firewalld_foreign_plain_port_never_removed(tmp_path):
+    foreign='rule family="ipv4" source address="91.231.135.0/24" port port="56272" protocol="tcp" accept'
+    state={"runtime":[foreign,"port:56272/udp"],"permanent":[foreign,"port:56272/udp"]}
+    target=tmp_path/"fw.json"
+    target.write_text(json.dumps(state))
+    answer=run_firewalld(tmp_path,"fw-guard","--mode=vk","--port=56272","--cidrs=87.240.128.0/18")
+    assert answer["result"]=="err" and "foreign or legacy" in answer["msg"]
+    assert json.loads(target.read_text())==state
+    assert "--remove" not in (tmp_path/"fw.log").read_text()
+
+
+def test_ufw_legacy_same_port_refuses_no_numeric_deletes(tmp_path):
+    foreign={"port":"56272","proto":"udp","action":"ALLOW","from":"Anywhere"}
+    other={"port":"56272","proto":"tcp","action":"ALLOW","from":"Anywhere"}
+    state={"rules":[foreign,other]}
+    target=tmp_path/"ufw.json"
+    target.write_text(json.dumps(state))
+    assert run_ufw(tmp_path,"fw-guard","--mode=closed","--port=56272")["result"]=="err"
+    assert json.loads(target.read_text())==state
+    assert "delete" not in (tmp_path/"ufw.log").read_text()
+
+
+@pytest.mark.parametrize("backend,run,filename,trigger",[
+    ("iptables",run_agent,"state.json","-s 93.186.224.0/21 -m comment"),
+    ("firewalld",run_firewalld,"fw.json",'--permanent --add-rich-rule=rule priority="-200" family="ipv4" source address="93.186.224.0/21"'),
+    ("ufw",run_ufw,"ufw.json","insert 1 allow proto udp from 93.186.224.0/21"),
+])
+def test_guard_checked_add_failure_restores_owned_rules(tmp_path,backend,run,filename,trigger):
+    assert run(tmp_path,"fw-guard","--mode=vk","--port=56272","--cidrs=87.240.128.0/18")["result"]=="ok"
+    old=json.loads((tmp_path/filename).read_text())
+    receipt=tmp_path/"private-state/freeturn/port-guards/56272.json"
+    prior=receipt.read_bytes()
+    (tmp_path/"failure.json").write_text(json.dumps([trigger]))
+    answer=run(tmp_path,"fw-guard","--mode=vk","--port=56272","--cidrs=91.231.135.0/24,93.186.224.0/21")
+    assert answer["result"]=="err" and "previous owned rules restored" in answer["msg"], answer
+    assert json.loads((tmp_path/filename).read_text())==old
+    assert receipt.read_bytes()==prior
+
+
+def test_unconfirmed_rollback_leaves_pending_and_blocks_new_mutation(tmp_path):
+    assert run_agent(tmp_path,"fw-guard","--mode=vk","--port=56272","--cidrs=87.240.128.0/18")["result"]=="ok"
+    (tmp_path/"failure.json").write_text(json.dumps(["-I INPUT 1 -p udp --dport 56272 -s 93.186.224.0/21", "-D INPUT -p udp --dport 56272 -s 91.231.135.0/24"]))
+    answer=run_agent(tmp_path,"fw-guard","--mode=vk","--port=56272","--cidrs=91.231.135.0/24,93.186.224.0/21")
+    assert answer["result"]=="err" and "rollback unconfirmed" in answer["msg"]
+    receipt=tmp_path/"private-state/freeturn/port-guards/56272.json"
+    assert json.loads(receipt.read_text())["pending"] is True
+    before=(tmp_path/"state.json").read_bytes()
+    assert run_agent(tmp_path,"fw-guard","--mode=open","--port=56272")["result"]=="err"
+    assert (tmp_path/"state.json").read_bytes()==before
+
+
+def test_foreign_drift_in_owned_port_blocks_changes(tmp_path):
+    assert run_ufw(tmp_path,"fw-guard","--mode=vk","--port=56272","--cidrs=87.240.128.0/18")["result"]=="ok"
+    path=tmp_path/"ufw.json"
+    data=json.loads(path.read_text()); data["rules"][0]["tag"]="other-owner";path.write_text(json.dumps(data))
+    assert run_ufw(tmp_path,"fw-guard","--mode=closed","--port=56272")["result"]=="err"
+    assert json.loads(path.read_text())==data
+
+
+def test_managed_listener_requires_stable_identity_and_no_foreign_pids(monkeypatch):
+    import importlib.util
+    spec=importlib.util.spec_from_file_location("fw_listener_test",AGENT)
+    mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod,"read_install_conf",lambda:{"INSTALL_METHOD":"systemd","LISTEN_PORT":"56272"})
+    monkeypatch.setattr(mod,"relay_main_pid",lambda:(42,"123"))
+    row='UNCONN 0 0 0.0.0.0:56272 0.0.0.0:* users:(("server",pid=42,fd=7))'
+    monkeypatch.setattr(mod,"run_tool",lambda argv,**_k:(0,"" if "-6" in argv else row))
+    assert mod.guard_managed_listener(56272,["udp"])
+    assert not mod.guard_managed_listener(56273,["udp"])
+    monkeypatch.setattr(mod,"run_tool",lambda argv,**_k:(0,"" if "-6" in argv else row+'\n'+row.replace('pid=42','pid=420')))
+    assert not mod.guard_managed_listener(56272,["udp"])
+
+    monkeypatch.setattr(mod,"run_tool",lambda argv,**_k:(0,row))
+    assert not mod.guard_managed_listener(56272,["udp"])
+
+
+def test_owned_cleanup_keeps_foreign_other_ports_and_receipt_until_verified(tmp_path):
+    assert run_agent(tmp_path,"fw-guard","--mode=vk","--port=56272","--cidrs=87.240.128.0/18")["result"]=="ok"
+    path=tmp_path/"state.json"
+    data=json.loads(path.read_text()); foreign=["INPUT","-p","udp","--dport","56273","-j","ACCEPT"];data["rules"].append(foreign);path.write_text(json.dumps(data))
+    code="import importlib.util,sys;p=importlib.util.spec_from_file_location('ft',sys.argv[1]);m=importlib.util.module_from_spec(p);p.loader.exec_module(m);m.guard_cleanup_owned(preflight=sys.argv[2]=='yes')"
+    for pre in ("yes","no"):
+        proc=subprocess.run([sys.executable,"-c",code,str(AGENT),pre],env=agent_env(tmp_path),capture_output=True,timeout=60)
+        assert proc.returncode==0,proc.stderr
+        if pre=="yes": assert json.loads(path.read_text())==data
+    assert json.loads(path.read_text())["rules"]==[foreign]
+    receipt=tmp_path/"private-state/freeturn/port-guards/56272.json"
+    assert json.loads(receipt.read_text())["protocols"]=={}
+
+
+def test_ufw_foreign_direction_is_never_normalized_to_owned(monkeypatch):
+    import importlib.util
+    spec=importlib.util.spec_from_file_location("fw_direction_test",AGENT)
+    mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+    for direction in ("OUT","FWD"):
+        text=f"Status: active\n[ 1] 56272/udp                 ALLOW {direction}   87.240.128.0/18 # obhod-ft-56272-udp"
+        monkeypatch.setattr(mod,"run_tool",lambda *_a,**_k:(0,text))
+        rows=mod.guard_snapshot("ufw",56272,"udp")
+        assert rows and rows[0][1][0]=="foreign-direction"
+
+
+def test_firewalld_default_zone_drift_and_multiple_active_zones_refuse(tmp_path):
+    assert run_firewalld(tmp_path,"fw-guard","--mode=vk","--port=56272","--cidrs=87.240.128.0/18")["result"]=="ok"
+    path=tmp_path/"fw.json"
+    data=json.loads(path.read_text());data["zone"]="private";path.write_text(json.dumps(data))
+    assert run_firewalld(tmp_path,"fw-guard","--mode=closed","--port=56272")["result"]=="err"
+    assert json.loads(path.read_text())==data
+    data["zone"]="public";data["zones"]="public\nprivate";path.write_text(json.dumps(data))
+    assert run_firewalld(tmp_path,"fw-guard","--mode=closed","--port=56272")["result"]=="err"
+    assert json.loads(path.read_text())==data

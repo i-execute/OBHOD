@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 import json
 from typing import Any
 
-from . import i18n, inline, serverless, subs
+from . import i18n, inline, network_screens, subs
 from .scan import ML_DSA65_CHAIN_MIN, ScanResult, canonical_kind, kind_has_mldsa, security_fit, security_fits, top_fastest_targets
 from .ui import (
     bold,
@@ -30,6 +30,7 @@ from .ui import (
 )
 from .xray import (
     DEFAULT_DEST,
+    DEFAULT_NETWORK,
     DEFAULT_SNI,
     NETWORKS,
     VLESS_COMBOS,
@@ -45,6 +46,7 @@ from .xray import (
     XrayError,
     XrayInbound,
     XrayState,
+    canonical_tunnel_host,
     inbound_link,
     relevant_fields,
     summary,
@@ -153,8 +155,7 @@ class XrayView:
     picked_sni: str = ""
     vps_subnet: str = ""
     last_subnet: str = ""
-    serverless_status: str = "unknown"
-    serverless_token_set: bool = False
+    network_route_status: dict[int, str] = field(default_factory=dict)
 
     @property
     def installed(self) -> bool:
@@ -208,8 +209,7 @@ def home(view: XrayView) -> Any:
     if state.inbounds:
         rows = []
         for item in state.inbounds:
-            icon_name = "ok" if item.enable else "stop"
-            status_text = t("XR_DAEMON_RUNNING") if item.enable else t("XR_DAEMON_STOPPED")
+            icon_name, status_text = inbound_runtime_label(view, item)
             rows.append((icon_name, str(item.port), f"{transport_title(item.network)} - {status_text}"))
         blocks.append(table(rows, (t("SUM_PORT"), t("SUM_NETWORK"))))
     else:
@@ -221,6 +221,18 @@ def home(view: XrayView) -> Any:
         back_row("nav:home", view.lang),
     ]
     return screen(t("XR_TITLE"), t("XR_SUBTITLE"), blocks, buttons, icon="xray")
+
+
+def inbound_runtime_label(view: XrayView, item: XrayInbound) -> tuple[str, str]:
+    t = view.tr()
+    status = view.network_route_status.get(item.id)
+    if status == "mismatch":
+        return "stop", t("XR_NETWORK_STATUS_MISMATCH")
+    if status == "blocked":
+        return "stop", t("XR_NETWORK_STATUS_BLOCKED")
+    if status == "unverified":
+        return "stop", t("XR_NETWORK_STATUS_UNVERIFIED")
+    return ("ok", t("XR_DAEMON_RUNNING")) if item.enable else ("stop", t("XR_DAEMON_STOPPED"))
 
 
 def inbounds_list_screen(view: XrayView, page: int = 0) -> Any:
@@ -241,12 +253,12 @@ def inbounds_list_screen(view: XrayView, page: int = 0) -> Any:
     chunk = items[cur_page * per_page : (cur_page + 1) * per_page]
     rows = []
     for item in chunk:
-        icon_name = "ok" if item.enable else "stop"
+        icon_name, status_text = inbound_runtime_label(view, item)
         rows.append(
             (
                 icon_name,
                 str(item.port),
-                f"{item.remark} ({transport_title(item.network)})",
+                f"{item.remark} ({transport_title(item.network)} - {status_text})",
                 button_cell(button(t("UI_OPEN"), f"xr:in:{item.id}", icon=icon_name)),
             )
         )
@@ -317,8 +329,8 @@ def new_menu(view: XrayView) -> Any:
     blocks.append(quote(muted(t("XR_NEW_REALITY_ONLY_NOTE"))))
     buttons = [
         row(
+            button(t("XR_NEW_XHTTP_DEFAULT"), "xr:wiz:net:xhttp", icon="add"),
             button("RAW", "xr:wiz:net:raw", icon="add"),
-            button("XHTTP", "xr:wiz:net:xhttp", icon="add"),
             button("gRPC", "xr:wiz:net:grpc", icon="add"),
         ),
         back_row("xr:home", view.lang),
@@ -326,7 +338,7 @@ def new_menu(view: XrayView) -> Any:
     return screen(t("XR_NEW_TITLE"), t("XR_WIZ_STEP1_SUB"), blocks, buttons, icon="add")
 
 
-def wiz_scan_screen(view: XrayView, network: str = "raw", results: list[ScanResult] | None = None) -> Any:
+def wiz_scan_screen(view: XrayView, network: str = DEFAULT_NETWORK, results: list[ScanResult] | None = None) -> Any:
     t = view.tr()
     state = view.state
     blocks = banner(view, t)
@@ -401,7 +413,7 @@ def wiz_sec_screen(view: XrayView, network: str, result: ScanResult, ctx: str = 
 def custom_menu(view: XrayView) -> Any:
     t = view.tr()
     blocks = banner(view, t)
-    network = grab(view, "network") or "raw"
+    network = grab(view, "network") or DEFAULT_NETWORK
     port_val = grab(view, "port")
     cur_dest = view.picked_dest or DEFAULT_DEST
     cur_sni = view.picked_sni or DEFAULT_SNI
@@ -417,7 +429,7 @@ def custom_menu(view: XrayView) -> Any:
             (t("UI_PARAM"), t("UI_VALUE")),
         )
     )
-    fields = relevant_fields("reality", network if network in NETWORKS else "raw")
+    fields = relevant_fields("reality", network if network in NETWORKS else DEFAULT_NETWORK)
     names = ", ".join(code(field_label(item, view.lang)) for item in fields) or muted(t("XR_CUSTOM_NOTHING"))
     blocks.append(f"<p>{t('XR_CUSTOM_NEEDS', fields=names)}</p>")
     buttons = [
@@ -838,6 +850,10 @@ def inbound_screen(view: XrayView, inbound: XrayInbound) -> Any:
         blocks.append(quote(bold(t("XR_INBOUND_READY_NOTE"))))
     elif inbound.enable and inbound.dirty and not view.error:
         blocks.append(quote(bold(t("XR_INBOUND_DIRTY_NOTE"))))
+    route_status = view.network_route_status.get(inbound.id)
+    if route_status in {"mismatch", "blocked", "unverified"}:
+        message = {"mismatch": t("XR_NETWORK_RUNTIME_MISMATCH"), "blocked": t("XR_NETWORK_RUNTIME_BLOCKED"), "unverified": t("XR_NETWORK_RUNTIME_UNKNOWN")}[route_status]
+        blocks.append(quote(bold(message)))
     blocks.append(f"<h3>{bold(inbound.remark)}</h3>")
     blocks.append(table(summary(inbound, view.lang), (t("UI_PARAM"), t("UI_VALUE"))))
     fields = relevant_fields(inbound.security, inbound.network)
@@ -883,7 +899,9 @@ def inbound_screen(view: XrayView, inbound: XrayInbound) -> Any:
         ]
     )
     if inbound.network == "xhttp":
-        buttons.append(row(button(t("XR_XHTTP_TITLE"), f"xr:xh:{inbound.id}:open:home", icon="settings")))
+        buttons.append(row(button(t("XR_XHTTP_TITLE"), f"xr:xh:{inbound.id}:open:home", icon="settings"), button(t("XR_NETWORK_TITLE"), f"xr:net:{inbound.id}", icon="route")))
+    else:
+        buttons.append(row(button(t("XR_NETWORK_TITLE"), f"xr:net:{inbound.id}", icon="route")))
     if inbound.security == "reality":
         buttons.append(row(button(t("XR_BTN_REALITY_KEYS"), f"xr:keys:{inbound.id}", icon="key"), button(t("XR_BTN_MLDSA"), f"xr:mldsa:{inbound.id}", icon="shield")))
     buttons.extend(
@@ -902,6 +920,29 @@ def field_row(inbound: XrayInbound, lang: str) -> str:
     manual = row(*[inline_button(field_label(name, lang), inline.prefill(FIELD_BUTTONS[name], str(inbound.id)), icon="tag") for name in names[:2]])
     picks = [inline_button(i18n.t("BTN_LIST", lang), inline.list_query(FIELD_BUTTONS[name], str(inbound.id)), icon="compass") for name in names if inline.has_options(FIELD_BUTTONS[name])]
     return manual + row(*picks[:2] if picks else [])
+
+
+def network_screen(view: XrayView, inbound: XrayInbound) -> Any:
+    runtime = view.network_route_status.get(inbound.id, "staged" if inbound.socks5.enabled and not inbound.enable else "")
+    health = view.state.subscription_route_health(inbound) if inbound.enable else None
+    if runtime in {"mismatch", "unverified", "staged"} or runtime == "blocked" and getattr(health, "mode", "") != "off":
+        health = None
+    elif inbound.socks5.enabled and getattr(health, "mode", "") == "proxy" and runtime != "verified":
+        health = None
+    elif inbound.socks5.enabled and getattr(health, "mode", "") == "direct" and runtime not in {"fallback", "direct-fallback"}:
+        health = None
+    return network_screens.route_screen(
+        view, inbound.socks5, prefix=f"xr:net:{inbound.id}",
+        subtitle=view.tr()("XR_NETWORK_SUBTITLE", ident=inbound.id),
+        back=f"xr:in:{inbound.id}", runtime=runtime, health=health,
+    )
+
+def socks5_settings_screen(view: XrayView, inbound: XrayInbound, config: Any = None, *, auth: bool = False, context: str = "") -> Any:
+    return network_screens.settings_screen(
+        view, config or inbound.socks5, prefix=f"xr:net:{inbound.id}",
+        input_prefix="xr", context=context or f"{inbound.id}:socks5",
+        subtitle=inbound.remark, auth=auth,
+    )
 
 
 def links_screen(view: XrayView, inbound: XrayInbound, address: str, links: list[tuple[str, str]]) -> Any:
@@ -948,14 +989,6 @@ def mldsa_screen(view: XrayView, inbound: XrayInbound) -> Any:
         back_row(f"xr:in:{inbound.id}", view.lang),
     ]
     return screen(t("XR_MLDSA_TITLE"), inbound.remark, blocks, buttons, icon="key")
-
-
-def traffic_line(t: Any, quota: dict[str, int]) -> str:
-    used = int(quota.get("up") or 0) + int(quota.get("down") or 0)
-    total = int(quota.get("total") or 0)
-    if not total:
-        return size_text(used)
-    return "%s / %s" % (size_text(used), size_text(total))
 
 
 def size_text(value: int) -> str:
@@ -1037,18 +1070,16 @@ def subs_screen(view: XrayView, rows_data: list[tuple[str, str, str]]) -> Any:
     enabled_inbounds = [item for item in state.inbounds if item.enable]
     approval_url = str(getattr(state, "tunnel_approval_url", "") or "").strip()
     domain_ok = bool(state.tunnel_enabled and not state.tunnel_expired and state.public_base())
+    invalid_host = bool(state.tunnel_host and not canonical_tunnel_host(state.tunnel_host))
+    if invalid_host:
+        blocks.append(quote(bold(t("DOM_HOST_BAD"))))
     has_live_node = bool(state.tunnel_key_expiry and not state.tunnel_expired)
-    ready = bool(domain_ok or state.tgcloud_app_id or view.key_mask or state.tunnel_expired or state.tunnel_key_expiry or approval_url)
-    serverless_active = bool(state.tgcloud_app_id and view.serverless_token_set and not any(row[0] == "__TGCLOUD_VERIFY_ERROR__" for row in rows_data))
+    ready = bool(domain_ok or view.key_mask or state.tunnel_expired or state.tunnel_key_expiry or approval_url)
     if not ready:
         if xray_missing:
             blocks.append(quote(bold(t("XR_SUBS_NO_XRAY_NOTE"))))
         blocks.append(quote(muted(t("XR_SUBS_NO_DOMAIN"))))
         blocks.append(quote(bold(t("SUBS_PROVIDER_REQUIRED"))))
-        if view.serverless_status == "missing":
-            blocks.append(quote(bold(t("TGCLOUD_NOT_ENABLED"))))
-        else:
-            blocks.append(quote(muted(t("TGCLOUD_SETUP_NOTE"))))
         blocks.append(tailscale_guide_block(t, open_=True))
         buttons = []
         if xray_missing:
@@ -1056,13 +1087,13 @@ def subs_screen(view: XrayView, rows_data: list[tuple[str, str, str]]) -> Any:
         buttons.append(row(link_button(t("TAILSCALE_CONSOLE_BTN"), TAILSCALE_NEW_LINUX_URL, icon="world")))
         buttons.append(row(link_button(t("TAILSCALE_DNS_BTN"), "https://console.tailscale.com/admin/dns", icon="world")))
         buttons.append(input_row(t("DOM_KEY_INPUT"), "xr_tunnel_key", "-", view.lang))
+        if invalid_host:
+            buttons.append(input_row(t("FLD_XR_TUNNEL_HOST"), "xr_tunnel_host", "-", view.lang))
         buttons.append(row(button(t("DOM_UP"), "xr:dom:up", icon="world")))
-        buttons.append(row(link_button(t("TGCLOUD_ENABLE"), "https://t.me/BotFather", icon="world")))
-        buttons.append(input_row(t("TGCLOUD_KEY_INPUT"), "xr_tgcloud_key", "-", view.lang))
         buttons.extend(
             [
-                input_row("Xray subscription tag", "xr_sub_tag", "-", view.lang),
-                row(button("Skip", "xr:subs:skip_tag", icon="ok")),
+                input_row(t("FLD_XR_SUB_TITLE"), "xr_sub_tag", "-", view.lang),
+                row(button(t("XR_SUB_NAME_AUTO"), "xr:subs:skip_tag", icon="ok")),
                 back_row("xr:home", view.lang),
             ]
         )
@@ -1079,18 +1110,11 @@ def subs_screen(view: XrayView, rows_data: list[tuple[str, str, str]]) -> Any:
             blocks.append(quote(bold(t("TS_EXPIRY_ALERT_TITLE_30D", days=exp_days))))
     bundle = view.bundle
     links = [item for item in (bundle.links if bundle is not None else []) if str(item).startswith("vless://")]
-    try:
-        serverless_domain = serverless.app_domain(state.tgcloud_app_id) if state.tgcloud_app_id else ""
-    except serverless.ServerlessError:
-        serverless_domain = ""
-    serverless_label = t("TGCLOUD_STATUS_ON") if serverless_domain else t("TGCLOUD_STATUS_OFF")
-    serverless_active = bool(state.tgcloud_app_id and view.serverless_token_set and not any(row[0] == "__TGCLOUD_VERIFY_ERROR__" for row in rows_data))
     pairs = [
         ("link", t("XR_SUBS_ENABLED"), code(i18n.t("UI_YES" if state.sub_enabled else "UI_NO", view.lang))),
         ("world", t("DOM_TITLE"), code(state.public_base() or t("UI_NOT_SET"))),
-        ("world", t("TGCLOUD_TITLE"), code(serverless_domain or serverless_label)),
         ("plug", t("XR_SUBS_LOCAL_PORT"), code("127.0.0.1:%d" % int(state.sub_port or 0))),
-        ("tag", "Xray subscription title", code(bundle.title if bundle is not None else "OBHOD")),
+        ("tag", t("FLD_XR_SUB_TITLE"), code(bundle.title if bundle is not None else "OBHOD")),
     ]
     if state.tunnel_key_expiry or state.tunnel_expired:
         pairs.append(("clock", t("TAILNET_EXPIRY"), code(tailnet_expiry_label(state.tunnel_key_expiry, state.tunnel_expired, view.lang))))
@@ -1100,14 +1124,10 @@ def subs_screen(view: XrayView, rows_data: list[tuple[str, str, str]]) -> Any:
         pairs.append(("world", t("SUB_ENDPOINT_TAILSCALE"), code(state.tunnel_address)))
     pairs.append(("info", t("XR_HOME_INBOUNDS"), code(len(enabled_inbounds))))
     blocks.append(table(pairs, (t("UI_PARAM"), t("UI_VALUE"))))
-    if not state.tgcloud_app_id and view.serverless_status == "missing":
-        blocks.append(quote(bold(t("TGCLOUD_NOT_ENABLED"))))
-    elif not state.tgcloud_app_id:
-        blocks.append(quote(muted(t("TGCLOUD_SETUP_NOTE"))))
     if domain_ok:
         blocks.append(quote(muted(t("XR_SUBS_PERMANENT_NOTE"))))
     copy_btn = ""
-    copy_serverless_btn = ""
+    json_copy_btn = ""
     setup_btn = ""
     if xray_missing and len(enabled_inbounds) == 0:
         blocks.append(quote(bold(t("XR_SUBS_NO_XRAY_NOTE"))))
@@ -1125,21 +1145,19 @@ def subs_screen(view: XrayView, rows_data: list[tuple[str, str, str]]) -> Any:
         else:
             sub_id, sub_key = state.ensure_sub_all()
             url = f"{state.public_base().rstrip('/')}/{sub_id}/{sub_key}"
-        if url:
+        text_count = len(subs.keep_links(links))
+        config_count = len(state.client_configs(host)) if host else 0
+        json_required = config_count > text_count
+        if url and (text_count or not json_required):
             blocks.append(long_block(t("XR_SUBS_JSON_TITLE"), url))
             copy_btn = copy_row(t("SUB_COPY"), url, icon="copy")
+        if url and json_required:
+            blocks.append(quote(bold(t("XR_SUBS_JSON_ONLY_NOTE", text=text_count, configs=config_count))))
+            json_url = url + "/json"
+            blocks.append(long_block(t("XR_SUBS_JSON_EXPLICIT"), json_url))
+            json_copy_btn = copy_row(t("XR_SUBS_JSON_COPY"), json_url, icon="copy")
         if not host and not links:
             blocks.append(quote(muted(t("XR_SUBS_NO_IP_NOTE"))))
-    if serverless_domain and bundle is not None:
-        cloud_url = next((str(item[2]) for item in rows_data if item[0] == t("TGCLOUD_SUB") and item[2]), "")
-        cloud_check_failed = any(item[0] == "__TGCLOUD_VERIFY_ERROR__" for item in rows_data)
-        if cloud_url:
-            blocks.append(long_block(t("TGCLOUD_SUB_URL"), cloud_url))
-            copy_serverless_btn = copy_row(t("TGCLOUD_COPY"), cloud_url, icon="copy")
-        elif cloud_check_failed:
-            blocks.append(quote(bold(t("TGCLOUD_VERIFY_FAILED"))))
-    if serverless_domain and not links:
-        blocks.append(quote(muted(t("TGCLOUD_NO_LINKS"))))
     if not domain_ok and not has_live_node:
         blocks.append(tailscale_guide_block(t, open_=bool(state.tunnel_expired)))
     buttons = []
@@ -1147,8 +1165,8 @@ def subs_screen(view: XrayView, rows_data: list[tuple[str, str, str]]) -> Any:
         buttons.append(setup_btn)
     if copy_btn:
         buttons.append(copy_btn)
-    if copy_serverless_btn:
-        buttons.append(copy_serverless_btn)
+    if json_copy_btn:
+        buttons.append(json_copy_btn)
     has_approve_btn = bool(approval_url and approval_url.startswith("https://") and not domain_ok)
     if has_approve_btn:
         buttons.append(row(link_button(t("TAILSCALE_APPROVE_BTN"), approval_url, icon="ok")))
@@ -1158,16 +1176,15 @@ def subs_screen(view: XrayView, rows_data: list[tuple[str, str, str]]) -> Any:
         buttons.append(row(button(t("DOM_UP"), "xr:dom:up", icon="world")))
     if not has_approve_btn and not domain_ok:
         buttons.append(row(link_button(t("TAILSCALE_CONSOLE_BTN"), TAILSCALE_NEW_LINUX_URL, icon="world")))
+    if invalid_host:
+        buttons.append(input_row(t("FLD_XR_TUNNEL_HOST"), "xr_tunnel_host", "-", view.lang))
     if not domain_ok:
         buttons.append(input_row(t("DOM_KEY_INPUT"), "xr_tunnel_key", "-", view.lang))
         buttons.append(row(link_button(t("TAILSCALE_DNS_BTN"), "https://console.tailscale.com/admin/dns", icon="world")))
-    if not serverless_active:
-        buttons.append(row(link_button(t("TGCLOUD_ENABLE"), "https://t.me/BotFather", icon="world")))
-        buttons.append(input_row(t("TGCLOUD_KEY_INPUT"), "xr_tgcloud_key", "-", view.lang))
-    if not domain_ok and not serverless_active:
+    if not domain_ok:
         blocks.append(quote(bold(t("SUBS_PROVIDER_REQUIRED"))))
-    buttons.append(input_row("Xray subscription tag", "xr_sub_tag", "-", view.lang))
-    buttons.append(row(button("Skip", "xr:subs:skip_tag", icon="ok")))
+    buttons.append(input_row(t("FLD_XR_SUB_TITLE"), "xr_sub_tag", "-", view.lang))
+    buttons.append(row(button(t("XR_SUB_NAME_AUTO"), "xr:subs:skip_tag", icon="ok")))
     buttons.append(back_row("xr:home", view.lang))
     return screen(t("XR_SUBS_TITLE"), t("XR_SUBS_SUBTITLE"), blocks, buttons, icon="link")
 
@@ -1401,6 +1418,8 @@ def domain_screen(view: XrayView, tunnel: Any = None, key_mask: str = "") -> Any
     buttons = []
     if approval_url and approval_url.startswith("https://"):
         buttons.append(row(link_button(t("TAILSCALE_APPROVE_BTN"), approval_url, icon="ok")))
+    if state.tunnel_host and not canonical_tunnel_host(state.tunnel_host):
+        buttons.append(input_row(t("FLD_XR_TUNNEL_HOST"), "xr_tunnel_host", "-", view.lang))
     buttons.extend(
         [
             row(button(t("DOM_UP"), "xr:dom:up", icon="world"), button(t("DOM_OFF"), "xr:dom:off", icon="stop")),

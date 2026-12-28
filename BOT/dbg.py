@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
-import secrets
 import time
 from typing import Any
 
 from . import antiddos, cores, dpi, dscreens, fwguard, guard, i18n, ipscan, net, notify, portguard, rkn_live, scripts
+from .debug_panel.ddos_actions import DdosActions
+from .debug_panel.ddos_policy import DdosPolicyOperations
+from .debug_panel.rkn_sources import RknSourceOperations
 from .freeturn import FtError
 
 SCAN_COOLDOWN = 3.0
@@ -37,7 +37,7 @@ def offline(error: BaseException) -> bool:
     return any(word in text for word in ("network is unreachable", "unreachable", "timed out", "timeout", "temporary failure", "connection refused"))
 
 
-class DebugPanel:
+class DebugPanel(DdosActions, DdosPolicyOperations, RknSourceOperations):
     def __init__(self, bot: Any) -> None:
         self.bot = bot
         self.target = "1.1.1.1"
@@ -67,6 +67,7 @@ class DebugPanel:
         self.rkn_sync_errors: list[str] = []
         self.rkn_live_tasks: dict[tuple[int, int], asyncio.Task[Any]] = {}
         self.ddos_reconcile_confirm: dict[tuple[int, int], tuple[str, str, float]] = {}
+        self.ddos_remove_confirm: dict[tuple[int, int], tuple[str, str, float]] = {}
         self.ddos_wal_confirm: dict[tuple[int, int], tuple[str, str, float]] = {}
         self.ddos_adopt_confirm: dict[tuple[int, int], tuple[str, str, str, float]] = {}
 
@@ -373,10 +374,9 @@ class DebugPanel:
             return
         t = self.tr()
         await self.render(chat_id, msg_id, dscreens.busy(self.view(), t("DBG_VK_RUNNING")))
-        fwguard.clear()
         try:
-            cidrs, reason = await asyncio.wait_for(asyncio.to_thread(fwguard.vk_cidrs), VK_LIMIT)
-        except (OSError, asyncio.TimeoutError):
+            cidrs, reason = await asyncio.wait_for(asyncio.to_thread(fwguard.vk_cidrs, use_cache=False), VK_LIMIT)
+        except (OSError, fwguard.GuardError, asyncio.TimeoutError):
             cidrs, reason = [], "unreachable"
         old = {str(item) for item in (self.vk.get("applied") or [])}
         fresh = set(cidrs)
@@ -386,19 +386,23 @@ class DebugPanel:
             "domains": [holder for _asn, holder in fwguard.ASNS],
             "asns": fwguard.holders(),
             "added": sorted(fresh - old)[:64] if old else list(cidrs)[:64],
-            "removed": sorted(old - fresh)[:32],
-            "changed": bool(old) and fresh != old,
+            "removed": sorted(old - fresh)[:32] if cidrs and not reason else [],
+            "changed": bool(cidrs and not reason and old) and fresh != old,
             "checked_at": time.time(),
+            "checked_monotonic": time.monotonic(),
+            "applied": list(old),
+            "guard": self.vk.get("guard", {}),
         }
         self.note("vk", "ok" if cidrs else "fail", str(len(cidrs)))
         self.remember("vk %d" % len(cidrs))
-        await self.render(chat_id, msg_id, dscreens.vk_screen(self.view(notice=t("DBG_VK_CHANGED") if self.vk["changed"] else t("DBG_VK_SAME"))))
+        await self.render(chat_id, msg_id, dscreens.vk_screen(self.view(notice=(t("DBG_VK_CHANGED") if self.vk["changed"] else t("DBG_VK_SAME")) if cidrs and not reason else "")))
 
     async def vk_apply(self, chat_id: int, msg_id: int) -> None:
         t = self.tr()
         cidrs = self.vk.get("cidrs") or []
-        if not cidrs:
-            await self.render(chat_id, msg_id, dscreens.vk_screen(self.view(error=t("DBG_VK_SAME"))))
+        checked = self.vk.get("checked_monotonic")
+        if not cidrs or self.vk.get("reason") or not isinstance(checked, (int, float)) or not 0 <= time.monotonic() - checked < fwguard.OK_TTL:
+            await self.render(chat_id, msg_id, dscreens.vk_screen(self.view(error=t("FT_FW_NO_RANGES", reason="refresh_required"))))
             return
         port = int(getattr(getattr(self.bot.state, "freeturn", None), "config", None).listen_port or 0) if getattr(self.bot.state, "freeturn", None) else 0
         if not port:
@@ -412,7 +416,14 @@ class DebugPanel:
             except portguard.PortError:
                 await self.render(chat_id, msg_id, dscreens.vk_screen(self.view(error=t("FT_CODE_PORT_PROTECTED"))))
                 return
-            guard = await self.bot.freeturn.control.firewall("vk", port, fwguard.join_cidrs(cidrs), keep=portguard.join(keep))
+            try:
+                ranges = fwguard.join_cidrs(cidrs)
+            except fwguard.GuardError as exc:
+                await self.render(chat_id, msg_id, dscreens.vk_screen(self.view(error=t("FT_FW_NO_RANGES", reason=exc.message))))
+                return
+            guard = await self.bot.freeturn.control.firewall("vk", port, ranges, keep=portguard.join(keep))
+            if guard.mode != "vk" or guard.port != port:
+                raise FtError("firewall state was not confirmed", "fw_unsupported")
         except FtError as exc:
             await self.render(chat_id, msg_id, dscreens.vk_screen(self.view(error=self.describe(exc))))
             return
@@ -561,674 +572,8 @@ class DebugPanel:
         await self.honey_refresh()
         await self.render(chat_id, msg_id, dscreens.honeypot_screen(self.view(notice=self.tr()("HP_TITLE"))))
 
-    async def ddos_refresh(self, probe: bool = False) -> None:
-        client = guard.GuardClient(self.bot.control)
-        cfg = getattr(self.bot.state, "ssh", None)
-        try:
-            self.ddos = await guard.ddos_call(client, cfg, guard.ddos_argv("status"), 120)
-        except Exception as exc:
-            self.ddos = None
-            self.error = str(getattr(exc, "message", exc))[:160]
-        if probe:
-            try:
-                allow = portguard.protected_ports(self.bot.state) + [int(getattr(self.bot.state.xray, "api_port", 0) or 0)]
-                freeturn_ports = self.bot.state.freeturn.active_listen_ports()
-                self.ddos_exposure = await guard.ddos_exposure(client, cfg, allow, freeturn_ports)
-            except Exception as exc:
-                self.ddos_exposure = []
-                self.error = str(getattr(exc, "message", exc))[:160]
-
-    def _protected_rkn_ips(self) -> list[str]:
-        protected: list[str] = []
-        state = getattr(self.bot, "state", None)
-        if state is None:
-            return protected
-        candidates = (
-            getattr(getattr(state, "ssh", None), "host", ""),
-            getattr(getattr(state, "xray", None), "sub_address", ""),
-            getattr(getattr(getattr(state, "freeturn", None), "config", None), "host", ""),
-        )
-        for item in candidates:
-            cleaned = antiddos.clean_entry(str(item or ""), allow_private=True)
-            if cleaned and not antiddos.is_forbidden_exemption(cleaned) and cleaned not in protected:
-                protected.append(cleaned)
-        return protected
-
-    def rkn_source_cache(self) -> dict[str, Any]:
-        path = getattr(getattr(self.bot, "store", None), "path", None)
-        if not path:
-            return {}
-        target = path.parent / "rkn_sources_cache.json"
-        try:
-            if target.is_symlink() or target.stat().st_size > 32 * antiddos.MAX_RKN_BYTES:
-                return {}
-            data = json.loads(target.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
-
-    async def auto_sync_rkn(self) -> tuple[int, int, int]:
-        policy = antiddos.Policy.from_dict(getattr(self.bot.state, "ddos", {}))
-        client = guard.GuardClient(self.bot.control)
-        cfg = getattr(self.bot.state, "ssh", None)
-        observed = await guard.ddos_call(client, cfg, ["status"], 60)
-        if observed.transaction_state != "none" or observed.table_inspection == "unknown" or (observed.table and not observed.installed) or (observed.installed and antiddos.firewall_policy_differs(policy, observed.policy)) or observed.saved_policy_consistency in ("mismatch", "unknown") or observed.live_rate_consistency in ("mismatch", "unknown"):
-            raise antiddos.DDoSerror("firewall policy needs review before source update")
-        digest = observed.policy_sha256
-        if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
-            raise antiddos.DDoSerror("firewall policy digest is unavailable; source update cancelled")
-        extra = [*self._protected_rkn_ips(), *policy.allow_entries()]
-        v4, v6, ok_sources, errors = await asyncio.to_thread(
-            antiddos.fetch_rkn_subnets,
-            custom_sources=policy.custom_sources,
-            extra_protected=extra,
-            timeout=10.0,
-            cache_path=getattr(getattr(self.bot, "store", None), "path", None).parent / "rkn_sources_cache.json" if getattr(getattr(self.bot, "store", None), "path", None) else None,
-            disabled_sources=policy.disabled_sources,
-        )
-        current = antiddos.Policy.from_dict(getattr(self.bot.state, "ddos", {}))
-        if antiddos.firewall_policy_differs(current, policy) or (current.custom_sources, current.disabled_sources) != (policy.custom_sources, policy.disabled_sources):
-            raise antiddos.DDoSerror("RKN policy changed during update; retry")
-        zhex = antiddos.encode_rkn_zhex(v4, v6)
-        args = ["rkn-sync", "--rkn_zhex=-", "--expected_policy_sha=" + digest]
-        if any("(no cache)" in err or "(cached)" not in err for err in errors):
-            args.append("--preserve_existing=1")
-        status = await guard.ddos_call(
-            client,
-            cfg,
-            args,
-            240,
-            stdin=zhex.encode("ascii"),
-        )
-        self.rkn_sync_errors = list(errors)
-        self.ddos = status
-        if hasattr(self.bot, "ddos_state"):
-            self.bot.ddos_state = status
-        self.note("dd", "rkn_sync", "%d+%d" % (len(v4), len(v6)))
-        return len(v4), len(v6), ok_sources
-
-    async def _mutate_ddos_entries(self, chat_id: int, field_name: str, raw_value: str, *, allow_private: bool) -> None:
-        t = self.tr()
-        token = str(raw_value or "").strip()
-        policy = antiddos.Policy.from_dict(self.bot.state.ddos)
-        items = list(getattr(policy, field_name) or [])
-        target_screen = dscreens.ddos_ips_screen if self.ddos_in_ips else dscreens.ddos_screen
-        if token.lower() in {"clear", "none", "reset"}:
-            items = []
-            notice = "%s: 0" % field_name
-        else:
-            remove_explicit = token.startswith("-")
-            if token[:1] in {"+", "-"}:
-                token = token[1:].strip()
-            cleaned = antiddos.clean_entry(token, allow_private=allow_private)
-            if not cleaned or (allow_private and antiddos.is_forbidden_exemption(cleaned)) or (not allow_private and cleaned in self._protected_rkn_ips()):
-                await self.bot.send(chat_id, target_screen(self.view(error=t("DDOS_BAD_ENTRY"))))
-                return
-            if remove_explicit or cleaned in items:
-                items = [entry for entry in items if entry != cleaned]
-                notice = "-%s" % cleaned
-            else:
-                if len(items) >= antiddos.MAX_CUSTOM_ENTRIES:
-                    await self.bot.send(chat_id, target_screen(self.view(error=t("DDOS_LIST_FULL"))))
-                    return
-                items.append(cleaned)
-                notice = "+%s" % cleaned
-                if field_name == "manual_bans":
-                    policy.rkn_allow = [entry for entry in policy.rkn_allow if entry != cleaned]
-                    policy.unbanned = [entry for entry in policy.unbanned if entry != cleaned]
-                elif field_name == "rkn_allow":
-                    policy.manual_bans = [entry for entry in policy.manual_bans if entry != cleaned]
-        setattr(policy, field_name, items)
-        policy.normalise()
-        if self.ddos is not None and self.ddos.installed:
-            client = guard.GuardClient(self.bot.control)
-            cfg = getattr(self.bot.state, "ssh", None)
-            try:
-                self.ddos = await guard.ddos_call(client, cfg, guard.ddos_argv("install", policy), 240)
-                if hasattr(self.bot, "ddos_state"):
-                    self.bot.ddos_state = self.ddos
-            except Exception as exc:
-                self.error = str(getattr(exc, "message", exc))[:160]
-                self.note("dd", field_name, "fail")
-                await self.bot.send(chat_id, target_screen(self.view()))
-                return
-        elif self.ddos is not None:
-            self.ddos.policy = policy
-        self.bot.state.ddos = policy.to_dict()
-        if hasattr(self.bot, "save"):
-            self.bot.save()
-        self.note("dd", field_name, notice)
-        await self.bot.send(chat_id, target_screen(self.view(notice=notice)))
-
-    def _resolve_ddos_token(self, token: str) -> str:
-        raw = str(token or "").strip()
-        return "" if raw.startswith("@") else raw
-
-    async def _toggle_ddos_ip(self, chat_id: int, msg_id: int, mode: str, page_str: str, token: str) -> None:
-        t = self.tr()
-        try:
-            self.ddos_page = max(0, int(page_str or "0"))
-        except ValueError:
-            self.ddos_page = 0
-        self.ddos_in_ips = True
-        target = self._resolve_ddos_token(token)
-        allow_priv = mode == "ub"
-        cleaned = antiddos.clean_entry(target, allow_private=allow_priv)
-        if not cleaned or (mode == "ub" and antiddos.is_forbidden_exemption(cleaned)) or (mode == "rb" and cleaned in self._protected_rkn_ips()):
-            await self.render(chat_id, msg_id, dscreens.ddos_ips_screen(self.view(error=t("DDOS_BAD_ENTRY"))))
-            return
-        records = self.ddos.ip_records() if self.ddos is not None else []
-        if not any(item.address == cleaned and item.blocked == (mode == "ub") for item in records):
-            await self.render(chat_id, msg_id, dscreens.ddos_ips_screen(self.view(error=t("DDOS_IP_STALE"))))
-            return
-        policy = antiddos.Policy.from_dict(self.bot.state.ddos)
-        if mode == "ub":
-            policy.manual_bans = [item for item in policy.manual_bans if item != cleaned]
-            if cleaned not in policy.rkn_allow:
-                if len(policy.rkn_allow) >= antiddos.MAX_CUSTOM_ENTRIES:
-                    await self.render(chat_id, msg_id, dscreens.ddos_ips_screen(self.view(error=t("DDOS_LIST_FULL"))))
-                    return
-                policy.rkn_allow.append(cleaned)
-            policy.unbanned = [cleaned, *[item for item in policy.unbanned if item != cleaned]][:64]
-            cmd_name = "unban"
-            toast = t("DDOS_TOAST_UNBANNED", ip=cleaned)
-        else:
-            policy.rkn_allow = [item for item in policy.rkn_allow if item != cleaned]
-            policy.unbanned = [item for item in policy.unbanned if item != cleaned]
-            if cleaned not in policy.manual_bans:
-                if len(policy.manual_bans) >= antiddos.MAX_CUSTOM_ENTRIES:
-                    await self.render(chat_id, msg_id, dscreens.ddos_ips_screen(self.view(error=t("DDOS_LIST_FULL"))))
-                    return
-                policy.manual_bans.append(cleaned)
-            cmd_name = "reban"
-            toast = t("DDOS_TOAST_REBANNED", ip=cleaned)
-        policy.normalise()
-        if self.ddos is not None and self.ddos.installed:
-            client = guard.GuardClient(self.bot.control)
-            cfg = getattr(self.bot.state, "ssh", None)
-            try:
-                self.ddos = await guard.ddos_call(client, cfg, [cmd_name, "--ip=" + cleaned], 120)
-                if hasattr(self.bot, "ddos_state"):
-                    self.bot.ddos_state = self.ddos
-            except Exception as exc:
-                self.error = str(getattr(exc, "message", exc))[:160]
-                self.note("dd", cmd_name, "fail")
-                await self.render(chat_id, msg_id, dscreens.ddos_ips_screen(self.view()))
-                return
-        elif self.ddos is not None:
-            if mode == "ub":
-                for bucket in ("syn_flood", "conn_flood", "udp_flood", "icmp_flood", "scan"):
-                    cur = list(getattr(self.ddos, bucket, []) or [])
-                    if cleaned in cur:
-                        setattr(self.ddos, bucket, [item for item in cur if item != cleaned])
-            self.ddos.policy = policy
-        self.bot.state.ddos = policy.to_dict()
-        if hasattr(self.bot, "save"):
-            self.bot.save()
-        self.note("dd", cmd_name, cleaned)
-        await self.render(chat_id, msg_id, dscreens.ddos_ips_screen(self.view(notice=toast)))
-
-    async def _scan_ddos_ip(self, chat_id: int, msg_id: int, page_str: str, raw_target: str) -> None:
-        t = self.tr()
-        try:
-            self.ddos_page = max(0, int(page_str or "0"))
-        except ValueError:
-            self.ddos_page = 0
-        self.ddos_in_ips = True
-        target = ipscan.scan_ip(raw_target)
-        records = self.ddos.ip_records() if self.ddos is not None else []
-        if not target or target not in {ipscan.ip_target(item.address) for item in records}:
-            await self.render(chat_id, msg_id, dscreens.ddos_ips_screen(self.view(error=t("IPSCAN_ERR_BAD"))))
-            return
-        repeat = f"dbg:dd:ipscan:{self.ddos_page}:{target}"
-        await self.bot.run_callback_ipscan(
-            None,
-            chat_id,
-            msg_id,
-            target,
-            back=f"dbg:dd:ips:{self.ddos_page}",
-            retry=repeat,
-        )
-
     async def ddos_action(self, chat_id: int, msg_id: int, action: str) -> None:
-        t = self.tr()
-        self.ddos_busy = False
-        key = (chat_id, msg_id)
-        if action != "adopt_policy" and not action.startswith("adopt_do:"):
-            self.ddos_adopt_confirm.pop(key, None)
-        if action != "wal_recover" and not action.startswith("wal_do:"):
-            self.ddos_wal_confirm.pop(key, None)
-        if action != "reconcile" and not action.startswith("reconcile_do:"):
-            self.ddos_reconcile_confirm.pop(key, None)
-        if action == "adopt_policy":
-            self.ddos_adopt_confirm.pop(key, None)
-            await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-            try:
-                client = guard.GuardClient(self.bot.control)
-                current = await guard.ddos_call(client, getattr(self.bot.state, "ssh", None), ["status"], 60)
-                digest = current.policy_sha256
-                if not current.installed or current.transaction_state != "none" or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
-                    raise ValueError(t("DDOS_ADOPT_UNAVAILABLE"))
-                local = antiddos.Policy.from_dict(self.bot.state.ddos)
-                if not antiddos.firewall_policy_differs(local, current.policy):
-                    raise ValueError(t("DDOS_ADOPT_UNAVAILABLE"))
-                local_sha = hashlib.sha256(json.dumps(local.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-                now = time.monotonic()
-                for pending, item in list(self.ddos_adopt_confirm.items()):
-                    if pending[0] == chat_id or item[3] < now:
-                        self.ddos_adopt_confirm.pop(pending, None)
-                if len(self.ddos_adopt_confirm) >= 64:
-                    oldest = min(self.ddos_adopt_confirm, key=lambda item: self.ddos_adopt_confirm[item][3])
-                    self.ddos_adopt_confirm.pop(oldest, None)
-                token = secrets.token_hex(8)
-                self.ddos_adopt_confirm[key] = (token, digest, local_sha, now + 120.0)
-                self.ddos = current
-                self.error = ""
-                await self.render(chat_id, msg_id, dscreens.ddos_adopt_screen(self.view(), current, token))
-            except Exception as exc:
-                self.error = str(getattr(exc, "message", exc))[:160]
-                await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view()))
-            return
-        if action.startswith("adopt_do:"):
-            confirm = self.ddos_adopt_confirm.pop(key, None)
-            token = action.split(":", 1)[1]
-            if not confirm or not secrets.compare_digest(token, confirm[0]) or time.monotonic() > confirm[3]:
-                await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view(error=t("DDOS_RECONCILE_STALE"))))
-                return
-            await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-            try:
-                client = guard.GuardClient(self.bot.control)
-                current = await guard.ddos_call(client, getattr(self.bot.state, "ssh", None), ["status"], 60)
-                local = antiddos.Policy.from_dict(self.bot.state.ddos)
-                local_sha = hashlib.sha256(json.dumps(local.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-                if not current.installed or current.transaction_state != "none" or current.policy_sha256 != confirm[1] or local_sha != confirm[2]:
-                    raise ValueError(t("DDOS_RECONCILE_STALE"))
-                merged = current.policy.to_dict()
-                merged["custom_sources"] = local.custom_sources
-                merged["disabled_sources"] = local.disabled_sources
-                previous = self.bot.state.ddos
-                self.bot.state.ddos = antiddos.Policy.from_dict(merged).to_dict()
-                try:
-                    self.bot.save()
-                except Exception:
-                    self.bot.state.ddos = previous
-                    raise
-                self.ddos = current
-                if hasattr(self.bot, "ddos_state"):
-                    self.bot.ddos_state = current
-                self.error = ""
-                self.note("dd", "adopt_policy", "ok")
-                await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view(notice=t("DDOS_ADOPT_DONE"))))
-            except Exception as exc:
-                self.error = str(getattr(exc, "message", exc))[:160]
-                self.note("dd", "adopt_policy", "fail")
-                await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view()))
-            return
-        if action == "wal_recover":
-            self.ddos_wal_confirm.pop(key, None)
-            await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-            try:
-                client = guard.GuardClient(self.bot.control)
-                current = await guard.ddos_call(client, getattr(self.bot.state, "ssh", None), ["status"], 60)
-                digest = current.transaction_digest
-                if current.transaction_state not in ("automatic", "manual") or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
-                    raise ValueError(t("DDOS_WAL_UNAVAILABLE"))
-                now = time.monotonic()
-                for pending, item in list(self.ddos_wal_confirm.items()):
-                    if pending[0] == chat_id or item[2] < now:
-                        self.ddos_wal_confirm.pop(pending, None)
-                if len(self.ddos_wal_confirm) >= 64:
-                    oldest = min(self.ddos_wal_confirm, key=lambda item: self.ddos_wal_confirm[item][2])
-                    self.ddos_wal_confirm.pop(oldest, None)
-                token = secrets.token_hex(8)
-                self.ddos_wal_confirm[key] = (token, digest, now + 120.0)
-                self.ddos = current
-                self.error = ""
-                await self.render(chat_id, msg_id, dscreens.ddos_wal_screen(self.view(), current, token))
-            except Exception as exc:
-                self.error = str(getattr(exc, "message", exc))[:160]
-                await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view()))
-            return
-        if action.startswith("wal_do:"):
-            confirm = self.ddos_wal_confirm.pop(key, None)
-            token = action.split(":", 1)[1]
-            if not confirm or not secrets.compare_digest(token, confirm[0]) or time.monotonic() > confirm[2]:
-                await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view(error=t("DDOS_RECONCILE_STALE"))))
-                return
-            await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-            try:
-                client = guard.GuardClient(self.bot.control)
-                await client._call(getattr(self.bot.state, "ssh", None), guard.DDOS_SCRIPT, "ddos script", ["recover-policy", "--expected_sha=" + confirm[1]], 180)
-                self.error = ""
-                await self.ddos_refresh(probe=False)
-                if self.ddos is None or self.error:
-                    raise ValueError(t("DDOS_WAL_STATUS_FAILED"))
-                if hasattr(self.bot, "ddos_state"):
-                    self.bot.ddos_state = self.ddos
-                self.note("dd", "wal_recover", "ok")
-                await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view(notice=t("DDOS_WAL_DONE"))))
-            except Exception as exc:
-                self.error = str(getattr(exc, "message", exc))[:160]
-                self.note("dd", "wal_recover", "fail")
-                await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view()))
-            return
-        if action == "reconcile":
-            self.ddos_reconcile_confirm.pop(key, None)
-            await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-            try:
-                client = guard.GuardClient(self.bot.control)
-                current = await guard.ddos_call(client, getattr(self.bot.state, "ssh", None), ["status"], 60)
-                fingerprint = current.reconcile_fingerprint
-                if len(fingerprint) != 64 or any(char not in "0123456789abcdef" for char in fingerprint):
-                    raise ValueError(t("DDOS_RECONCILE_UNAVAILABLE"))
-                now = time.monotonic()
-                for pending, item in list(self.ddos_reconcile_confirm.items()):
-                    if pending[0] == chat_id or item[2] < now:
-                        self.ddos_reconcile_confirm.pop(pending, None)
-                if len(self.ddos_reconcile_confirm) >= 64:
-                    oldest = min(self.ddos_reconcile_confirm, key=lambda item: self.ddos_reconcile_confirm[item][2])
-                    self.ddos_reconcile_confirm.pop(oldest, None)
-                token = secrets.token_hex(8)
-                self.ddos_reconcile_confirm[key] = (token, fingerprint, now + 120.0)
-                self.ddos = current
-                self.error = ""
-                await self.render(chat_id, msg_id, dscreens.ddos_reconcile_screen(self.view(), current, token))
-            except Exception as exc:
-                self.error = str(getattr(exc, "message", exc))[:160]
-                await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view()))
-            return
-        if action.startswith("reconcile_do:"):
-            confirm = self.ddos_reconcile_confirm.pop(key, None)
-            token = action.split(":", 1)[1]
-            if not confirm or not secrets.compare_digest(token, confirm[0]) or time.monotonic() > confirm[2]:
-                await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view(error=t("DDOS_RECONCILE_STALE"))))
-                return
-            await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-            try:
-                client = guard.GuardClient(self.bot.control)
-                self.ddos = await guard.ddos_call(client, getattr(self.bot.state, "ssh", None), ["reconcile", "--expected_sha=" + confirm[1]], 180)
-                if hasattr(self.bot, "ddos_state"):
-                    self.bot.ddos_state = self.ddos
-                self.error = ""
-                self.note("dd", "reconcile", "ok")
-                await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view(notice=t("DDOS_RECONCILE_DONE"))))
-            except Exception as exc:
-                self.error = str(getattr(exc, "message", exc))[:160]
-                self.note("dd", "reconcile", "fail")
-                await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view()))
-            return
-        if action in ("", "open", "refresh"):
-            self.ddos_in_ips = False
-            await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-            await self.ddos_refresh(probe=action == "open")
-            await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view()))
-            return
-        if action in ("schedule", "sched12", "sched6", "schedoff"):
-            client = guard.GuardClient(self.bot.control)
-            cfg = getattr(self.bot.state, "ssh", None)
-            await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-            try:
-                argv = ["schedule-status"] if action == "schedule" else ["schedule-set", "--mode=" + ("off" if action == "schedoff" else ("calendar" if action == "sched6" else "hours")), "--value=" + ("06:00" if action == "sched6" else "12")]
-                response = await client._call(cfg, guard.DDOS_SCRIPT, "ddos script", argv, 60)
-                schedule = response.data
-                for current in (self.ddos, getattr(self.bot, "ddos_state", None)):
-                    if current is not None:
-                        current.timer_active = bool(schedule.get("active"))
-                        current.timer_configured = bool(schedule.get("configured"))
-                        current.timer_mode = str(schedule.get("mode", ""))
-            except Exception as exc:
-                self.error = str(getattr(exc, "message", exc))[:160]
-                schedule = {}
-            await self.render(chat_id, msg_id, dscreens.ddos_schedule_screen(self.view(), schedule))
-            return
-        if action == "exceptions":
-            await self.render(chat_id, msg_id, dscreens.ddos_exceptions_screen(self.view(), antiddos.Policy.from_dict(self.bot.state.ddos)))
-            return
-        if action == "src" or action.startswith("src:"):
-            policy = antiddos.Policy.from_dict(self.bot.state.ddos)
-            parts = action.split(":")
-            page = 0
-            if len(parts) == 3 and parts[1] == "p":
-                try:
-                    page = max(0, int(parts[2]))
-                except ValueError:
-                    page = 0
-            elif len(parts) == 3 and parts[1] in ("t", "d"):
-                entries = [url for _, url in antiddos.RKN_SOURCES] + policy.custom_sources
-                matches = [url for url in entries if hashlib.sha256(url.encode("utf-8")).hexdigest()[:12] == parts[2]]
-                if len(matches) != 1:
-                    self.error = t("DDOS_SOURCE_STALE")
-                else:
-                    url = matches[0]
-                    if parts[1] == "d":
-                        if url not in policy.custom_sources:
-                            self.error = t("DDOS_SOURCE_STALE")
-                        elif url not in policy.disabled_sources and len([item for item in entries if item not in policy.disabled_sources]) <= 1:
-                            self.error = t("DDOS_SOURCE_LAST")
-                        else:
-                            policy.custom_sources.remove(url)
-                            policy.disabled_sources = [item for item in policy.disabled_sources if item != url]
-                    elif url in policy.disabled_sources:
-                        policy.disabled_sources.remove(url)
-                    elif len([item for item in entries if item not in policy.disabled_sources]) <= 1:
-                        self.error = t("DDOS_SOURCE_LAST")
-                    else:
-                        policy.disabled_sources.append(url)
-                    if not self.error:
-                        self.bot.state.ddos = policy.to_dict()
-                        if hasattr(self.bot, "save"):
-                            self.bot.save()
-                        if self.ddos is not None and self.ddos.installed and policy.enabled and policy.rkn_enabled:
-                            await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-                            try:
-                                await self.auto_sync_rkn()
-                                if self.rkn_sync_errors:
-                                    self.error = t("DDOS_RKN_PARTIAL", errors=len(self.rkn_sync_errors))
-                            except Exception as exc:
-                                self.error = str(getattr(exc, "message", exc))[:160]
-            await self.render(chat_id, msg_id, dscreens.ddos_sources_screen(self.view(), policy, page, self.rkn_source_cache()))
-            return
-        if action == "log_toggle":
-            policy = antiddos.Policy.from_dict(self.bot.state.ddos)
-            policy.rkn_logging = not policy.rkn_logging
-            try:
-                if self.ddos is not None and self.ddos.installed:
-                    client = guard.GuardClient(self.bot.control)
-                    self.ddos = await guard.ddos_call(client, getattr(self.bot.state, "ssh", None), guard.ddos_argv("install", policy), 300)
-                    if hasattr(self.bot, "ddos_state"):
-                        self.bot.ddos_state = self.ddos
-                self.bot.state.ddos = policy.to_dict()
-                if hasattr(self.bot, "save"):
-                    self.bot.save()
-            except Exception as exc:
-                self.error = str(getattr(exc, "message", exc))[:160]
-            action = "logs:v4"
-        if action in ("upstream", "upstream_confirm", "upstream_install"):
-            if action == "upstream_confirm":
-                await self.render(chat_id, msg_id, dscreens.ddos_upstream_screen(self.view(), {}, confirm=True))
-                return
-            await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-            try:
-                client = guard.GuardClient(self.bot.control)
-                response = await client._call(getattr(self.bot.state, "ssh", None), guard.RKN_UPSTREAM_SCRIPT, "upstream rkn-guard script", ["install" if action == "upstream_install" else "status"], 240 if action == "upstream_install" else 30)
-                data = response.data
-                if action == "upstream_install":
-                    self.note("dd", "upstream_install", "ok")
-            except Exception as exc:
-                self.error = str(getattr(exc, "message", exc))[:160]
-                data = {}
-                self.note("dd", "upstream", "fail")
-            await self.render(chat_id, msg_id, dscreens.ddos_upstream_screen(self.view(), data))
-            return
-        if action == "fwdiag":
-            await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-            try:
-                client = guard.GuardClient(self.bot.control)
-                response = await client._call(getattr(self.bot.state, "ssh", None), guard.DDOS_SCRIPT, "ddos script", ["firewall-diagnose"], 45)
-                data = response.data
-            except Exception as exc:
-                self.error = str(getattr(exc, "message", exc))[:160]
-                data = {}
-            await self.render(chat_id, msg_id, dscreens.ddos_firewall_diag_screen(self.view(), data))
-            return
-        if action == "stats_reset":
-            await self.render(chat_id, msg_id, dscreens.ddos_stats_reset_screen(self.view()))
-            return
-        if action == "stats_reset_confirm":
-            await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-            try:
-                client = guard.GuardClient(self.bot.control)
-                await client._call(getattr(self.bot.state, "ssh", None), guard.DDOS_SCRIPT, "ddos script", ["stats-reset"], 30)
-                self.note("dd", "stats_reset", "ok")
-            except Exception as exc:
-                self.error = str(getattr(exc, "message", exc))[:160]
-            action = "logs:top"
-        live_kinds = ("service", "update", "v4", "v6", "top")
-        start_live = action.startswith("live:") and action.split(":", 1)[1] in live_kinds and bool(msg_id)
-        stop_live = action.startswith("live_stop:") and action.split(":", 1)[1] in live_kinds
-        if action == "logs" or action in tuple("logs:" + item for item in live_kinds) or start_live or stop_live:
-            kind = action.split(":", 1)[1] if ":" in action else "v4"
-            await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-            shell = getattr(self.bot.control, "shell", None)
-            streaming = bool(start_live and kind in ("v4", "v6") and isinstance(shell, rkn_live.LocalShell) and not shell.escalated)
-            cursor = ""
-            started_at = 0
-            try:
-                client = guard.GuardClient(self.bot.control)
-                response = await client._call(getattr(self.bot.state, "ssh", None), guard.DDOS_SCRIPT, "ddos script", ["logs-live-snapshot" if streaming else "logs", "--kind=" + kind], 30)
-                text = str(response.data.get("text", ""))
-                cursor = str(response.data.get("cursor", ""))
-                started_at = int(response.data.get("started_at", 0) or 0)
-            except Exception as exc:
-                self.error = str(getattr(exc, "message", exc))[:160]
-                text = ""
-            logging_enabled = antiddos.Policy.from_dict(self.bot.state.ddos).rkn_logging
-            active = start_live and not self.error
-            await self.render(chat_id, msg_id, dscreens.ddos_logs_screen(self.view(), text, kind, logging_enabled, live=active, stream=streaming and active))
-            if active:
-                for live_chat, live_message in list(self.rkn_live_tasks):
-                    if live_chat == chat_id:
-                        self.stop_rkn_live(live_chat, live_message)
-                worker = self.rkn_live_stream(chat_id, msg_id, kind, text, cursor, started_at) if streaming else self.rkn_live(chat_id, msg_id, kind, text)
-                self.rkn_live_tasks[(chat_id, msg_id)] = asyncio.create_task(worker)
-            return
-        if action.startswith("ipscan:"):
-            parts = action.split(":", 2)
-            await self._scan_ddos_ip(
-                chat_id,
-                msg_id,
-                parts[1] if len(parts) > 1 else "0",
-                parts[2] if len(parts) > 2 else "",
-            )
-            return
-        if action == "ips" or action.startswith("ips:"):
-            self.ddos_in_ips = True
-            page_part = action.split(":", 1)[1] if ":" in action else "0"
-            try:
-                self.ddos_page = max(0, int(page_part))
-            except ValueError:
-                self.ddos_page = 0
-            await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-            await self.ddos_refresh(probe=False)
-            await self.render(chat_id, msg_id, dscreens.ddos_ips_screen(self.view()))
-            return
-        if action.startswith("ub:") or action.startswith("rb:"):
-            parts = action.split(":", 2)
-            mode = parts[0]
-            page_part = parts[1] if len(parts) > 1 else "0"
-            token_part = parts[2] if len(parts) > 2 else ""
-            await self._toggle_ddos_ip(chat_id, msg_id, mode, page_part, token_part)
-            return
-        if action == "ntf":
-            new_val = not self.notify.settings.on(notify.KIND_DDOS)
-            self.notify.settings.enabled[notify.KIND_DDOS] = new_val
-            self.notify.settings.enabled[notify.KIND_PORTSCAN] = new_val
-            if new_val:
-                self.notify.settings.mute_until = 0.0
-            self.save_notify()
-            self.note("dd", "ntf", "on" if new_val else "off")
-            toast = t("DDOS_BTN_NTF_ON") if new_val else t("DDOS_BTN_NTF_OFF")
-            await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view(notice=toast)))
-            return
-        if action not in ("install", "remove", "probe", "rkn", "rkn_sync"):
-            await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view(error=t("HOME_NOTICE_UNKNOWN"))))
-            return
-        if action == "probe":
-            if not self.cooled("dd:probe", DDOS_COOLDOWN):
-                await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view(notice=t("DBG_LIMIT"))))
-                return
-            await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-            await self.ddos_refresh(probe=True)
-            self.note("dd", "probe", "ok")
-            await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view()))
-            return
-        if action != "rkn" and not self.cooled("dd:" + action, DDOS_COOLDOWN):
-            await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view(notice=t("DBG_LIMIT"))))
-            return
-        if action == "rkn":
-            policy = antiddos.Policy.from_dict(self.bot.state.ddos)
-            policy.rkn_enabled = not policy.rkn_enabled
-            if self.ddos is not None and self.ddos.installed:
-                await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-                client = guard.GuardClient(self.bot.control)
-                cfg = getattr(self.bot.state, "ssh", None)
-                try:
-                    self.ddos = await guard.ddos_call(client, cfg, guard.ddos_argv("install", policy), 300)
-                    if hasattr(self.bot, "ddos_state"):
-                        self.bot.ddos_state = self.ddos
-                except Exception as exc:
-                    self.error = str(getattr(exc, "message", exc))[:160]
-                    self.note("dd", "rkn", "fail")
-                    await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view()))
-                    return
-            self.bot.state.ddos = policy.to_dict()
-            if hasattr(self.bot, "save"):
-                self.bot.save()
-            self.error = ""
-            self.note("dd", "rkn", "on" if policy.rkn_enabled else "off")
-            label = t("DDOS_BTN_RKN_ON") if policy.rkn_enabled else t("DDOS_BTN_RKN_OFF")
-            await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view(notice=label)))
-            return
-        if action == "rkn_sync":
-            await self.render(chat_id, msg_id, dscreens.busy(self.view(), t("DDOS_RKN_SYNCING")))
-            try:
-                v4_len, v6_len, ok_sources = await self.auto_sync_rkn()
-            except Exception as exc:
-                self.error = str(getattr(exc, "message", exc))[:160]
-                self.note("dd", "rkn_sync", "fail")
-                await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view()))
-                return
-            self.error = ""
-            msg = t("DDOS_RKN_SYNCED", v4=v4_len, v6=v6_len, sources=ok_sources)
-            if self.rkn_sync_errors:
-                msg += "\n" + t("DDOS_RKN_PARTIAL", errors=len(self.rkn_sync_errors))
-            await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view(notice=msg)))
-            return
-        await self.render(chat_id, msg_id, dscreens.busy(self.view()))
-        client = guard.GuardClient(self.bot.control)
-        cfg = getattr(self.bot.state, "ssh", None)
-        policy = antiddos.Policy.from_dict(self.bot.state.ddos)
-        if action == "install":
-            policy.enabled = True
-        try:
-            argv = guard.ddos_argv(action, policy) if action == "install" else guard.ddos_argv(action)
-            await guard.ddos_call(client, cfg, argv, 300)
-            if action in ("install", "remove"):
-                policy.enabled = action == "install"
-                self.bot.state.ddos = policy.to_dict()
-                if hasattr(self.bot, "save"):
-                    self.bot.save()
-        except Exception as exc:
-            message = str(getattr(exc, "message", exc))
-            self.ddos_busy = "busy" in message or getattr(exc, "code", "") == "port_busy"
-            self.note("dd", action, "fail")
-            self.error = message[:160]
-            await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view()))
-            return
-        self.error = ""
-        self.note("dd", action, "ok")
-        await self.ddos_refresh(probe=True)
-        await self.render(chat_id, msg_id, dscreens.ddos_screen(self.view(notice=t("DDOS_TITLE"))))
+        await self._ddos_action(chat_id, msg_id, action, DDOS_COOLDOWN)
 
     async def scripts_action(self, chat_id: int, msg_id: int, stage: str) -> None:
         if stage == "fetch":
@@ -1285,8 +630,7 @@ class DebugPanel:
         await self.render(chat_id, msg_id, dscreens.scripts_screen(self.view(notice=t("SCR_FETCHED") if not failed else "", error=failed)))
 
     def keep_ports(self) -> list[int]:
-        extra = [int(getattr(getattr(self.bot.state, "panel", None), "port", 0) or 0)]
-        return portguard.protected_ports(self.bot.state, extra)
+        return portguard.guard_protected_ports(self.bot.state)
 
     async def ports_action(self, chat_id: int, msg_id: int, stage: str) -> None:
         if stage != "go":
@@ -1337,15 +681,13 @@ class DebugPanel:
                 mode = "off" if text.lower() == "off" else ("hours" if text.isascii() and text.isdigit() else "calendar")
                 client = guard.GuardClient(self.bot.control)
                 try:
+                    self.record_rkn_schedule({})
                     response = await client._call(getattr(self.bot.state, "ssh", None), guard.DDOS_SCRIPT, "ddos script", ["schedule-set", "--mode=" + mode, "--value=" + text], 60)
                     schedule = response.data
-                    for current in (self.ddos, getattr(self.bot, "ddos_state", None)):
-                        if current is not None:
-                            current.timer_active = bool(schedule.get("active"))
-                            current.timer_configured = bool(schedule.get("configured"))
-                            current.timer_mode = str(schedule.get("mode", ""))
+                    self.record_rkn_schedule(schedule)
                     self.error = ""
                 except Exception as exc:
+                    self.record_rkn_schedule({})
                     self.error = str(getattr(exc, "message", exc))[:160]
                     schedule = {}
                 await self.bot.send(chat_id, dscreens.ddos_schedule_screen(self.view(), schedule))

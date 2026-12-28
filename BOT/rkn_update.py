@@ -7,20 +7,44 @@ import sys
 from pathlib import Path
 
 from . import antiddos
+from .store import Store, StoreError
+from .rkn_protected import protected_ips
+from .rkn_transaction import SourceUpdate, policy_matches, verify_status
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = list(argv or ())
+    if args not in ([], ["--scheduled"]):
+        print("invalid RKN update arguments", file=sys.stderr)
+        return 2
+    scheduled = bool(args)
     state_dir = Path(os.environ.get("OBHOD_STATE_DIR", "/var/lib/obhod"))
     if not state_dir.is_absolute() or ".." in state_dir.parts:
         print("invalid state directory", file=sys.stderr)
         return 2
+    store = Store(state_dir / "state.json")
     try:
-        raw = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = store.read_raw()
+    except StoreError:
         print("state unavailable; existing protection left intact", file=sys.stderr)
         return 2
-    if not isinstance(raw, dict):
-        print("invalid state", file=sys.stderr)
+    policy = antiddos.Policy.from_dict(raw.get("ddos"))
+    if not policy.enabled or not policy.rkn_enabled:
+        print("RKN update skipped: disabled")
+        return 0
+    try:
+        with SourceUpdate(state_dir) as transaction:
+            return apply_update(store, transaction, scheduled=scheduled)
+    except (antiddos.DDoSerror, OSError, ValueError, UnicodeError):
+        print("RKN update or cache transaction could not be confirmed; inspect existing protection", file=sys.stderr)
+        return 2
+
+
+def apply_update(store: Store, transaction: SourceUpdate, *, scheduled: bool = False) -> int:
+    try:
+        raw = store.read_raw()
+    except StoreError:
+        print("state unavailable; existing protection left intact", file=sys.stderr)
         return 2
     policy = antiddos.Policy.from_dict(raw.get("ddos"))
     if not policy.enabled or not policy.rkn_enabled:
@@ -33,52 +57,62 @@ def main() -> int:
         if check.returncode != 0 or not isinstance(response, dict) or not response.get("ok"):
             raise ValueError("status unavailable")
         status = antiddos.Status.from_dict(response.get("data"))
-        digest = status.policy_sha256
-        if (not status.installed or status.transaction_state != "none" or status.table_inspection == "unknown" or not status.table or not status.enabled or antiddos.firewall_policy_differs(policy, status.policy) or status.saved_policy_consistency in ("mismatch", "unknown") or status.live_rate_consistency in ("mismatch", "unknown") or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest)):
-            raise ValueError("firewall policy needs review")
-    except (OSError, ValueError, subprocess.SubprocessError):
+        digest = verify_status(status, policy)
+        schedule_token = status.timer_token if scheduled and status.timer_confirmed is True and status.timer_active is True and status.timer_mode in {"hours", "calendar"} else ""
+        if scheduled and (len(schedule_token) != 64 or not status.timer_configured):
+            raise ValueError("scheduled update is not confirmed")
+    except (OSError, ValueError, antiddos.DDoSerror, subprocess.SubprocessError):
         print("firewall policy unavailable or inconsistent; existing protection left intact", file=sys.stderr)
         return 2
-    extra = policy.allow_entries()
-    for parent, key in (("ssh", "host"), ("xray", "sub_address")):
-        data = raw.get(parent)
-        if isinstance(data, dict):
-            extra.append(str(data.get(key, "")))
-    ft = raw.get("freeturn")
-    if isinstance(ft, dict) and isinstance(ft.get("config"), dict):
-        extra.append(str(ft["config"].get("host", "")))
-    extra = antiddos.exempt_entries(extra)
+    protected = protected_ips(raw)
+    extra = antiddos.exempt_entries([*protected, *policy.allow_entries()])
+    v4, v6, count, errors = transaction.fetch(policy, extra)
+    for item in errors:
+        print(item[:160], file=sys.stderr)
     try:
-        v4, v6, count, errors = antiddos.fetch_rkn_subnets(custom_sources=policy.custom_sources, disabled_sources=policy.disabled_sources, extra_protected=extra, cache_path=state_dir / "rkn_sources_cache.json")
-    except (antiddos.DDoSerror, OSError, ValueError):
-        print("source configuration or cache failed; existing protection left intact", file=sys.stderr)
+        transaction.validate(policy, extra, v4, v6, count, errors)
+    except antiddos.DDoSerror:
+        print("incomplete source candidate; existing protection left intact", file=sys.stderr)
         return 2
+    if scheduled:
+        try:
+            check = subprocess.run([sys.executable, str(source), "status"], capture_output=True, timeout=60, check=False)
+            response = json.loads(check.stdout.decode("utf-8"))
+            if check.returncode != 0 or not isinstance(response, dict) or not response.get("ok"):
+                raise ValueError("status unavailable")
+            observed = antiddos.Status.from_dict(response.get("data"))
+            verify_status(observed, policy, digest)
+            if not observed.timer_confirmed or not observed.timer_active or observed.timer_token != schedule_token:
+                raise ValueError("schedule changed")
+        except (OSError, ValueError, antiddos.DDoSerror, subprocess.SubprocessError):
+            print("RKN schedule changed or unavailable; update cancelled", file=sys.stderr)
+            return 2
     try:
-        latest = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
-        current = antiddos.Policy.from_dict(latest.get("ddos") if isinstance(latest, dict) else {})
-    except (OSError, ValueError):
+        latest = store.read_raw()
+        current = antiddos.Policy.from_dict(latest.get("ddos"))
+    except StoreError:
         print("state changed or unavailable; update cancelled", file=sys.stderr)
         return 2
-    if antiddos.firewall_policy_differs(current, policy) or (current.custom_sources, current.disabled_sources) != (policy.custom_sources, policy.disabled_sources):
-        print("policy changed during update; update cancelled", file=sys.stderr)
+    if not policy_matches(current, policy) or protected_ips(latest) != protected:
+        print("policy or protected endpoints changed during update; update cancelled", file=sys.stderr)
         return 2
+    transaction.prepare()
     args = [sys.executable, str(source), "rkn-sync", "--rkn_zhex=-", "--expected_policy_sha=" + digest]
-    if any("(no cache)" in item or "(cached)" not in item for item in errors):
-        args.append("--preserve_existing=1")
+    if schedule_token:
+        args.append("--expected_schedule=" + schedule_token)
     try:
         result = subprocess.run(args, input=antiddos.encode_rkn_zhex(v4, v6).encode("ascii"), capture_output=True, timeout=240, check=False)
         response = json.loads(result.stdout.decode("utf-8"))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        print("agent invocation failed; inspect service journal", file=sys.stderr)
+        if result.returncode != 0 or not isinstance(response, dict) or not response.get("ok"):
+            raise ValueError("agent update failed")
+        verify_status(antiddos.Status.from_dict(response.get("data")), policy, digest, (len(v4), len(v6)))
+    except (OSError, ValueError, antiddos.DDoSerror, subprocess.SubprocessError):
+        print("agent update could not be confirmed; source cache retained", file=sys.stderr)
         return 2
-    if result.returncode != 0 or not isinstance(response, dict) or not response.get("ok"):
-        print("agent did not apply the update", file=sys.stderr)
-        return 2
-    print("source updates: %d; failures: %d; IPv4: %d; IPv6: %d" % (count, len(errors), len(v4), len(v6)))
-    for item in errors:
-        print(item[:160], file=sys.stderr)
-    return 2 if errors else 0
+    transaction.commit()
+    print("source updates: %d; IPv4: %d; IPv6: %d" % (count, len(v4), len(v6)))
+    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

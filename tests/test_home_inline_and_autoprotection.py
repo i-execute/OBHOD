@@ -73,16 +73,15 @@ def test_no_triple_dots_in_russian_strings() -> None:
 
 
 
-def test_inline_sends_pure_notepad_emoji_and_deletes_message(tmp_path: Path) -> None:
+def test_subscription_inline_sends_opaque_notepad_marker_and_deletes_message(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     bot.state.language = "ru"
     token = inline.token_for("xr_sub_port", "-")
     cards = inline.results_for("%s 8443" % token, src="mt", current=bot.input_values(), lang="ru")
     assert len(cards) == 1
     sent_text = cards[0]["send_message"]["message"]
-    assert sent_text == inline.MARKER
-    assert len(sent_text) == 1
-    assert inline.SEPARATOR not in sent_text
+    assert inline.proxy_marker_id(sent_text) == cards[0]["id"]
+    assert "8443" not in sent_text
 
     chosen_evt = FakeEvent(
         update_type="updateBotInlineSend",
@@ -99,21 +98,22 @@ def test_inline_sends_pure_notepad_emoji_and_deletes_message(tmp_path: Path) -> 
     run(bot.on_chosen(chosen_evt))
     assert bot.state.xray.sub_port == 8443
 
-    marker_evt = FakeEvent(text=inline.MARKER, msg_id=77, chat_id=1, from_id=7)
+    marker_evt = FakeEvent(text=sent_text, msg_id=77, chat_id=7, from_id=7)
     run(bot.on_message(marker_evt))
-    assert (1, 77) in bot.app.deleted
+    assert (7, 77) in bot.app.deleted
 
 
-def test_inline_pure_marker_fallback_without_chosen_feedback(tmp_path: Path) -> None:
+def test_subscription_inline_opaque_marker_fallback_without_chosen_feedback(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     bot.state.language = "ru"
     token = inline.token_for("xr_sub_port", "-")
     cards = inline.results_for("%s 9443" % token, src="bot", current=bot.input_values(), lang="ru")
-    assert cards[0]["input_message_content"]["message_text"] == inline.MARKER
+    marker = cards[0]["input_message_content"]["message_text"]
+    assert inline.proxy_marker_id(marker) == cards[0]["id"]
 
-    marker_evt = FakeEvent(text=inline.MARKER, msg_id=88, chat_id=1, from_id=7)
+    marker_evt = FakeEvent(text=marker, msg_id=88, chat_id=7, from_id=7)
     run(bot.on_message(marker_evt))
-    assert (1, 88) in bot.app.deleted
+    assert (7, 88) in bot.app.deleted
     assert bot.state.xray.sub_port == 9443
 
 

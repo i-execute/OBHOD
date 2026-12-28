@@ -213,8 +213,9 @@ def test_every_field_has_a_handler() -> None:
     from pathlib import Path
 
     root = Path(__file__).resolve().parent.parent / "BOT"
-    xray_src = (root / "panel.py").read_text(encoding="utf-8")
-    ft_src = (root / "ftpanel.py").read_text(encoding="utf-8")
+    network_src = (root / "network_input.py").read_text(encoding="utf-8")
+    xray_src = (root / "panel.py").read_text(encoding="utf-8") + network_src
+    ft_src = (root / "ftpanel.py").read_text(encoding="utf-8") + network_src
     app_src = (root / "app.py").read_text(encoding="utf-8")
     debug_src = (root / "dbg.py").read_text(encoding="utf-8")
     for ident in FIELDS:

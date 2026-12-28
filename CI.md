@@ -27,14 +27,14 @@ For a private repository, budget the three workflows above at roughly twenty run
 
 `tools/obhod_watchdog.py` has two layers.
 
-* `policy` is a set of assertions over the source, thirteen of them, each tied to a decision that must not be lost: no
+* `policy` is a set of assertions over the source, each tied to a decision that must not be lost: no
   `shell=True`, `eval`, `exec` or `os.system`, no iptables default policy change and no flush of `INPUT`, constant time
   subscription comparison, the owner gate and `is_personal` and `cache_time=0` in `BOT/app.py`, the hmac token and the
   random secret in `BOT/inline.py`, `clean_public_key` and `O_NOFOLLOW` in the ssh agent, the release host allowlist,
   pins and token-free API lookup, the three rate limits, no credential field and protected state mode, the subscription
-  segment length and `secrets.choice`, and audit-log secret/symlink protections.
+  segment length and `secrets.choice`, and audit-log secret/symlink protections. Native Telethon inline results must remain private and uncached, and session storage must remain private. The source scan includes nested modules.
   A policy line cannot be silenced by re-sealing, the assertion itself fails.
-* `verify` compares a sha256 of twenty-two protected files against `tools/obhod_protection.baseline.json`. It catches an
+* `verify` compares a SHA-256 of every protected file against `tools/obhod_protection.baseline.json`. It catches an
   edit that slipped past review even when the edit looks harmless.
 
 Re-sealing is a deliberate act:

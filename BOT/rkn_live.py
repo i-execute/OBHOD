@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import re
 import signal
 import shutil
 import time
+import unicodedata
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -16,11 +18,22 @@ CURSOR = re.compile(r"[A-Za-z0-9;=]{1,1024}")
 
 
 def event_line(event: Any, kind: str) -> str:
-    if not isinstance(event, dict):
+    if kind not in ("v4", "v6") or not isinstance(event, dict) or event.get("_TRANSPORT") != "kernel":
         return ""
     message = event.get("MESSAGE", "")
-    if not isinstance(message, str) or "OBHOD-RKN-%s:" % kind not in message:
+    prefix = "OBHOD-RKN-%s:" % kind
+    if not isinstance(message, str) or not message.startswith(prefix) or len(message) > 16000:
         return ""
+    sources = re.findall(r"(?:^|\s)SRC=([^\s]+)", message)
+    if len(sources) != 1 or "%" in sources[0]:
+        return ""
+    try:
+        address = ipaddress.ip_address(sources[0])
+    except ValueError:
+        return ""
+    if address.version != int(kind[-1]) or address.is_unspecified or address.is_multicast:
+        return ""
+    message = "".join(" " if char.isspace() else char for char in message if not unicodedata.category(char).startswith("C"))
     try:
         stamp = int(event.get("__REALTIME_TIMESTAMP", "0")) / 1000000
         date = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(stamp)) if stamp > 0 else ""

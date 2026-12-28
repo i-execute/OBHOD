@@ -29,15 +29,15 @@ XRAY_RELEASES = {
         "version": "v26.10.31",
     },
     "recommended": {
-        "version": "v26.11.9",
+        "version": "v26.12.22",
         "sha256": {
-            "64": "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
-            "arm64-v8a": "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be",
-            "arm32-v7a": "19c51e08a6562705fb1cb032a84fd87df21d7e27b194f035be7e754dbe3a97b3",
-            "arm32-v6": "955be2b84854ba566b2afc6c20186967e5a0ce7b2078e0f4e9a99e3aac662f38",
-            "32": "225343a01db48e23c1d3091e7fa45971b0d12c20943927846a4a87da374e384d",
-            "s390x": "5657912fbd7429d8a0202dccd8815a297fe49d009216a5359af238ebb6f0db4c",
-            "riscv64": "296884b8601ee95dba31e6664c6121d80e33697382a1f564f05b028e61601a84",
+            "64": "70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e",
+            "arm64-v8a": "8285bb6947cd549abdee391ec022860bdf1230a410b4fc57bd2ecbedbe9c4bd6",
+            "arm32-v7a": "e3cc6a228c80c19083cb5a4499d84c060bfa27f8273af22ef88a74ca0aa3cfe6",
+            "arm32-v6": "9fcaa38616a6fa695bccca2d915039ff7e9d900c9c9be6cb26fa9bed990e55ef",
+            "32": "7278989980b02dabd7935bfa43de8a970b5f3cd5695df80b69dbf20953bdb774",
+            "s390x": "8f9bcce0c3a49109c66043328b7658ddbd9c82db8f7efde489145e7601f2b7a8",
+            "riscv64": "76ad57b5226476d5fd03f93fdd0dc48d7cf789e8bbb856f7030074e601b845ff",
         },
     },
 }

@@ -49,8 +49,6 @@ class FakeApp:
         self.sent_rich: list[dict[str, Any]] = []
         self.edited_rich: list[dict[str, Any]] = []
         self.inline_edits: list[dict[str, Any]] = []
-        self.mt_calls: list[tuple[str, dict[str, Any]]] = []
-        self.bot_calls: list[tuple[str, dict[str, Any]]] = []
 
     async def delete_msg(self, chat_id: int, msg_ids: int | list[int], **kw: Any) -> None:
         items = msg_ids if isinstance(msg_ids, list) else [msg_ids]
@@ -70,19 +68,18 @@ class FakeApp:
     async def edit_rich(self, chat_id: int, msg_id: int, rich: Any, **kw: Any) -> None:
         self.edited_rich.append({"chat_id": int(chat_id), "msg_id": int(msg_id), "rich": rich, **kw})
 
-    async def mt_req(self, method: str, **kw: Any) -> dict[str, Any]:
-        self.mt_calls.append((method, dict(kw)))
-        return {"ok": True}
+    async def edit_inline_rich(self, inline_id: Any, rich: Any, *, reply_markup: Any = None) -> bool:
+        from BOT.telegram import inline_id as native_id
 
-    async def bot_req(self, method: str, **kw: Any) -> dict[str, Any]:
-        self.bot_calls.append((method, dict(kw)))
-        return {"ok": True}
+        self.inline_edits.append({"id": native_id(inline_id), "rich": rich, "reply_markup": reply_markup})
+        return True
 
 
 class FakeControl:
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
         self.traffic: dict[str, int] = {}
+        self.test_config_valid = True
         self.core = {
             "installed": True,
             "version": "26.10.29",
@@ -120,6 +117,11 @@ class FakeControl:
     async def apply(self, cfg: Any, config: str, version: str = "", restart: bool = True) -> Any:
         self.calls.append(["apply", config])
         return self._state()
+
+    async def test_config(self, cfg: Any, config: str) -> tuple[bool, str]:
+        self.calls.append(["test-config", config])
+        output = "unit-test-secret rejected" if not self.test_config_valid else "Configuration OK"
+        return self.test_config_valid, output
 
     async def inbound_apply(self, cfg: Any, inbound_id: int, config: str, remark: str = "", version: str = "") -> Any:
         self.calls.append(["inbound-apply", str(inbound_id), config])
@@ -407,6 +409,7 @@ class FakeFtControl:
         from BOT.freeturn import FtState
 
         self.calls.append(["probe"])
+        self.listener_scope = ("active",56123)
         return FtState.from_dict(
             {
                 "installed": True,
@@ -433,6 +436,7 @@ class FakeFtControl:
         from BOT.freeturn import FtState
 
         self.calls.append(["apply", config.method, str(config.listen_port), obf_key])
+        self.listener_scope = ("active",int(config.listen_port),config.method,config.backend,config.mode) if config.method=="systemd" else ("unknown",0)
         return FtState.from_dict(
             {
                 "installed": True,
@@ -451,6 +455,7 @@ class FakeFtControl:
         from BOT.freeturn import FtResponse
 
         self.calls.append(["stop"])
+        self.listener_scope = ("inactive",0)
         return FtResponse(result="ok", data={"stopped": True})
 
     async def restart(self) -> Any:
@@ -500,6 +505,13 @@ class FakeFtControl:
         self.calls.append(["wg-peers", iface])
         return list(getattr(self, "peers", [])), ["freeturn"]
 
+    async def turn_listener_scope(self) -> tuple[str,int,str,str,str]:
+        self.calls.append(["turn-listener"])
+        scope = getattr(self,"listener_scope",("inactive",0))
+        if len(scope)==5:
+            return scope
+        return (*scope,"systemd","new","udp") if scope[0]=="active" else (*scope,"","","")
+
     async def relay_peers(self, tail: int = 512) -> Any:
         self.calls.append(["relay-peers", str(tail)])
         return list(getattr(self, "relay_addresses", [])), list(getattr(self, "relay_hosts", []))
@@ -508,6 +520,7 @@ class FakeFtControl:
         from BOT.freeturn import FtResponse
 
         self.calls.append(["uninstall", target])
+        self.listener_scope = ("inactive",0)
         return FtResponse(result="ok", data={})
 
 

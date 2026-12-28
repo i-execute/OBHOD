@@ -10,6 +10,7 @@ import pytest
 from BOT import ftscreens, i18n
 from BOT.freeturn import VERSION_CHOICES, FtClient, FtConfig, FtError, encode_link
 from BOT.ftpanel import FtPanel
+from BOT.socks5 import Socks5Config
 from tests.fakes import FakeFtControl, make_bot
 
 
@@ -64,6 +65,41 @@ def test_plan_cycles_fields(tmp_path: Path) -> None:
     assert panel.draft.version in set(VERSION_CHOICES)
     with pytest.raises(Exception):
         panel.cycle("nope")
+
+
+def test_egress_toggle_is_independent_of_backend_and_can_return_to_direct(tmp_path: Path) -> None:
+    _bot, panel, _control = panel_for(tmp_path)
+    panel.draft.backend = "new"
+    panel.draft.egress = "direct"
+    panel.cycle("egress")
+    assert panel.draft.egress == "proxy"
+    assert panel.draft.socks5.enabled is True
+    assert panel.draft.backend == "new"
+    panel.cycle("egress")
+    assert panel.draft.egress == "direct"
+    assert panel.draft.socks5.enabled is False
+    assert panel.draft.backend == "new"
+
+
+def test_proxy_apply_probes_udp_and_warns_without_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bot, panel, control = panel_for(tmp_path)
+    panel.draft.egress = "proxy"
+    panel.draft.socks5 = Socks5Config(True, "socks.example.net", 1080, "relay-user", "relay-secret-never-log")
+    calls: list[tuple[bool, float]] = []
+
+    async def no_udp(config: Socks5Config, udp_associate: bool = False, timeout: float = 0) -> bool:
+        calls.append((udp_associate, timeout))
+        return False
+
+    monkeypatch.setattr("BOT.ftpanel.probe_socks5", no_udp)
+    run(panel.route(1, 0, "ft:apply"))
+    assert calls == [(True, 5.0)]
+    assert [call[0] for call in control.calls if call[0] == "apply"] == ["apply"]
+    assert panel.draft.socks5.udp_supported is False
+    assert panel.draft.egress == "proxy"
+    rendered = str(bot.rendered[-1])
+    assert i18n.t("FT_SOCKS_UDP_BLOCKED", "en") in rendered
+    assert "relay-secret-never-log" not in rendered
 
 
 def test_tcp_switches_the_backend_to_external(tmp_path: Path) -> None:

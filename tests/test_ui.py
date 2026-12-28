@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 
 import pytest
-from goygram.rich import Rich
+from BOT.rich import Rich
 
 from BOT import i18n
 from BOT.ui import (

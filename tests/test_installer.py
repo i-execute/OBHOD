@@ -1,15 +1,14 @@
 from __future__ import annotations
 
-import io
 import os
 import pty
 import re
-import urllib.error
 import urllib.request
 import select
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -19,6 +18,11 @@ ROOT = Path(__file__).resolve().parent.parent
 INSTALLER = ROOT / "Storage" / "obhod_install.sh"
 UNIT = ROOT / "Storage" / "obhod.service"
 HASH = "b" * 32
+
+
+@pytest.fixture(autouse=True)
+def installer_test_interpreter(monkeypatch):
+    monkeypatch.setenv("OBHOD_PYTHON", os.environ.get("OBHOD_PYTHON", sys.executable))
 
 
 def run(args: list[str], env: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -36,50 +40,51 @@ def test_shell_syntax() -> None:
         assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize(
-    ("status", "payload", "warn"),
-    [
-        (404, b'{"error_type":"APP_NOT_FOUND"}', True),
-        (401, b'{"error_type":"INTERNAL_ERROR"}', False),
-    ],
-)
-def test_install_probes_telegram_serverless_status(
-    status: int, payload: bytes, warn: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+@pytest.mark.parametrize("supports_inline", (True, False))
+def test_install_checks_inline_mode_only(supports_inline, monkeypatch, capsys) -> None:
     text = INSTALLER.read_text(encoding="utf-8")
-    start = text.index('OBHOD_PROBE_TOKEN="$tok" "$py" -c \'') + len('OBHOD_PROBE_TOKEN="$tok" "$py" -c \'')
-    end = text.index("\n' || true", start)
+    marker = 'OBHOD_PROBE_TOKEN="$tok" "$py" -c ' + chr(39)
+    start = text.index(marker) + len(marker)
+    end = text.index("\n" + chr(39) + " || true", start)
     source = text[start:end]
     monkeypatch.setenv("OBHOD_PROBE_TOKEN", "123456:TEST")
 
     class Response:
-        status = 200
-
         def __enter__(self):
             return self
 
         def __exit__(self, *_args):
             return False
 
-        def read(self, _size: int = -1) -> bytes:
-            return b'{"ok":true,"result":{"id":123456,"supports_inline_queries":true}}'
+        def read(self, _size=-1):
+            supports = b"true" if supports_inline else b"false"
+            return b'{"ok":true,"result":{"id":123456,"supports_inline_queries":' + supports + b'}}'
 
     calls = []
 
-    def opener(request: urllib.request.Request, timeout: float):
+    def opener(request, timeout):
         calls.append(request.full_url)
-        if request.full_url.startswith("https://api.telegram.org/"):
-            return Response()
-        raise urllib.error.HTTPError(request.full_url, status, "probe", {}, io.BytesIO(payload))
+        if request.full_url != "https://api.telegram.org/bot123456:TEST/getMe":
+            raise AssertionError("unexpected network probe")
+        return Response()
 
     monkeypatch.setattr(urllib.request, "urlopen", opener)
     exec(compile(source, str(INSTALLER), "exec"), {})
+    assert calls == ["https://api.telegram.org/bot123456:TEST/getMe"]
     err = capsys.readouterr().err
-    assert calls == [
-        "https://api.telegram.org/bot123456:TEST/getMe",
-        "https://cloud.telegram.org/app123456/webhook",
-    ]
-    assert ("TELEGRAM SERVERLESS IS NOT ENABLED" in err) is warn
+    assert ("ENABLE INLINE MODE" in err) is not supports_inline
+    assert "SERVERLESS" not in err
+
+
+def test_dev_inline_probe_never_starts_network_helper(tmp_path: Path) -> None:
+    helper = tmp_path / "python-fixture"
+    marker = tmp_path / "called"
+    helper.write_text("#!/bin/sh\ntouch " + shlex.quote(str(marker)) + "\nexit 0\n")
+    helper.chmod(0o700)
+    script = 'installer="$1"; helper="$2"; set --; source "$installer"; DEV=1; PYTHON_BIN="$helper"; check_bot_inline_mode synthetic-token'
+    result = subprocess.run(["bash", "-c", script, "fixture", str(INSTALLER), str(helper)], env={**os.environ, "OBHOD_LIB": "1"}, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists()
 
 
 def test_unit_template_placeholders() -> None:
@@ -89,10 +94,10 @@ def test_unit_template_placeholders() -> None:
     assert "@STATE_DIR@" in body
     assert "Environment=HOME=/root" in body
     assert "ProtectHome=read-only" in body
-    assert "ReadWritePaths=@STATE_DIR@ /var/log /root/.goygram -/etc/fail2ban -/etc/ssh" in body
+    assert "ReadWritePaths=@STATE_DIR@ /var/log -/etc/fail2ban -/etc/ssh" in body
     assert "-/var/lib/xray-manager -/root/.ssh -/home -/opt" in body
     assert "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK" in body
-    assert "mkdir -p -m 700 /root/.goygram /root/.ssh" in INSTALLER.read_text()
+    assert "mkdir -p -m 700 /root/.ssh" in INSTALLER.read_text()
     assert "mkdir -p /etc/fail2ban/filter.d /etc/fail2ban/jail.d /etc/fail2ban/action.d" in INSTALLER.read_text()
     assert "ExecStart=@PREFIX@/venv/bin/python -m BOT" in body
     assert "Restart=always" in body
@@ -262,18 +267,42 @@ def test_reinstall_wipes_prefix_and_keeps_credentials(tmp_path: Path) -> None:
     assert env_conf.is_file()
 
 
-def test_reinstall_purge_all_forgets_credentials(tmp_path: Path) -> None:
+def test_reinstall_purge_all_without_fresh_credentials_preserves_installation(tmp_path: Path) -> None:
     payload, env, env_conf = dev_payload(tmp_path)
     first = dev_run(payload, ["install", "--dev", "--yes", "--skip-deps"], env)
     assert first.returncode == 0, first.stderr
     state_dir = Path(env["HOME"]) / ".obhod" / "state"
-    assert state_dir.is_dir()
+    prefix = Path(env["HOME"]) / ".obhod" / "app"
+    marker = state_dir / "keep"
+    marker.write_text("state")
+    old = env_conf.read_bytes()
     result = dev_run(payload, ["reinstall", "--dev", "--purge-all", "--skip-deps"], env)
     assert result.returncode == 1
     assert "no terminal to read the credentials" in result.stderr
-    assert not env_conf.exists()
-    assert list(state_dir.iterdir()) == []
-    assert not (Path(env["HOME"]) / ".obhod" / "app").exists()
+    assert env_conf.read_bytes() == old
+    assert marker.read_text() == "state" and (prefix / "BOT" / "__init__.py").is_file()
+    overrides = {"OBHOD_INSTALL_TOKEN": "invalid", "OBHOD_INSTALL_API_ID": "42", "OBHOD_INSTALL_API_HASH": HASH, "OBHOD_INSTALL_ADMIN_ID": "2000"}
+    rejected = dev_run(payload, ["reinstall", "--dev", "--yes", "--purge-all", "--skip-deps"], {**env, **overrides})
+    assert rejected.returncode == 1 and "bot token" in rejected.stderr
+    assert env_conf.read_bytes() == old and marker.exists()
+
+
+def test_reinstall_purge_all_from_installed_source_uses_validated_new_credentials(tmp_path: Path) -> None:
+    payload, env, env_conf = dev_payload(tmp_path)
+    first = dev_run(payload, ["install", "--dev", "--yes", "--skip-deps"], env)
+    assert first.returncode == 0, first.stderr
+    prefix = Path(env["HOME"]) / ".obhod" / "app"
+    state_dir = Path(env["HOME"]) / ".obhod" / "state"
+    marker = state_dir / "old-state"
+    marker.write_text("old")
+    overrides = {"OBHOD_INSTALL_TOKEN": "123456:NEW", "OBHOD_INSTALL_API_ID": "43", "OBHOD_INSTALL_API_HASH": HASH, "OBHOD_INSTALL_ADMIN_ID": "2000"}
+    result = dev_run(prefix, ["reinstall", "--dev", "--yes", "--purge-all", "--skip-deps"], {**env, **overrides})
+    assert result.returncode == 0, result.stderr
+    assert "BOT_TOKEN=123456:NEW" in env_conf.read_text()
+    assert "ADMIN_ID=2000" in env_conf.read_text()
+    assert not marker.exists() and (prefix / "BOT" / "__init__.py").is_file()
+    assert not list(prefix.parent.glob(".obhod-purge-source-*"))
+    assert "123456:NEW" not in result.stdout + result.stderr and HASH not in result.stdout + result.stderr
 
 
 def test_reinstall_help_text(tmp_path: Path) -> None:
@@ -412,10 +441,12 @@ def test_a_second_install_replaces_everything_without_breaking(tmp_path: Path) -
     assert third.returncode == 0, third.stderr
     assert "installed over the previous install" in third.stdout
 
-def test_a_broken_virtual_environment_is_rebuilt(tmp_path: Path) -> None:
+def test_broken_runtime_is_replaced_by_staged_generation() -> None:
     script = INSTALLER.read_text(encoding="utf-8")
-    assert "the virtual environment is broken, recreating it" in script
-    assert 'rm -rf "$PREFIX/venv"' in script
+    assert 'mktemp -d "$PREFIX/.obhod-runtime-' in script
+    assert 'validate_bot_import "$TX_RUNTIME/bin/python" "$source"' in script
+    assert 'transaction_replace venv "$source/venv"' in script
+    assert 'rm -rf "$PREFIX/venv"' not in script
 
 def test_the_plain_output_has_no_escape_codes(tmp_path: Path) -> None:
     payload, env, env_conf = dev_payload(tmp_path)
@@ -652,7 +683,7 @@ def test_the_installer_echoes_nothing_while_the_credentials_are_typed() -> None:
     assert "token: $(mask_token" in script
 
 
-def test_pip_is_bounded_and_never_silent_by_default() -> None:
+def test_pip_is_bounded_and_custom_index_details_stay_private() -> None:
     script = INSTALLER.read_text(encoding="utf-8")
     assert "--timeout 20 --retries 2" in script
     assert '"--progress-bar" "off"' in script
@@ -660,7 +691,10 @@ def test_pip_is_bounded_and_never_silent_by_default() -> None:
     assert "quiet=()" in script
     assert "check_index" in script
     assert "PIP_INDEX_URL" in script
-    assert "is not reachable from this server" in script
+    assert "default package index is not reachable" in script
+    assert "dependency installer will validate it privately" in script
+    assert '"$TX_STAGE/pip-tooling.log"' in script
+    assert '"$TX_STAGE/pip-dependencies.log"' in script
 
 
 def test_the_unit_starts_the_interpreter_that_actually_exists(tmp_path: Path) -> None:
@@ -676,6 +710,8 @@ def test_the_unit_starts_the_interpreter_that_actually_exists(tmp_path: Path) ->
     script = (
         "source {installer}\n"
         "ui_init\n"
+        "DEV=1\n"
+        "PYTHON_BIN=python3\n"
         "ENV_FILE=/etc/obhod/obhod.env\n"
         "STATE_DIR=/var/lib/obhod\n"
         "SKIP_DEPS=1\n"
@@ -731,7 +767,9 @@ def test_production_uninstall_removes_rkn_and_ddos_units_only(tmp_path: Path) ->
     script = (
         "source {installer}\n"
         "trace={trace}\n"
-        "systemctl() {{ printf 'systemctl %s\\n' \"$*\" >> \"$trace\"; }}\n"
+        "rkn_unit_exists() {{ return 0; }}\n"
+        "rkn_unit_owned() {{ return 0; }}\n"
+        "systemctl() {{ printf 'systemctl %s\\n' \"$*\" >> \"$trace\"; case \"$1\" in is-active) echo inactive; return 3;; is-enabled) echo disabled; return 1;; esac; }}\n"
         "rm() {{ printf 'rm %s\\n' \"$*\" >> \"$trace\"; }}\n"
         "DEV=0\n"
         "remove_rkn_schedule_service\n"
@@ -748,8 +786,17 @@ def test_production_uninstall_removes_rkn_and_ddos_units_only(tmp_path: Path) ->
     )
     assert result.returncode == 0, result.stderr
     assert trace.read_text(encoding="utf-8").splitlines() == [
-        "systemctl disable --now obhod-rkn-update.timer obhod-rkn-stats.timer",
-        "rm -f /etc/systemd/system/obhod-rkn-update.timer /etc/systemd/system/obhod-rkn-update.service /etc/systemd/system/obhod-rkn-stats.timer /etc/systemd/system/obhod-rkn-stats.service",
+        "systemctl disable --now obhod-rkn-update.timer",
+        "systemctl is-active obhod-rkn-update.timer",
+        "systemctl is-enabled obhod-rkn-update.timer",
+        "systemctl disable --now obhod-rkn-stats.timer",
+        "systemctl is-active obhod-rkn-stats.timer",
+        "systemctl is-enabled obhod-rkn-stats.timer",
+        "systemctl stop obhod-rkn-update.service",
+        "systemctl is-active obhod-rkn-update.service",
+        "systemctl stop obhod-rkn-stats.service",
+        "systemctl is-active obhod-rkn-stats.service",
+        "rm -f -- /etc/systemd/system/obhod-rkn-update.timer /etc/systemd/system/obhod-rkn-stats.timer /etc/systemd/system/obhod-rkn-update.service /etc/systemd/system/obhod-rkn-stats.service",
         "systemctl daemon-reload",
         "systemctl disable --now obhod-ddos.service",
         "rm -f /etc/systemd/system/obhod-ddos.service",
@@ -771,6 +818,8 @@ def test_update_recreates_rkn_schedule_units(tmp_path: Path) -> None:
         "check_python() {{ :; }}\n"
         "ensure_private_dir() {{ :; }}\n"
         "heal_system() {{ :; }}\n"
+        "prepare_payload() {{ :; }}\n"
+        "stop_before_rebuild() {{ :; }}\n"
         "install_payload() {{ :; }}\n"
         "write_service() {{ printf 'service\\n' >> \"$trace\"; }}\n"
         "write_rkn_schedule_service() {{ printf 'rkn-schedule\\n' >> \"$trace\"; }}\n"
@@ -794,7 +843,7 @@ def test_update_recreates_rkn_schedule_units(tmp_path: Path) -> None:
     assert trace.read_text(encoding="utf-8").splitlines() == ["service", "rkn-schedule"]
 
 
-def test_cmd_update_copies_full_storage_heals_corrupt_state_and_reports_both_cores(tmp_path: Path) -> None:
+def test_cmd_update_preserves_corrupt_state_then_copies_full_storage_and_reports_both_cores(tmp_path: Path) -> None:
     payload, env, env_conf = dev_payload(tmp_path)
     shutil.copy2(ROOT / "Storage" / "obhod_setup.py", payload / "Storage" / "obhod_setup.py")
     env_conf.parent.mkdir(parents=True, exist_ok=True)
@@ -804,14 +853,21 @@ def test_cmd_update_copies_full_storage_heals_corrupt_state_and_reports_both_cor
     (state_dir / "state.json").write_text("{broken-json", encoding="utf-8")
     (state_dir / ".state-stale.json").write_text("tmp", encoding="utf-8")
     res = dev_run(payload, ["update", "--dev", "--skip-deps"], env)
+    assert res.returncode != 0
+    assert "file preserved" in res.stderr
+    assert (state_dir / "state.json").read_text() == "{broken-json"
+    assert (state_dir / ".state-stale.json").exists()
+    assert not list(state_dir.glob("state.json.corrupt.*"))
+    (state_dir / "state.json").write_text('{"schema":9,"xray":{"inbounds":[]}}', encoding="utf-8")
+    res = dev_run(payload, ["update", "--dev", "--skip-deps"], env)
     assert res.returncode == 0, res.stderr
     assert "updated" in res.stdout
     assert "xray-core & freeturn" in res.stdout
     prefix = Path(env["HOME"]) / ".obhod" / "app"
     assert (prefix / "Storage" / "obhod_setup.py").is_file()
     assert not (state_dir / ".state-stale.json").exists()
-    assert not (state_dir / "state.json").exists()
-    assert list(state_dir.glob("state.json.corrupt.*"))
+    assert (state_dir / "state.json").read_text() == '{"schema":9,"xray":{"inbounds":[]}}'
+    assert not list(state_dir.glob("state.json.corrupt.*"))
     status_res = dev_run(payload, ["status", "--dev"], env)
     assert status_res.returncode == 0
     assert "xray-core:" in status_res.stdout
@@ -829,3 +885,14 @@ def test_cmd_update_copies_full_storage_heals_corrupt_state_and_reports_both_cor
     assert not state_dir.exists()
     assert not cli_bin.exists()
 
+
+
+def test_installer_does_not_apply_global_optional_sysctl_settings() -> None:
+    body = INSTALLER.read_text(encoding="utf-8")
+    assert "auto_tune_sysctl" not in body
+    assert "sysctl --system" not in body
+    assert "99-obhod-auto.conf" not in body
+    assert "net.mptcp.enabled =" not in body
+    assert "net.ipv4.tcp_migrate_req =" not in body
+    assert "net.ipv4.tcp_congestion_control =" not in body
+    assert "net.core.default_qdisc =" not in body

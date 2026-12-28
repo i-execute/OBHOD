@@ -159,15 +159,22 @@ def test_parse_tailnet_input_accepts_full_install_command_and_bare_key(tmp_path:
 def test_admin_pasting_tailnet_command_directly_in_chat_deletes_message_and_configures(tmp_path: Path) -> None:
     bot = make_bot(tmp_path)
     evt = FakeEvent(text=SAMPLE_INSTALL_CMD, from_id=7, chat_id=7, msg_id=555)
-    run(bot.on_message(evt))
+    async def deliver() -> None:
+        await bot.on_message(evt)
+        await bot.idle()
+    run(deliver())
     assert (7, 555) in bot.app.deleted
     assert bot.xray.tunnel_key == SAMPLE_KEY
     assert bot.state.xray.tunnel_enabled is True
     assert bot.state.xray.sub_enabled is True
 
 
-def test_agent_installs_via_official_script_and_tracks_key_expiry(monkeypatch) -> None:
+def test_agent_installs_via_official_script_and_tracks_key_expiry(tmp_path, monkeypatch) -> None:
     agent = load_agent()
+    monkeypatch.setattr(agent, "INB_STATE_ROOT", str(tmp_path / "state" / "inbounds"))
+    monkeypatch.setattr(agent, "remember_tunnel_mapping", lambda *args: None)
+    monkeypatch.setattr(agent, "saved_tunnel_marker", lambda: {})
+    monkeypatch.setattr(agent, "port_open", lambda port: False)
     calls: list[list[str]] = []
     installed = {"ok": False}
 
@@ -197,7 +204,7 @@ def test_agent_installs_via_official_script_and_tracks_key_expiry(monkeypatch) -
             }
             return 0, json.dumps(payload)
         if len(argv) > 1 and argv[1] == "funnel" and "status" in argv:
-            return 0, "https://node-1.tail9999.ts.net:8443"
+            return 0, json.dumps({"TCP": {"8443": {"HTTPS": True}}, "Web": {"node-1.tail9999.ts.net:8443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:24567"}}}}, "AllowFunnel": {"node-1.tail9999.ts.net:8443": True}})
         return 0, ""
 
     monkeypatch.setattr(agent.shutil, "which", fake_which)
@@ -215,7 +222,8 @@ def test_agent_installs_via_official_script_and_tracks_key_expiry(monkeypatch) -
     assert any(cmd[:3] == ["systemctl", "enable", "--now"] for cmd in calls)
     up_calls = [cmd for cmd in calls if len(cmd) > 1 and cmd[1] == "up"]
     assert len(up_calls) == 1
-    assert "--authkey=" + SAMPLE_KEY in up_calls[0]
+    assert any(item.startswith("--auth-key=file:") for item in up_calls[0])
+    assert all(SAMPLE_KEY not in item for item in up_calls[0])
     assert "--advertise-exit-node" in up_calls[0]
     assert state["hostname"] == "node-1.tail9999.ts.net"
     assert state["key_expiry"] == "2027-05-03T12:00:00Z"
@@ -224,6 +232,9 @@ def test_agent_installs_via_official_script_and_tracks_key_expiry(monkeypatch) -
 
 def test_agent_reuses_node_key_without_repassing_authkey_and_detects_expiry(monkeypatch) -> None:
     agent = load_agent()
+    monkeypatch.setattr(agent, "remember_tunnel_mapping", lambda *args: None)
+    monkeypatch.setattr(agent, "saved_tunnel_marker", lambda: {})
+    monkeypatch.setattr(agent, "port_open", lambda port: False)
     calls: list[list[str]] = []
     node_state = {
         "BackendState": "Running",
@@ -236,7 +247,7 @@ def test_agent_reuses_node_key_without_repassing_authkey_and_detects_expiry(monk
         if len(argv) > 1 and argv[1] == "status":
             return 0, json.dumps(node_state)
         if len(argv) > 1 and argv[1] == "funnel" and "status" in argv:
-            return 0, "https://node-1.tail9999.ts.net:10000"
+            return 0, json.dumps({"TCP": {"10000": {"HTTPS": True}}, "Web": {"node-1.tail9999.ts.net:10000": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:24567"}}}}, "AllowFunnel": {"node-1.tail9999.ts.net:10000": True}})
         if len(argv) > 1 and argv[1] == "version":
             return 0, "1.82.0"
         return 0, ""

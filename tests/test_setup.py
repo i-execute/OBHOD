@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 from pathlib import Path
 from typing import Any
 
@@ -128,7 +129,7 @@ def test_a_narrow_menu_fits_the_available_terminal_cells(monkeypatch: pytest.Mon
 
 def test_the_secrets_are_masked() -> None:
     assert setup.mask_secret("BOT_TOKEN", "123456:ABCDEF") == "123456:****"
-    assert setup.mask_secret("API_HASH", "0123456789abcdef") == "0123****cdef"
+    assert setup.mask_secret("API_HASH", "0123456789abcdef") == "****"
     assert setup.mask_secret("API_HASH", "short") == "****"
     assert setup.mask_secret("API_HASH", "") == "missing"
 
@@ -411,3 +412,135 @@ def test_the_banner_and_summary_render(capsys: pytest.CaptureFixture[str], monke
     assert "OBHOD" in out
     assert "/opt/obhod" in out
     assert setup.g.tl in out
+
+
+def fixture_credentials():
+    return {"BOT_TOKEN": "123456:" + "A" * 30, "API_ID": "42", "API_HASH": "b" * 32, "ADMIN_ID": "1000"}
+
+
+@pytest.mark.parametrize("action,purge", [("install", False), ("reinstall", True)])
+def test_tui_credentials_are_only_passed_into_transactional_installer(monkeypatch, tmp_path, capsys, action, purge):
+    old = fixture_credentials()
+    environment = tmp_path / "obhod.env"
+    previous = "\n".join(f"{key}={value}" for key, value in old.items()) + "\nCUSTOM=preserve\n"
+    environment.write_text(previous)
+    new = {**old, "BOT_TOKEN": "123456:" + "Z" * 30, "ADMIN_ID": "2000"}
+    for key, value in new.items():
+        monkeypatch.setenv(setup.INSTALL_OVERRIDES[key], value)
+    wizard = setup.Setup()
+    wizard.env_file = str(environment)
+    wizard.state_dir = str(tmp_path / "state")
+    wizard.action = action
+    wizard.purge_all = purge
+    wizard.keep_creds = not purge
+    monkeypatch.setattr(setup, "has_tty", lambda: False)
+    monkeypatch.setattr(setup, "COLOR", False)
+    monkeypatch.setattr(wizard, "banner", lambda: None)
+    monkeypatch.setattr(wizard, "ask_action", lambda: True)
+    monkeypatch.setattr(wizard, "ask_options", lambda: True)
+    monkeypatch.setattr(wizard, "ask_paths", lambda: True)
+    monkeypatch.setattr(wizard, "run_checks", lambda: True)
+    monkeypatch.setattr(wizard, "review", lambda: "go")
+    monkeypatch.setattr(setup, "probe_bot_inline", lambda *_: pytest.fail("noninteractive bot probe"))
+    monkeypatch.setattr(setup.FieldEditor, "ask", lambda *_: pytest.fail("noninteractive prompt"))
+    seen = {}
+    class FailedInstaller:
+        def __init__(self, args, **kwargs):
+            seen.update(args=args, env=kwargs["env"])
+            assert environment.read_text() == previous
+            self.stdout = io.StringIO("fixture activation failure\n")
+        def wait(self):
+            return 1
+    monkeypatch.setattr(setup.subprocess, "Popen", FailedInstaller)
+    assert wizard.run() == 1
+    assert environment.read_text() == previous
+    assert all(seen["env"][setup.INSTALL_OVERRIDES[key]] == val for key, val in new.items())
+    assert ("--purge-all" in seen["args"]) is purge
+    assert not any(val in " ".join(seen["args"]) for val in (new["BOT_TOKEN"], new["API_HASH"]))
+    output = capsys.readouterr().out
+    assert new["BOT_TOKEN"] not in output and new["API_HASH"] not in output
+
+
+def test_tui_update_inherits_no_credential_overrides_and_uninstall_never_purges(monkeypatch, tmp_path):
+    for name in setup.CREDENTIAL_NAMES:
+        monkeypatch.setenv(name, "fixture-secret")
+        monkeypatch.setenv(setup.INSTALL_OVERRIDES[name], "fixture-secret")
+    wizard = setup.Setup()
+    for action in ("update", "status", "service", "uninstall", "nuke"):
+        wizard.action = action
+        env = wizard.installer_environment()
+        assert not any(name in env for name in (*setup.CREDENTIAL_NAMES, *setup.INSTALL_OVERRIDES.values()))
+    wizard.action = "uninstall"
+    wizard.purge_all = True
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "keep").write_text("state")
+    config = tmp_path / "config"
+    config.write_text("credentials")
+    wizard.state_dir, wizard.env_file = str(state), str(config)
+    monkeypatch.setattr(setup, "COLOR", False)
+    class GoodInstaller:
+        def __init__(self, args, **kwargs):
+            assert "--purge-all" not in args
+            self.stdout = io.StringIO("fixture complete\n")
+        def wait(self):
+            return 0
+    monkeypatch.setattr(setup.subprocess, "Popen", GoodInstaller)
+    assert wizard.run_installer() == 0
+    assert (state / "keep").read_text() == "state" and config.read_text() == "credentials"
+
+
+def test_tui_saved_env_is_nofollow_and_explicit_override_wins(monkeypatch, tmp_path):
+    old = fixture_credentials()
+    cfg = tmp_path / "obhod.env"
+    cfg.write_text("\n".join(f'export {key}="{value}"' for key, value in old.items()) + "\n")
+    wizard = setup.Setup()
+    wizard.env_file = str(cfg)
+    monkeypatch.setattr(setup, "has_tty", lambda: False)
+    monkeypatch.setattr(setup, "probe_bot_inline", lambda *_: pytest.fail("unexpected network probe"))
+    for name in (*setup.CREDENTIAL_NAMES, *setup.INSTALL_OVERRIDES.values()):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OBHOD_INSTALL_ADMIN_ID", "3333")
+    assert wizard.read_credentials()
+    assert wizard.credentials == {**old, "ADMIN_ID": "3333"}
+    alias = tmp_path / "alias"
+    alias.symlink_to(cfg)
+    wizard.env_file = str(alias)
+    assert wizard.read_env_file() == {}
+    alias.unlink()
+    alias.hardlink_to(cfg)
+    wizard.env_file = str(cfg)
+    assert wizard.read_env_file() == {}
+    alias.unlink()
+    wizard.purge_all = True
+    wizard.keep_creds = False
+    assert not wizard.read_credentials()
+    assert wizard.credentials["BOT_TOKEN"] == ""
+
+
+def test_tui_noninteractive_without_explicit_intent_does_not_run(monkeypatch):
+    for name in setup.INSTALL_OVERRIDES.values():
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(setup, "has_tty", lambda: False)
+    wizard = setup.Setup()
+    monkeypatch.setattr(wizard, "run_installer", lambda: pytest.fail("implicit installer run"))
+    assert wizard.run() == 2
+
+
+def test_quick_self_heal_prefers_saved_credentials_to_ambient_aliases(monkeypatch, tmp_path):
+    saved = fixture_credentials()
+    cfg = tmp_path / "obhod.env"
+    cfg.write_text("\n".join(f"{key}={value}" for key, value in saved.items()) + "\n")
+    wizard = setup.Setup()
+    wizard.env_file = str(cfg)
+    monkeypatch.setattr(setup, "has_tty", lambda: False)
+    for name in setup.INSTALL_OVERRIDES.values():
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("BOT_TOKEN", "987654:" + "C" * 30)
+    monkeypatch.setenv("ADMIN_ID", "3333")
+    assert wizard.read_credentials() and wizard.credentials == saved
+    monkeypatch.setenv("OBHOD_INSTALL_ADMIN_ID", "4444")
+    assert wizard.read_credentials() and wizard.credentials == {**saved, "ADMIN_ID": "4444"}
+    cfg.write_text(cfg.read_text() + "BOT_TOKEN=123456:" + "D" * 30 + "\n")
+    assert wizard.read_env_file() == {}
+    assert setup.Field("API_HASH", "hash", True, "b" * 32 + "\n").check()

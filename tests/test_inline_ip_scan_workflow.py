@@ -90,10 +90,14 @@ def test_inline_with_valid_registered_hash_still_works(tmp_path: Path) -> None:
     token = prefilled.strip()
     assert inline.resolve(token)[0] == "xr_sub_port"
 
-    evt = FakeEvent(query=prefilled + "4567", src="bot", from_id=7)
+    from telethon.tl import types
+
+    evt = FakeEvent(query=prefilled + "4567", src="bot", from_id=7, chat_id=7)
+    evt.peer_type = types.InlineQueryPeerTypeSameBotPM()
     run(bot.handle_inline(evt))
     assert len(evt.results) == 1
-    assert evt.results[0]["id"] == f"i:{token}"
+    assert inline.PROXY_RESULT_RE.fullmatch(evt.results[0]["id"])
+    assert inline.consume_proxy_result(evt.results[0]["id"], evt.query) == (token, "4567")
 
 
 def test_chosen_inline_result_waits_for_button_click_before_running_full_rich_report(
@@ -126,7 +130,7 @@ def test_chosen_inline_result_waits_for_button_click_before_running_full_rich_re
             raw={"raw_update": {"_": "updateBotInlineSend", "user_id": 7, "id": rid, "query": "ya.ru", "msg_id": mt_msg_id}},
         )
         run(bot.on_chosen(chosen_mt))
-        assert bot.app.mt_calls == []
+        assert bot.app.inline_edits == []
 
         cb_mt = FakeEvent(
             src="mt",
@@ -143,17 +147,13 @@ def test_chosen_inline_result_waits_for_button_click_before_running_full_rich_re
         finally:
             use_icons(False)
 
-        assert len(bot.app.mt_calls) == 2
-        loading_method, loading_payload = bot.app.mt_calls[0]
-        assert loading_method == "messages.editInlineBotMessage"
-        assert i18n.t("IPSCAN_SCANNING_TITLE", lang) in loading_payload["rich_message"]["html"]
-        assert "reply_markup" not in loading_payload
-
-        method, payload = bot.app.mt_calls[1]
-        assert method == "messages.editInlineBotMessage"
-        assert payload["id"] == mt_msg_id
-        assert payload["rich_message"]["_"] == "inputRichMessageHTML"
-        html = payload["rich_message"]["html"]
+        assert len(bot.app.inline_edits) == 2
+        loading, payload = bot.app.inline_edits
+        assert i18n.t("IPSCAN_SCANNING_TITLE", lang) in loading["rich"].to_html()
+        assert loading["reply_markup"] is None
+        assert payload["id"].id == mt_msg_id["id"]
+        assert payload["id"].access_hash == mt_msg_id["access_hash"]
+        html = payload["rich"].to_html()
         assert i18n.t("IPSCAN_REPORT_TITLE", lang) in html
         assert "77.88.55.242" in html
         assert "AS13238" in html
@@ -161,9 +161,8 @@ def test_chosen_inline_result_waits_for_button_click_before_running_full_rich_re
         assert "443" in html
         assert 'align="center"' in html
         assert "<tg-emoji" in html
-        after_rows = payload["reply_markup"]["rows"]
-        assert len(after_rows) == 1 and len(after_rows[0]["buttons"]) == 1
-        assert after_rows[0]["buttons"][0]["type"]["_"] == "inlineButtonTypeSwitchInline"
+        assert len(payload["reply_markup"]) == 1 and len(payload["reply_markup"][0]) == 1
+        assert payload["reply_markup"][0][0]["switch_inline_query_current_chat"] == ""
         calls.clear()
 
     packed_id = base64.urlsafe_b64encode(struct.pack("<iqq", 2, 5555, 987654321)).decode("ascii").rstrip("=")
@@ -171,7 +170,6 @@ def test_chosen_inline_result_waits_for_button_click_before_running_full_rich_re
     bot_dir.mkdir(parents=True, exist_ok=True)
     bot2 = Bot(make_config(bot_dir), control=FakeControl(), guard=FakeGuard())
     bot2.app = FakeApp()
-    bot2.app.bot = object()
     bot2.state.language = "ru"
     cb_bot = FakeEvent(
         src="bot",
@@ -184,13 +182,13 @@ def test_chosen_inline_result_waits_for_button_click_before_running_full_rich_re
         raw={"callback_query": {"id": "cb1", "from": {"id": 7}, "inline_message_id": packed_id, "data": "ipscan:run:ya.ru"}},
     )
     run(bot2.on_callback(cb_bot))
-    assert len(bot2.app.bot_calls) == 2
-    assert i18n.t("IPSCAN_SCANNING_TITLE", "ru") in bot2.app.bot_calls[0][1]["rich_message"]["html"]
-    b_method, b_payload = bot2.app.bot_calls[1]
-    assert b_method == "editMessageText"
-    assert b_payload["inline_message_id"] == packed_id
-    assert i18n.t("IPSCAN_REPORT_TITLE", "ru") in b_payload["rich_message"]["html"]
-    assert b_payload["reply_markup"]["inline_keyboard"] == [
+    assert len(bot2.app.inline_edits) == 2
+    loading, payload = bot2.app.inline_edits
+    assert i18n.t("IPSCAN_SCANNING_TITLE", "ru") in loading["rich"].to_html()
+    assert payload["id"].id == 5555
+    assert payload["id"].access_hash == 987654321
+    assert i18n.t("IPSCAN_REPORT_TITLE", "ru") in payload["rich"].to_html()
+    assert payload["reply_markup"] == [
         [{"text": i18n.t("IPSCAN_BTN_OTHER", "ru"), "switch_inline_query_current_chat": ""}]
     ]
 
@@ -219,13 +217,11 @@ def test_clicking_start_scan_inline_button_runs_fresh_scan_and_edits_inline_mess
     run(bot.idle())
 
     assert cb_evt.answers and i18n.t("IPSCAN_TOAST_START", "ru") in cb_evt.answers[0]["text"]
-    assert len(bot.app.mt_calls) == 2
-    loading_call = bot.app.mt_calls[0]
-    final_call = bot.app.mt_calls[1]
-    assert loading_call[0] == "messages.editInlineBotMessage"
-    assert i18n.t("IPSCAN_SCANNING_TITLE", "ru") in loading_call[1]["rich_message"]["html"]
-    assert final_call[0] == "messages.editInlineBotMessage"
-    final_html = final_call[1]["rich_message"]["html"]
+    assert len(bot.app.inline_edits) == 2
+    loading_call, final_call = bot.app.inline_edits
+    assert i18n.t("IPSCAN_SCANNING_TITLE", "ru") in loading_call["rich"].to_html()
+    assert final_call["id"].owner_id == 7
+    final_html = final_call["rich"].to_html()
     assert i18n.t("IPSCAN_REPORT_TITLE", "ru") in final_html
     assert "77.88.55.242" in final_html
     assert "ports:77.88.55.242" in calls
@@ -240,33 +236,29 @@ def test_clicking_start_scan_inline_button_runs_fresh_scan_and_edits_inline_mess
     )
     run(bot.on_callback(stranger_cb))
     assert stranger_cb.answers and stranger_cb.answers[0]["alert"] is True
-    assert len(bot.app.mt_calls) == 2
+    assert len(bot.app.inline_edits) == 2
 
 
 def test_mtproto_tl_binary_serialization_of_inline_ipscan_and_edit_rich(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from goygram import ext, schema_manager
+    from telethon.tl import functions, types
+    from BOT.telegram import inline_id, inline_result
 
     install_scan_fakes(monkeypatch)
-    schema_manager.init_schema(ext)
 
     results = run(ipscan.inline_results("ya.ru", src="mt", lang="ru"))
     assert len(results) == 1
-    packed_inline = ext.serialize_method(
-        "messages.setInlineBotResults",
-        {"query_id": 123456, "gallery": False, "private": True, "cache_time": 0, "results": results},
-    )
+    packed_inline = bytes(functions.messages.SetInlineBotResultsRequest(
+        query_id=123456, gallery=False, private=True, cache_time=0,
+        results=[inline_result(item) for item in results],
+    ))
     assert isinstance(packed_inline, (bytes, bytearray)) and len(packed_inline) > 40
 
     report_data = ipscan.full_scan_sync("ya.ru")
     card, _kbd = ipscan.rich_report(report_data, "ru")
-    packed_edit = ext.serialize_method(
-        "messages.editInlineBotMessage",
-        {
-            "id": {"_": "inputBotInlineMessageID", "dc_id": 2, "id": 101, "access_hash": 202},
-            "message": "",
-            "rich_message": card.to_tl(),
-        },
-    )
+    packed_edit = bytes(functions.messages.EditInlineBotMessageRequest(
+        id=inline_id({"_": "inputBotInlineMessageID", "dc_id": 2, "id": 101, "access_hash": 202}),
+        message="", rich_message=types.InputRichMessageHTML(html=card.to_html()),
+    ))
     assert isinstance(packed_edit, (bytes, bytearray)) and len(packed_edit) > 80

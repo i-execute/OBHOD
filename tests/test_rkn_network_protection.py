@@ -21,6 +21,7 @@ AGENT = ROOT / "Storage" / "remote" / "ddos_agent.py"
 
 
 def _make_bot(tmp_path: Path) -> Bot:
+    (tmp_path / "data").mkdir(mode=0o700)
     cfg = Config(
         bot_token="123456:ABCDEF",
         api_id=1,
@@ -102,16 +103,13 @@ def test_normalize_source_url_enforces_https_and_rewrites_github_blob() -> None:
         assert antiddos.normalize_source_url(unsafe) == ""
 
 
-def test_fetch_rkn_subnets_falls_back_to_seed_when_offline(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fetch_rkn_subnets_refuses_unsafe_seed_substitution_when_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     def broken_download(url: str, timeout: float) -> list[str]:
         raise OSError("network unreachable")
 
     monkeypatch.setattr(antiddos, "_download_source_lines", broken_download)
-    v4, v6, ok_count, errors = antiddos.fetch_rkn_subnets(extra_protected=["198.51.100.42"])
-    assert ok_count == 0
-    assert len(errors) == len(antiddos.RKN_SOURCES)
-    assert len(v4) >= 2500
-    assert len(v6) >= 30
+    with pytest.raises(antiddos.DDoSerror, match="existing protection retained"):
+        antiddos.fetch_rkn_subnets(extra_protected=["198.51.100.42"])
 
 
 def test_nft_table_orders_allowlist_manual_bans_and_rkn_established_bypass() -> None:
@@ -129,9 +127,9 @@ def test_nft_table_orders_allowlist_manual_bans_and_rkn_established_bypass() -> 
     assert "set rkn_v6 {" in table
     idx_allow = table.index("ip saddr @rkn_allow_v4 accept")
     idx_ban = table.index("ip saddr @manual_ban_v4 counter drop")
-    idx_est = table.index("ct state established,related ip saddr @rkn_v4 accept")
+    idx_est = table.index("ct state established,related accept")
     idx_rkn = table.index("ip saddr @rkn_v4 counter drop")
-    idx_syn = table.index("ip saddr @syn_flood counter drop")
+    idx_syn = table.index("ip saddr . tcp dport @syn_flood counter drop")
     assert idx_allow < idx_ban < idx_est < idx_rkn < idx_syn
 
     disabled = antiddos.Policy(enabled=True, rkn_enabled=False)
@@ -146,6 +144,7 @@ def test_background_rkn_drops_do_not_trigger_false_ddos_attack_alert() -> None:
         installed=True,
         enabled=True,
         table=True,
+        live_rkn_consistency="matched",
         pps=120,
         conntrack=40,
         conntrack_max=65536,
@@ -163,6 +162,15 @@ def test_ddos_agent_rkn_sync_ban_allow_and_counters(tmp_path: Path) -> None:
     bins = tmp_path / "bin"
     bins.mkdir()
     loaded = tmp_path / "loaded.nft"
+    json_helper = tmp_path / "nft-json.py"
+    json_helper.write_text("""import json,re,sys
+from pathlib import Path
+body=Path(sys.argv[1]).read_text()
+name=sys.argv[2]
+match=re.search(r"set "+name+r"\\s*\\{.*?elements\\s*=\\s*\\{([^}]*)\\}",body,re.S)
+values=[part.strip() for part in match.group(1).split(",") if part.strip()] if match else []
+print(json.dumps({"nftables":[{"set":{"family":"inet","table":"obhod_ddos","name":name,"type":"ipv4_addr" if name.endswith("v4") else "ipv6_addr","elem":values}}]}))
+""", encoding="utf-8")
     nft = _script(
         bins / "nft",
         "\n".join(
@@ -172,6 +180,7 @@ def test_ddos_agent_rkn_sync_ban_allow_and_counters(tmp_path: Path) -> None:
                 '  list) if [ "$2" = tables ]; then if [ -s "$STUB_LOADED" ]; then echo "table inet obhod_ddos"; fi; exit 0; fi; if [ -s "$STUB_LOADED" ]; then sed -n "/^table inet obhod_ddos/,\\$p" "$STUB_LOADED"; exit 0; fi; exit 1 ;;',
                 "  -c) exit 0 ;;",
                 '  -f) if grep -q "^flush set inet obhod_ddos" "$2"; then cp "$(dirname "$2")/ddos.nft" "$STUB_LOADED"; else cp "$2" "$STUB_LOADED"; fi; exit 0 ;;',
+                '  -j) "$STUB_PY" "$STUB_JSON" "$STUB_LOADED" "$7"; exit $? ;;',
                 "  delete) exit 0 ;;",
                 "esac",
                 "exit 0",
@@ -181,7 +190,7 @@ def test_ddos_agent_rkn_sync_ban_allow_and_counters(tmp_path: Path) -> None:
     )
     systemctl = _script(bins / "systemctl", "#!/bin/sh\nexit 0\n")
     sysctl = _script(bins / "sysctl", "#!/bin/sh\nexit 0\n")
-    env = {**os.environ, "STUB_LOADED": str(loaded)}
+    env = {**os.environ, "STUB_LOADED": str(loaded), "STUB_PY": sys.executable, "STUB_JSON": str(json_helper)}
 
     def run_agent(cmd: str, *extra: str, stdin_text: str = "") -> dict[str, Any]:
         proc = subprocess.run(
@@ -210,7 +219,7 @@ def test_ddos_agent_rkn_sync_ban_allow_and_counters(tmp_path: Path) -> None:
     assert installed["rkn_enabled"] is True
     assert installed["rkn_v4_count"] >= 2500
     assert "set rkn_v4 {" in (tmp_path / "ddos.nft").read_text(encoding="utf-8")
-    assert "tcp dport != { 22, 443, 8443 } tcp flags & (fin|syn|rst|ack) == syn update @port_scan" in (
+    assert "tcp dport != { 22, 443, 8443 } tcp flags & (fin|syn|rst|ack) == syn update @scan_meter" in (
         tmp_path / "ddos.nft"
     ).read_text(encoding="utf-8")
 
@@ -275,22 +284,22 @@ def test_debug_panel_rkn_toggle_sync_and_inline_mutations(tmp_path: Path, monkey
             installed=True,
             enabled=True,
             table=True,
+            table_inspection="present",
+            saved_policy_consistency="matched",
+            live_rate_consistency="matched", live_rkn_consistency="matched",
             policy=pol,
             policy_sha256="a" * 64,
             rkn_enabled=pol.rkn_enabled,
-            rkn_v4_count=2594 if pol.rkn_enabled else 0,
-            rkn_v6_count=40 if pol.rkn_enabled else 0,
+            rkn_v4_count=2 if argv[0] == "rkn-sync" else (2594 if pol.rkn_enabled else 0),
+            rkn_v6_count=1 if argv[0] == "rkn-sync" else (40 if pol.rkn_enabled else 0),
             counters={"rkn_drop": 42},
         )
 
     monkeypatch.setattr(bot, "send", fake_send)
     monkeypatch.setattr(bot, "render", fake_edit)
     monkeypatch.setattr(guard, "ddos_call", fake_ddos_call)
-    monkeypatch.setattr(
-        antiddos,
-        "fetch_rkn_subnets",
-        lambda **kwargs: (["5.143.224.100/30", "37.9.13.54/32"], ["2a00:1fa0::/29"], 5, []),
-    )
+    monkeypatch.setattr(antiddos, "RKN_SOURCES", (("fixture", "https://example.com/a"),))
+    monkeypatch.setattr(antiddos, "_download_source_lines", lambda url, timeout: ["5.143.224.100/30", "37.9.13.54/32", "2a00:1fa0::/29"])
 
     bot.debug.ddos = antiddos.Status(installed=True, enabled=True, table=True)
     asyncio.run(bot.debug.ddos_action(7, 1, "rkn_sync"))
@@ -324,6 +333,7 @@ def test_ddos_screen_renders_rkn_guard_within_button_budget(lang: str) -> None:
         table=True,
         policy=pol,
         rkn_enabled=True,
+        live_rkn_consistency="matched",
         rkn_v4_count=2594,
         rkn_v6_count=40,
         counters={"rkn_drop": 128},

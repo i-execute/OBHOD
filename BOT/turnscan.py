@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import secrets
+import ipaddress
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Iterable
@@ -10,7 +11,8 @@ from . import antiddos, ipscan
 MIN_INTERVAL = 3 * 60 * 60
 MAX_INTERVAL = 6 * 60 * 60
 MAX_RELAYS = 256
-MAX_HOSTS = 128
+RETRY_MIN = 5 * 60
+RETRY_MAX = 15 * 60
 MAX_ERROR = 120
 
 
@@ -23,42 +25,24 @@ def interval(randbelow: Callable[[int], int] | None = None) -> int:
     return MIN_INTERVAL + max(0, min(width - 1, offset))
 
 
-def _host(value: object) -> str:
-    try:
-        target, kind = ipscan.clean_target(str(value or ""))
-    except ValueError:
-        return ""
-    return target if kind == "domain" else ""
-
-
 def collect(addresses: Iterable[object], hosts: Iterable[object] = (), resolver: Callable[[str], Iterable[str]] | None = None) -> list[str]:
     values: list[str] = []
     for raw in addresses:
         address = ipscan.routable_ip(raw)
-        if address and address not in values:
-            values.append(address)
-        if len(values) >= MAX_RELAYS:
-            return antiddos.exempt_entries(values)[:MAX_RELAYS]
-    resolve = resolver or ipscan.resolve_all
-    known_hosts: list[str] = []
-    for raw in hosts:
-        host = _host(raw)
-        if host and host not in known_hosts:
-            known_hosts.append(host)
-        if len(known_hosts) >= MAX_HOSTS:
-            break
-    for host in known_hosts:
-        try:
-            resolved = resolve(host)
-        except (OSError, ValueError):
+        if not address or "%" in address:
             continue
-        for raw in resolved:
-            address = ipscan.routable_ip(raw)
-            if address and address not in values:
-                values.append(address)
-            if len(values) >= MAX_RELAYS:
-                return antiddos.exempt_entries(values)[:MAX_RELAYS]
-    return antiddos.exempt_entries(values)[:MAX_RELAYS]
+        parsed = ipaddress.ip_address(address)
+        if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+            continue
+        if address and not antiddos.is_forbidden_exemption(address) and address not in values:
+            values.append(address)
+        if len(values) > MAX_RELAYS:
+            raise ValueError("relay_limit")
+    return values
+
+
+def active_ports(raw: Iterable[object]) -> list[int]:
+    return list(dict.fromkeys(value for value in raw if type(value) is int and 1 <= value <= 65535))
 
 
 @dataclass
@@ -67,9 +51,16 @@ class State:
     scanned_at: int = 0
     next_scan_at: int = 0
     error: str = ""
+    ports: list[int] = field(default_factory=list)
 
     def normalise(self) -> "State":
-        self.cidrs = antiddos.exempt_entries(self.cidrs)[:MAX_RELAYS]
+        try:
+            self.cidrs = collect(self.cidrs)
+        except (ValueError, TypeError):
+            self.cidrs = []
+        self.ports = active_ports(self.ports)
+        if len(self.ports) != 1:
+            self.ports = []
         try:
             self.scanned_at = max(0, int(self.scanned_at or 0))
         except (TypeError, ValueError):
@@ -83,15 +74,21 @@ class State:
 
     def due(self, now: int | None = None) -> bool:
         point = int(time.time() if now is None else now)
-        return not self.next_scan_at or point >= self.next_scan_at
+        return not self.next_scan_at or point >= self.next_scan_at or self.next_scan_at > point + MAX_INTERVAL
 
     def schedule(self, now: int | None = None, randbelow: Callable[[int], int] | None = None) -> int:
         point = int(time.time() if now is None else now)
         self.next_scan_at = point + interval(randbelow)
         return self.next_scan_at
 
-    def record(self, addresses: Iterable[object], hosts: Iterable[object] = (), now: int | None = None, randbelow: Callable[[int], int] | None = None, resolver: Callable[[str], Iterable[str]] | None = None) -> list[str]:
-        self.cidrs = collect(addresses, hosts, resolver)
+    def record(self, addresses: Iterable[object], hosts: Iterable[object] = (), now: int | None = None, randbelow: Callable[[int], int] | None = None, resolver: Callable[[str], Iterable[str]] | None = None, ports: Iterable[object] = ()) -> list[str]:
+        found = collect(addresses, hosts, resolver)
+        bound = active_ports(ports)
+        if not found or len(bound) != 1:
+            self.failed("no_verified_relays", now, randbelow)
+            return []
+        self.cidrs = found
+        self.ports = bound
         self.scanned_at = int(time.time() if now is None else now)
         self.error = ""
         self.schedule(self.scanned_at, randbelow)
@@ -100,7 +97,11 @@ class State:
     def failed(self, error: object, now: int | None = None, randbelow: Callable[[int], int] | None = None) -> None:
         point = int(time.time() if now is None else now)
         self.error = str(error or "scan_failed")[:MAX_ERROR]
-        self.schedule(point, randbelow)
+        try:
+            offset = int((randbelow or secrets.randbelow)(RETRY_MAX - RETRY_MIN + 1))
+        except (TypeError, ValueError):
+            offset = 0
+        self.next_scan_at = point + RETRY_MIN + max(0, min(RETRY_MAX - RETRY_MIN, offset))
 
     def to_dict(self) -> dict[str, object]:
         self.normalise()
@@ -109,6 +110,7 @@ class State:
             "scanned_at": int(self.scanned_at),
             "next_scan_at": int(self.next_scan_at),
             "error": self.error,
+            "ports": list(self.ports),
         }
 
     @classmethod
@@ -119,4 +121,5 @@ class State:
             scanned_at=data.get("scanned_at", 0),
             next_scan_at=data.get("next_scan_at", 0),
             error=data.get("error", ""),
+            ports=list(data.get("ports") or []) if isinstance(data.get("ports"), list) else [],
         ).normalise()

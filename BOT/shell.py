@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
-import pwd
 import shutil
+import signal
 import sys
 import tempfile
+import zlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,6 +17,7 @@ MANIFEST_ENV = "OBHOD_SUDO"
 STAGE_ENV = "OBHOD_STAGE_DIR"
 STAGE_DIR = "/var/tmp/obhod-stage"
 MAX_STAGE = 64 * 1024 * 1024
+MAX_AGENT_ARG = 96 * 1024
 SYSTEMCTL_VERBS = (
     "restart",
     "start",
@@ -51,16 +54,32 @@ class ShellOutput:
 
 
 def agent_argv(argv: list[str], source: str) -> list[str]:
-    return [sys.executable or "python3", "-c", source] + [str(item) for item in argv]
-
-
-def plain(value: str) -> str:
-    text = str(value or "")
-    return bool(text) and all(char.isalnum() or char in "-_./:=@+,%+" for char in text)
-
-
-def quote_argv(argv: list[str]) -> str:
-    return " ".join(item if plain(item) else "'" + item.replace("'", "'\\''") + "'" for item in (str(part) for part in argv))
+    executable = sys.executable or "python3"
+    arguments = [str(item) for item in argv]
+    raw = source.encode("utf-8")
+    if len(raw) < MAX_AGENT_ARG:
+        return [executable, "-c", source, *arguments]
+    encoded = base64.b64encode(zlib.compress(raw, 9)).decode("ascii")
+    prefix = "import base64,zlib,os,sys,fcntl,errno\n"
+    launch = (
+        "flags=os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING\n"
+        "try:\n"
+        "    fd=os.memfd_create('obhod-agent',flags|getattr(os,'MFD_NOEXEC_SEAL',0x0008))\n"
+        "except OSError as error:\n"
+        "    if error.errno!=errno.EINVAL:raise\n"
+        "    fd=os.memfd_create('obhod-agent',flags)\n"
+        "os.fchmod(fd,0o600)\n"
+        "stream=os.fdopen(fd,'wb',closefd=False);stream.write(zlib.decompress(base64.b64decode(payload)));stream.close()\n"
+        "fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)\n"
+        "os.lseek(fd,0,os.SEEK_SET);os.set_inheritable(fd,True)\n"
+        "os.execv(sys.executable,[sys.executable,'/proc/self/fd/%d'%fd,*sys.argv[1:]])"
+    )
+    bootstrap = prefix + "payload=%r\n" % encoded + launch
+    if len(bootstrap) < MAX_AGENT_ARG:
+        return [executable, "-c", bootstrap, *arguments]
+    chunks = [encoded[i:i + MAX_AGENT_ARG - 1] for i in range(0, len(encoded), MAX_AGENT_ARG - 1)]
+    bootstrap = prefix + "payload=''.join(sys.argv[1:%d]);del sys.argv[1:%d]\n" % (len(chunks) + 1, len(chunks) + 1) + launch
+    return [executable, "-c", bootstrap, *chunks, *arguments]
 
 
 def verb_of(argv: list[str]) -> str:
@@ -108,24 +127,6 @@ def write_target(argv: list[str]) -> str:
 
 def sudo_prefix() -> list[str]:
     return ["sudo", "-n", "--"]
-
-
-def drop_privs() -> Any:
-    uid = int(os.environ.get("SUDO_UID", "0") or 0)
-    gid = int(os.environ.get("SUDO_GID", "0") or 0)
-    if uid <= 0:
-        return None
-    try:
-        entry = pwd.getpwuid(uid)
-    except KeyError:
-        return None
-    try:
-        os.setgroups(list(os.getgrouplist(entry.pw_name, entry.pw_gid)))
-        os.setgid(gid or entry.pw_gid)
-        os.setuid(uid)
-    except OSError:
-        return None
-    return entry.pw_name
 
 
 def stage_dir() -> str:
@@ -272,6 +273,43 @@ class LocalShell:
             )
         return True
 
+    @staticmethod
+    def _signal_child(child: asyncio.subprocess.Process, sig: int) -> None:
+        try:
+            os.killpg(child.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            try:
+                if child.returncode is None:
+                    child.send_signal(sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    @classmethod
+    async def _stop_child(cls, child: asyncio.subprocess.Process, communication: asyncio.Task[Any]) -> None:
+        cls._signal_child(child, signal.SIGTERM)
+        try:
+            await asyncio.wait_for(asyncio.shield(communication), timeout=30.0)
+        except (asyncio.TimeoutError, OSError):
+            cls._signal_child(child, signal.SIGKILL)
+            try:
+                await communication
+            except OSError:
+                pass
+        finally:
+            await child.wait()
+
+    @staticmethod
+    async def _finish_cancelled(task: asyncio.Task[Any]) -> None:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+        try:
+            task.result()
+        except OSError:
+            pass
+
     async def _spawn(
         self,
         argv: list[str],
@@ -279,34 +317,55 @@ class LocalShell:
         limit: float,
         cwd: str = "",
         stdin_file: str = "",
+        environment: dict[str, str] | None = None,
     ) -> ShellOutput:
         handle = None
         source: Any = asyncio.subprocess.PIPE
         if stdin_file:
             try:
                 handle = open(stdin_file, "rb")
-            except OSError as exc:
-                raise ShellError("the staged payload is gone: %s" % exc) from None
+            except OSError:
+                raise ShellError("the staged payload is unavailable") from None
             source = handle
         try:
-            child = await asyncio.create_subprocess_exec(
+            launch = asyncio.create_task(asyncio.create_subprocess_exec(
                 *argv,
                 stdin=source,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                env=dict(os.environ),
+                env=dict(os.environ) if environment is None else dict(environment),
                 cwd=cwd or None,
-            )
-        except OSError as exc:
-            if handle is not None:
-                handle.close()
-            raise ShellError(f"the command could not start: {exc}") from None
-        try:
-            out, _ = await asyncio.wait_for(child.communicate(None if stdin_file else (stdin if stdin is not None else b"")), limit)
-        except asyncio.TimeoutError:
-            child.kill()
-            await child.wait()
-            raise ShellError(f"the command did not finish within {int(limit)} seconds") from None
+                start_new_session=True,
+            ))
+            try:
+                child = await asyncio.shield(launch)
+            except asyncio.CancelledError:
+                await self._finish_cancelled(launch)
+                if not launch.cancelled() and launch.exception() is None:
+                    child = launch.result()
+                    communication = asyncio.create_task(child.communicate(None if stdin_file else b""))
+                    cleanup = asyncio.create_task(self._stop_child(child, communication))
+                    await self._finish_cancelled(cleanup)
+                raise
+            except OSError as exc:
+                if stdin is not None or stdin_file:
+                    raise ShellError("the command could not start") from None
+                raise ShellError(f"the command could not start: {exc}") from None
+            communication = asyncio.create_task(child.communicate(None if stdin_file else (stdin if stdin is not None else b"")))
+            try:
+                out, _ = await asyncio.wait_for(asyncio.shield(communication), limit)
+            except asyncio.TimeoutError:
+                cleanup = asyncio.create_task(self._stop_child(child, communication))
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    await self._finish_cancelled(cleanup)
+                    raise
+                raise ShellError(f"the command did not finish within {int(limit)} seconds") from None
+            except asyncio.CancelledError:
+                cleanup = asyncio.create_task(self._stop_child(child, communication))
+                await self._finish_cancelled(cleanup)
+                raise
         finally:
             if handle is not None:
                 handle.close()
@@ -329,8 +388,10 @@ class LocalShell:
         probe = await self._helper(mode, [wanted], min(limit, 30.0))
         path, kind = staged_path(probe.text)
         if mode == "read" and path:
-            body = read_body(path)
-            self._drop(path)
+            try:
+                body = read_body(path)
+            finally:
+                self._drop(path)
             if int(probe.code or 0) != 0:
                 return ShellOutput(text=body.decode("utf-8", "replace").strip(), code=int(probe.code or 1))
             final = await self._spawn(sudo_prefix() + argv, body, limit)
@@ -340,14 +401,14 @@ class LocalShell:
         if not path:
             return await self._spawn(sudo_prefix() + argv, stdin, limit)
         try:
-            with open(path, "wb") as stream:
-                stream.write(stdin if stdin is not None else b"")
-        except OSError as exc:
+            try:
+                with open(path, "wb") as stream:
+                    stream.write(stdin if stdin is not None else b"")
+            except OSError:
+                return ShellOutput(text="the payload could not be written", code=1)
+            return await self._spawn(sudo_prefix() + argv, None, limit, stdin_file=path)
+        finally:
             self._drop(path)
-            return ShellOutput(text="the payload could not be written: %s" % exc, code=1)
-        out = await self._spawn(sudo_prefix() + argv, None, limit, stdin_file=path)
-        self._drop(path)
-        return out
 
     def _drop(self, path: str) -> None:
         try:
@@ -355,10 +416,16 @@ class LocalShell:
         except OSError:
             return
 
-    async def run_argv(self, argv: list[str], stdin: bytes | None = None, timeout: float | None = None) -> ShellOutput:
+    async def run_argv(self, argv: list[str], stdin: bytes | None = None, timeout: float | None = None, *,
+                       environment: dict[str, str] | None = None, cwd: str = "") -> ShellOutput:
         self.require_root()
         limit = float(timeout or self.command_timeout)
         items = [str(item) for item in argv]
+        if environment is not None or cwd:
+            if self.escalated:
+                await self.usable_sudo()
+                items = sudo_prefix() + items
+            return await self._spawn(items, stdin, limit, cwd=cwd, environment=environment)
         if not self.escalated:
             return await self._spawn(items, stdin, limit)
         await self.usable_sudo()

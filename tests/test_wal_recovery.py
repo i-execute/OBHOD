@@ -67,13 +67,27 @@ def test_failed_nft_rollback_keeps_wal_and_blocks_next_mutation(tmp_path,monkeyp
     assert exc.value.code=='pending_policy'
 
 
-def test_recovery_replays_frozen_rules_without_regenerating(tmp_path,monkeypatch):
+def test_recovery_verifies_current_safe_renderer_and_replays_exact_frozen_rules(tmp_path,monkeypatch):
     m,flags,policy,body=prepared(tmp_path)
     called=[]
+    checked=[]
+    original=m.rules_text
     monkeypatch.setattr(m,'apply_rules',lambda flags,policy,prepared=None: called.append(prepared))
-    monkeypatch.setattr(m,'rules_text',lambda *args,**kwargs:pytest.fail('unexpected regeneration'))
+    def verify(policy,flags):
+        checked.append((policy,flags))
+        return original(policy,flags)
+    monkeypatch.setattr(m,'rules_text',verify)
     assert m.recover_policy(flags,automatic=True)['policy_recovered']
-    assert called==[body] and not Path(m.wal_path(flags)).exists()
+    assert checked==[(policy,flags)] and called==[body] and not Path(m.wal_path(flags)).exists()
+
+
+def test_recovery_refuses_frozen_rules_from_old_or_changed_renderer(tmp_path,monkeypatch):
+    m,flags,policy,body=prepared(tmp_path)
+    monkeypatch.setattr(m,'apply_rules',lambda *args,**kwargs:pytest.fail('stale WAL changed firewall'))
+    monkeypatch.setattr(m,'rules_text',lambda *args,**kwargs:body+'changed')
+    with pytest.raises(m.DDosError) as exc:m.recover_policy(flags,automatic=True)
+    assert exc.value.code=='stale_recovery'
+    assert Path(m.wal_path(flags)).exists() and not Path(m.conf_path(flags)).exists()
 
 
 def test_uncertain_rollback_changes_wal_to_manual_and_boot_refuses(tmp_path,monkeypatch):

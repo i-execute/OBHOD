@@ -15,6 +15,36 @@ BASELINE = ROOT / "tools" / "obhod_protection.baseline.json"
 PROTECTED = (
     "BOT/antiddos.py",
     "BOT/app.py",
+    "BOT/bootstrap.py",
+    "BOT/telegram.py",
+    "BOT/telegram_payloads.py",
+    "BOT/rich.py",
+    "BOT/ui.py",
+    "BOT/network_input.py",
+    "BOT/network_panel.py",
+    "BOT/network_reconcile.py",
+    "BOT/network_screens.py",
+    "BOT/ftnetwork.py",
+    "BOT/update_supervisor.py",
+    "BOT/dbg.py",
+    "BOT/debug_panel/ddos_actions.py",
+    "BOT/debug_panel/ddos_policy.py",
+    "BOT/debug_panel/rkn_sources.py",
+    "BOT/config.py",
+    "BOT/freeturn.py",
+    "BOT/ftpanel.py",
+    "BOT/main.py",
+    "BOT/panel.py",
+    "BOT/socks5.py",
+    "BOT/egress_probe.py",
+    "BOT/proxy_health.py",
+    "BOT/proxy_health_runtime.py",
+    "BOT/sub_names.py",
+    "BOT/subs.py",
+    "BOT/store.py",
+    "BOT/private_fs.py",
+    "BOT/xray.py",
+    "BOT/xrayrpc.py",
     "BOT/cloudflared.py",
     "BOT/audit.py",
     "BOT/guard.py",
@@ -23,7 +53,13 @@ PROTECTED = (
     "BOT/releases.py",
     "BOT/release_versions.py",
     "BOT/rkn_live.py",
+    "BOT/rkn_protected.py",
+    "BOT/rkn_seed.py",
     "BOT/rkn_update.py",
+    "BOT/rkn_transaction.py",
+    "BOT/fwguard.py",
+    "BOT/portguard.py",
+    "BOT/turnscan.py",
     "BOT/seclog.py",
     "BOT/shell.py",
     "BOT/update.py",
@@ -38,6 +74,11 @@ PROTECTED = (
     "Storage/remote/sub_server.py",
     "Storage/remote/xray_agent.py",
     "Storage/obhod_install.sh",
+    "Storage/obhod.service",
+    "Storage/obhod_setup.py",
+    "requirements.txt",
+    "get.sh",
+    "run.sh",
     "tools/obhod_watchdog.py",
 )
 
@@ -88,7 +129,7 @@ def python_files() -> list[Path]:
             continue
         if not base.is_dir():
             continue
-        out.extend(sorted(base.glob("*.py")))
+        out.extend(sorted(p for p in base.rglob("*.py") if p.is_file() and "__pycache__" not in p.parts))
     return out
 
 
@@ -449,6 +490,65 @@ def check_audit_trail() -> list[str]:
     return problems
 
 
+def check_telegram_transport() -> list[str]:
+    problems = []
+    requirements = read(ROOT / "requirements.txt").lower().splitlines()
+    if not any(line.strip() == "telethon==1.46.0" for line in requirements):
+        problems.append("requirements.txt must pin the reviewed Telethon native-rich transport")
+    if any(line.strip().startswith("goygram") for line in requirements):
+        problems.append("legacy Telegram transport must not be a runtime dependency")
+    for path in python_files():
+        try:
+            tree = ast.parse(read(path))
+        except SyntaxError:
+            problems.append("%s cannot be parsed" % path.relative_to(ROOT))
+            continue
+        for node in ast.walk(tree):
+            modules = [item.name for item in node.names] if isinstance(node, ast.Import) else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+            if any(name.split(".", 1)[0].lower() == "goygram" for name in modules):
+                problems.append("%s imports the legacy Telegram transport" % path.relative_to(ROOT))
+    transport = read(ROOT / "BOT" / "telegram.py")
+    try:
+        calls = [node for node in ast.walk(ast.parse(transport)) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "SetInlineBotResultsRequest"]
+        if not calls:
+            problems.append("native Telegram inline transport must be present")
+        for call in calls:
+            values = {item.arg: item.value.value for item in call.keywords if isinstance(item.value, ast.Constant)}
+            if values.get("private") is not True or type(values.get("cache_time")) is not int or values["cache_time"] != 0:
+                problems.append("native inline responses must be private and never cached")
+    except SyntaxError:
+        problems.append("native Telegram transport must be valid Python")
+    if "O_NOFOLLOW" not in transport or "0o600" not in transport or "0o700" not in transport:
+        problems.append("Telegram session files must keep private no-follow storage")
+    return problems
+
+
+def check_scoped_freeturn_egress() -> list[str]:
+    body = read(ROOT / "Storage" / "remote" / "freeturn_agent.py")
+    problems = []
+    if literal("FT_PROXY_NFT_TABLE", body) != "obhod_ftproxy" or literal("FT_PROXY_LOCK_TABLE", body) != "obhod_ftlock":
+        problems.append("FreeTurn transparent routing must use its dedicated tables, not global protection tables")
+    patterns = (
+        (r"[\"']nft[\"']\s*,\s*[\"']flush[\"']\s*,\s*[\"']ruleset[\"']|\bnft\s+flush\s+ruleset\b", "global nftables flush is forbidden"),
+        (r"[\"']conntrack[\"']\s*,\s*[\"'](?:-F|--flush)[\"']|\bconntrack\s+(?:-F|--flush)(?:\s|$)", "global connection-state flush is forbidden"),
+    )
+    for pattern, reason in patterns:
+        if re.search(pattern, body):
+            problems.append(reason)
+    try:
+        tree = ast.parse(body)
+    except SyntaxError:
+        return problems + ["FreeTurn agent must be valid Python"]
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.List, ast.Tuple)) or not node.elts:
+            continue
+        values = [value.value if isinstance(value, ast.Constant) and isinstance(value.value, str) else None for value in node.elts]
+        if values[0] == "conntrack" and ("-D" in values or "--delete" in values):
+            if not any(flag in values for flag in ("-s", "--orig-src", "--dport", "--orig-port-dst")):
+                problems.append("connection deletion must be constrained to selected source or port")
+    return problems
+
+
 POLICIES = (
     ("dangerous_calls", check_no_dangerous_calls),
     ("firewall_untouched", check_firewall_is_untouched),
@@ -463,6 +563,8 @@ POLICIES = (
     ("no_credentials", check_no_credentials),
     ("subscription_path", check_subscription_path),
     ("audit_trail", check_audit_trail),
+    ("telegram_transport", check_telegram_transport),
+    ("freeturn_egress_scope", check_scoped_freeturn_egress),
 )
 
 
@@ -529,6 +631,8 @@ def verify(path: Path | None = None) -> list[str]:
             findings.append("%s is not in the baseline" % name)
         elif saved[name] != current[name]:
             findings.append("%s changed since the baseline was sealed" % name)
+    for name in sorted(set(saved) - set(PROTECTED)):
+        findings.append("%s is no longer protected" % name)
     saved_policy = body.get("policy") or []
     if sorted(saved_policy) != sorted(name for name, _func in POLICIES):
         findings.append("the policy list changed since the baseline was sealed")

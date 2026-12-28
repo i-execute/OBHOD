@@ -1,23 +1,31 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import ipaddress
 import logging
 import os
 import re
+import secrets
+import stat
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
-from . import antiddos, i18n, inline, portguard, screens, serverless, subs, xscreens
+from . import antiddos, i18n, inline, network_input, portguard, screens, sub_names, subs, xscreens
 from .cloudflared import CloudflaredControl, CloudflaredError
 from .inline import InlineError
 from .models import ModelError
+from .private_fs import open_owned_directory
 from .runtime import literal_hostname, subscription_tag_for
+from .socks5 import Socks5Config, probe_socks5
+from .network_panel import XrayNetworkMixin
 from .scan import CONCURRENCY, ScanError, ScanResult, canonical_kind, kind_has_mldsa, normalize_target, normalize_targets, parse_candidates, probe, scan_targets, security_fit, split_target, top_fastest_targets, vps_subnet_cidr
 from .xray import (
     DEFAULT_IGNOREIP,
+    DEFAULT_NETWORK,
     FINGERPRINTS,
     LOG_LEVELS,
     MASS_FINGERPRINTS,
@@ -31,7 +39,7 @@ from .xray import (
     XHTTP_UPLINK_DATA_PLACEMENTS,
     XHTTP_UPLINK_METHODS,
     XHTTP_INPUT_FIELDS,
-    TUNNEL_HOST_RE,
+    canonical_tunnel_host,
     VERSION_CHOICES,
     VLESS_COMBOS,
     XRAY_VERSION,
@@ -41,7 +49,6 @@ from .xray import (
     XrayState,
     current_funnel_port,
     gen_short_id,
-    inbound_daemon_config,
     link_for,
     new_inbound,
     other_funnel_port,
@@ -87,7 +94,6 @@ GLOBAL_FIELDS = frozenset(
         "xr_sub_announce",
         "xr_tunnel_host",
         "xr_tunnel_key",
-        "xr_tgcloud_key",
         "xr_ban_ip",
         "xr_bantime",
         "xr_ssh_bantime",
@@ -113,6 +119,7 @@ XHTTP_SELECT_OPTIONS = {
     "uplinkDataPlacement": XHTTP_UPLINK_DATA_PLACEMENTS,
 }
 XHTTP_BOOL_OPTIONS = frozenset({"xPaddingObfsMode", "noGRPCHeader", "noSSEHeader"})
+SOCKS5_INPUT_FIELDS = network_input.XRAY_FIELDS
 
 
 class PanelError(Exception):
@@ -121,33 +128,38 @@ class PanelError(Exception):
         self.message = str(message)
 
 
-class XrayPanel:
+class XrayPanel(XrayNetworkMixin):
     def __init__(self, bot: Any, control: XrayControl | None = None) -> None:
         self.bot = bot
         self.control = control or XrayControl()
+        if isinstance(self.control, XrayControl):
+            self.control.expected_network_inbounds = lambda: self.state.inbounds
         self.cloudflared = CloudflaredControl()
         self.core: dict[str, Any] = dict(bot.state.xray.last_core)
         self.draft: dict[str, str] = {}
+        self.socks5_drafts: dict[int, Socks5Config] = {}
+        self.socks5_edits: dict[int, str] = {}
+        self.socks5_deadlines: dict[int, float] = {}
+        self.socks5_pending: set[int] = set()
+        self.network_route_status: dict[int, str] = {}
+        self.network_status_core = self.core
         self.results: list[ScanResult] = [ScanResult.from_dict(item) for item in bot.state.xray.scan_results]
         self.sub_state: dict[str, Any] = {}
         self.tunnel_exit_node: bool = bool(bot.state.xray.tunnel_exit_node)
         self.tunnel_tags: str = str(bot.state.xray.tunnel_tags or "")
         self.tunnel_host_hint: str = ""
-        self.pending_funnel_port: int = 0
+        self.pending_funnel_port = bot.state.xray.tunnel_pending_port
         self.funnel_watch_task: asyncio.Task[None] | None = None
         self.picked_dest: str = ""
         self.picked_sni: str = ""
-        self.wiz_network: str = "raw"
+        self.wiz_network: str = DEFAULT_NETWORK
         self.wiz_target: ScanResult | None = None
         self.last_subnet: str = ""
         self.pending_subnet_targets: list[str] = []
         self.tunnel_key = self.load_tunnel_key()
-        self.tgcloud_token = self.load_tgcloud_token()
         current_hostname = literal_hostname() or str(getattr(bot.state, "hostname", "") or "") or "server"
         self.default_subscription_tag = subscription_tag_for(current_hostname)
-        configured_tag = str(getattr(bot.cfg, "extra", {}).get("OBHOD_TAG", "") or "").strip()
-        if configured_tag and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", configured_tag):
-            configured_tag = ""
+        configured_tag = sub_names.manual_name(getattr(bot.cfg, "extra", {}).get("OBHOD_TAG", ""))
         marker = str(getattr(bot.cfg, "extra", {}).get("OBHOD_TAG_AUTO", "") or "").strip().lower()
         generated_legacy = {"", subscription_tag_for(str(getattr(bot.state, "hostname", "") or "server")), self.default_subscription_tag}
         if marker in {"0", "no", "false", "off", "manual"}:
@@ -157,22 +169,38 @@ class XrayPanel:
         else:
             self.subscription_tag_auto = configured_tag in generated_legacy
         self.subscription_tag = self.default_subscription_tag if self.subscription_tag_auto else (configured_tag or self.default_subscription_tag)
+        self.subscription_save_uncertain = False
         if not configured_tag or (self.subscription_tag_auto and configured_tag != self.subscription_tag):
-            self._store_subscription_tag(self.subscription_tag, automatic=True)
+            self._store_subscription_tag(self.subscription_tag, automatic=self.subscription_tag_auto)
 
-    def _store_subscription_tag(self, tag: str, *, automatic: bool) -> None:
+    def _store_subscription_tag(self, tag: str, *, automatic: bool) -> bool:
+        from .config import ConfigWriteUncertain, write_env_values
+
+        self.subscription_save_uncertain = False
+        path = getattr(self.bot.cfg, "env_path", None)
+        if path is None:
+            return False
+        values = {"OBHOD_TAG": tag, "OBHOD_TAG_AUTO": "1" if automatic else "0"}
         try:
-            from .config import write_env_value
-
-            path = getattr(self.bot.cfg, "env_path", None)
-            if path is None:
-                return
-            write_env_value(path, "OBHOD_TAG", tag)
-            write_env_value(path, "OBHOD_TAG_AUTO", "1" if automatic else "0")
-            self.bot.cfg.extra["OBHOD_TAG"] = tag
-            self.bot.cfg.extra["OBHOD_TAG_AUTO"] = "1" if automatic else "0"
+            write_env_values(path, values)
+        except ConfigWriteUncertain as exc:
+            self.subscription_save_uncertain = True
+            log.warning("subscription name durability could not be confirmed (readback match=%s)", exc.visible)
+            if not exc.visible:
+                return False
         except Exception as exc:
             log.warning("the Xray subscription tag could not be saved: %s", type(exc).__name__)
+            return False
+        self.bot.cfg.extra.update(values)
+        return True
+
+    def subscription_name_notice(self) -> str:
+        key = "XR_SUB_NAME_SET_UNCERTAIN" if self.subscription_save_uncertain else "XR_SUB_NAME_SET"
+        return self.tr()(key, name=self.subscription_title())
+
+    def subscription_name_save_error(self) -> PanelError:
+        key = "XR_SUB_NAME_SAVE_UNCONFIRMED" if self.subscription_save_uncertain else "XR_SUB_NAME_SAVE_FAILED"
+        return PanelError(self.tr()(key))
 
     def refresh_hostname_tag(self, hostname: object) -> bool:
         raw = str(hostname or "").strip()
@@ -181,22 +209,29 @@ class XrayPanel:
         self.default_subscription_tag = subscription_tag_for(raw)
         if not self.subscription_tag_auto or self.subscription_tag == self.default_subscription_tag:
             return False
+        if not self._store_subscription_tag(self.default_subscription_tag, automatic=True):
+            return False
         self.subscription_tag = self.default_subscription_tag
-        self._store_subscription_tag(self.subscription_tag, automatic=True)
         return True
 
     def subscription_title(self) -> str:
         return subs.title_for_tag(self.subscription_tag)
 
     def set_subscription_tag(self, value: str) -> str:
-        tag = str(value or "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", tag):
-            raise PanelError("tag must be 1-32 letters, numbers, dots, underscores or hyphens")
-        path = getattr(self.bot.cfg, "env_path", None)
-        if path is None:
-            raise PanelError("the environment file path is unavailable")
-        self._store_subscription_tag(tag, automatic=False)
+        tag = sub_names.manual_name(value)
+        if not tag:
+            raise PanelError(self.tr()("XR_SUB_NAME_INVALID"))
+        if not self._store_subscription_tag(tag, automatic=False):
+            raise self.subscription_name_save_error()
         self.subscription_tag_auto = False
+        self.subscription_tag = tag
+        return tag
+
+    def reset_subscription_tag(self) -> str:
+        tag = self.default_subscription_tag
+        if not self._store_subscription_tag(tag, automatic=True):
+            raise self.subscription_name_save_error()
+        self.subscription_tag_auto = True
         self.subscription_tag = tag
         return tag
 
@@ -204,57 +239,90 @@ class XrayPanel:
     def state(self) -> XrayState:
         return self.bot.state.xray
 
+    @property
+    def pending_funnel_port(self) -> int:
+        return self.state.tunnel_pending_port
+
+    @pending_funnel_port.setter
+    def pending_funnel_port(self, port: int) -> None:
+        self.state.tunnel_pending_port = int(port) if port in {443, 8443, 10000} else 0
+
     def key_path(self) -> Path:
         return Path(str(getattr(self.bot.cfg, "state_dir", "/var/lib/obhod"))) / "tunnel.key"
 
+    def _read_tunnel_key(self, directory: int) -> str:
+        handle = os.open("tunnel.key", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            info = os.fstat(handle)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077
+                    or info.st_nlink != 1 or info.st_size > 512):
+                raise OSError("unsafe tunnel credential file")
+            value = os.read(handle, 513)
+            if len(value) > 512:
+                raise OSError("oversized tunnel credential file")
+            return value.decode("utf-8").strip()
+        finally:
+            os.close(handle)
+
     def load_tunnel_key(self) -> str:
         try:
-            text = self.key_path().read_text(encoding="utf-8").strip()
-        except OSError:
+            directory = open_owned_directory(self.key_path().parent, reject_shared=True)
+            try:
+                text = self._read_tunnel_key(directory)
+            finally:
+                os.close(directory)
+        except FileNotFoundError:
             text = str(getattr(self.bot, "tunnel_key", "") or "")
+        except (OSError, UnicodeError):
+            log.warning("the tunnel credential file could not be loaded safely")
+            return ""
         key, _ = parse_tailnet_input(text)
         return key
 
     def store_tunnel_key(self, value: str) -> None:
-        path = self.key_path()
-        if not value:
-            try:
-                path.unlink()
-            except OSError:
-                pass
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            stream.write(value)
-        os.chmod(path, 0o600)
-
-    def tgcloud_key_path(self) -> Path:
-        return Path(str(getattr(self.bot.cfg, "state_dir", "/var/lib/obhod"))) / "tgcloud.key"
-
-    def load_tgcloud_token(self) -> str:
         try:
-            token = self.tgcloud_key_path().read_text(encoding="utf-8").strip()
-            app_id, _clean = serverless.token_parts(token)
-            self.state.tgcloud_app_id = app_id
-            return token
-        except (OSError, serverless.ServerlessError):
-            return ""
-
-    def store_tgcloud_token(self, value: str) -> None:
-        path = self.tgcloud_key_path()
-        if not value:
+            directory = open_owned_directory(self.key_path().parent, create=bool(value), reject_shared=True)
+        except FileNotFoundError:
+            if not value:
+                return
+            raise PanelError(self.tr()("DOM_KEY_SAVE_FAILED")) from None
+        except OSError:
+            raise PanelError(self.tr()("DOM_KEY_SAVE_FAILED")) from None
+        temporary = ""
+        try:
+            exists = True
             try:
-                path.unlink()
-            except OSError:
-                pass
-            return
-        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        os.chmod(path.parent, 0o700)
-        handle = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            stream.write(value)
-        os.chmod(path, 0o600)
+                self._read_tunnel_key(directory)
+            except FileNotFoundError:
+                exists = False
+            if not value:
+                if exists:
+                    os.unlink("tunnel.key", dir_fd=directory)
+                    os.fsync(directory)
+                return
+            if len(value.encode("utf-8")) > 512:
+                raise OSError("oversized tunnel credential")
+            candidate = ".tunnel.key." + secrets.token_hex(16)
+            handle = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=directory)
+            temporary = candidate
+            with os.fdopen(handle, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(value.encode("utf-8"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, "tunnel.key", src_dir_fd=directory, dst_dir_fd=directory)
+            temporary = ""
+            os.fsync(directory)
+        except (OSError, UnicodeError):
+            raise PanelError(self.tr()("DOM_KEY_SAVE_FAILED")) from None
+        finally:
+            if temporary:
+                try:
+                    os.unlink(temporary, dir_fd=directory)
+                except OSError:
+                    log.warning("the temporary tunnel credential could not be removed")
+            os.close(directory)
 
     def dom_screen(self, view: Any, tunnel: Any = None, key_mask: str = "") -> Any:
         return xscreens.domain_screen(view, tunnel, key_mask or self.key_mask())
@@ -269,8 +337,7 @@ class XrayPanel:
         state = self.state
         if not state.tunnel_enabled:
             return ""
-        host = (state.tunnel_host or "").strip().lower()
-        return host if TUNNEL_HOST_RE.match(host) else ""
+        return canonical_tunnel_host(state.tunnel_host)
 
     def require_domain(self) -> str:
         host = self.public_domain()
@@ -294,10 +361,11 @@ class XrayPanel:
         item = xscreens.XrayView(state=self.state, core=dict(self.core), notice=notice, error=error, lang=self.bot.state.language)
         item.draft = dict(self.draft)
         item.address = self.address()
+        item.network_address = str(getattr(self.bot, "current_egress_ip", "") or "")
+        self.refresh_network_status_view()
+        item.network_route_status = dict(self.network_route_status)
         item.bundle = self.sub_bundle()
         item.key_mask = self.key_mask()
-        item.serverless_status = str(getattr(self.bot, "serverless_status", {}).get("status", "unknown"))
-        item.serverless_token_set = bool(self.tgcloud_token)
         item.picked_dest = self.picked_dest
         item.picked_sni = self.picked_sni
         item.vps_subnet = vps_subnet_cidr(item.address)
@@ -325,16 +393,9 @@ class XrayPanel:
                 log.warning("link failed: %s", exc)
         return out
 
-    def link_of(self, inbound: XrayInbound, email: str) -> str:
-        client = inbound.client(email)
-        if client is None:
-            return ""
-        try:
-            return link_for(inbound, client, self.address(), inbound.port)
-        except XrayError:
-            return ""
-
     def sub_url(self, email: str) -> tuple[str, str]:
+        if self.state.tunnel_host and not canonical_tunnel_host(self.state.tunnel_host):
+            return "", ""
         sub = self.state.subscription_of(email)
         if sub is None:
             return "", ""
@@ -408,7 +469,7 @@ class XrayPanel:
             return
         if head == "custom":
             if arg1 != "open" or not self.draft:
-                self.draft = {"network": "raw", "security": "reality", "port": str(self.next_port())}
+                self.draft = {"network": DEFAULT_NETWORK, "security": "reality", "port": str(self.next_port())}
             await self.render(chat_id, msg_id, xscreens.custom_menu(self.view()))
             return
         if head == "cyc":
@@ -429,6 +490,9 @@ class XrayPanel:
             return
         if head == "inapply":
             await self.apply_inbound_changes(chat_id, msg_id, arg1)
+            return
+        if head == "net":
+            await self.socks5_action(chat_id, msg_id, arg1, arg2, parts[4] if len(parts) > 4 else "")
             return
         if head == "xh":
             await self.xhttp_action(
@@ -508,8 +572,8 @@ class XrayPanel:
         self.draft["security"] = "reality"
         if key != "network":
             return
-        current = self.draft.get("network", NETWORKS[0])
-        index = NETWORKS.index(current) if current in NETWORKS else 0
+        current = self.draft.get("network", DEFAULT_NETWORK)
+        index = NETWORKS.index(current) if current in NETWORKS else NETWORKS.index(DEFAULT_NETWORK)
         self.draft["network"] = NETWORKS[(index + 1) % len(NETWORKS)]
 
     async def ensure_core_probed(self) -> None:
@@ -518,7 +582,7 @@ class XrayPanel:
         if not isinstance(self.control, XrayControl) or os.geteuid() != 0:
             return
         try:
-            probed = await self.control.probe(self.bot.state.ssh)
+            probed = await self._probe_network_core()
         except (RpcError, OSError):
             return
         self.core = state_report(probed)
@@ -536,6 +600,7 @@ class XrayPanel:
             return
         try:
             await self.ensure_core_probed()
+            await self.require_protected_route_safe()
             if "daemons" not in self.core:
                 log.warning("automatic Xray apply skipped: deployment mode could not be determined")
             elif self.core.get("daemons"):
@@ -551,7 +616,8 @@ class XrayPanel:
                     self.bot.state.last_probe = dict(self.core)
                     self.save()
         except Exception as exc:
-            log.debug("auto apply skipped: %s", exc)
+            detail = self.tr()("XR_SOCKS5_CONFIG_FAILED") if any(item.socks5.enabled for item in self.state.inbounds) else str(exc)
+            log.debug("auto apply skipped: %s", detail)
         ddos_state = getattr(self.bot, "ddos_state", None)
         guard = getattr(self.bot, "guard", None)
         if ddos_state is not None and getattr(ddos_state, "enabled", False) and guard is not None:
@@ -568,32 +634,9 @@ class XrayPanel:
             inbound.dirty = True
 
     async def push_subs_live(self, force: bool = False) -> None:
-        subs_sync_fn = getattr(self.bot, "subs_sync", None)
-        if callable(subs_sync_fn):
-            try:
-                try:
-                    res = subs_sync_fn(force=force)
-                except TypeError:
-                    res = subs_sync_fn()
-                if inspect.isawaitable(res):
-                    await res
-            except Exception as exc:
-                log.debug("subs sync skipped: %s", exc)
-        if bool(self.state.tunnel_enabled and self.state.public_base()):
-            host = self.state.address(self.address())
-            if host and hasattr(self.control, "sub_sync"):
-                self.state.ensure_sub_all()
-                port = self.ensure_random_sub_port()
-                domain = (self.state.tunnel_host or "").split(":", 1)[0]
-                registry = self.state.sub_registry(host, [], title=self.subscription_title())
-                try:
-                    if not self.state.sub_enabled and hasattr(self.control, "sub_install"):
-                        await self.control.sub_install(self.bot.state.ssh, port, domain)
-                        self.state.sub_enabled = True
-                    await self.control.sub_sync(self.bot.state.ssh, registry, port, domain)
-                    self.save()
-                except Exception as exc:
-                    log.debug("remote sub_sync skipped: %s", exc)
+        if not self.state.tunnel_enabled or self.state.tunnel_expired or not self.state.public_base():
+            return
+        await self.bot.subs_sync(force=force, install=not self.state.sub_enabled)
 
     async def probe_reality_values(
         self, host: str, port: int, sni: str, kind: str = "reality"
@@ -712,7 +755,7 @@ class XrayPanel:
                 self.core = state_report(stopped)
                 self.bot.state.last_probe = dict(self.core)
         if hasattr(self.control, "probe"):
-            probed = await self.control.probe(self.bot.state.ssh)
+            probed = await self._probe_network_core()
             self.core = state_report(probed)
             self.bot.state.last_probe = dict(self.core)
         self.save()
@@ -765,6 +808,7 @@ class XrayPanel:
             apply = getattr(self.control, "apply", None)
             if not callable(apply):
                 return
+            await self.require_protected_route_safe()
             applied = await apply(self.bot.state.ssh, self.state.to_config(), version=self.state.install_version())
             self.core = state_report(applied)
             self.bot.state.last_probe = dict(self.core)
@@ -804,28 +848,42 @@ class XrayPanel:
         return ""
 
     async def deploy_inbound_daemon(self, inbound: XrayInbound) -> None:
-        if inbound.security == "reality":
-            _result, target_error = await self.probe_reality_inbound(inbound)
-            if target_error:
-                raise PanelError("REALITY preflight failed: " + target_error)
-        cfg_text = inbound_daemon_config(
-            inbound,
-            log_level=self.state.log_level,
-            dns_servers=list(self.state.dns_servers or []),
-            mask_address=self.state.effective_mask_address(),
-            access_log=self.state.effective_access_log(),
-        )
+        try:
+            await self._refresh_network_mode()
+            await self.require_protected_route_safe(self.state.inbounds if self._legacy_monolith() else [inbound])
+            if inbound.security == "reality":
+                _result, target_error = await self.probe_reality_inbound(inbound)
+                if target_error:
+                    raise PanelError("REALITY preflight failed: " + target_error)
+            if self._legacy_monolith():
+                if self._other_dirty_inbounds(inbound):
+                    raise PanelError(self.tr()("XR_MONOLITH_DIRTY"))
+                self._assert_monolith_ownership(inbound, allow_target_change=True)
+                target = copy.deepcopy(inbound)
+                target.enable = True
+                cfg_text = self._monolith_config(target)
+                applied = await self.control.apply(self.bot.state.ssh, cfg_text, version=self.state.install_version())
+            elif self._uses_inbound_daemons():
+                applied = await self.control.inbound_apply(
+                    self.bot.state.ssh, inbound.id, self._socks5_daemon_config(inbound),
+                    remark=inbound.remark, version=self.state.install_version(),
+                )
+            else:
+                raise PanelError("the Xray inbound deployment mode could not be determined")
+        except (RpcError, XrayError):
+            if inbound.socks5.enabled:
+                raise PanelError(self.tr()("XR_SOCKS5_CONFIG_FAILED")) from None
+            raise
+        self.core = state_report(applied)
+        if isinstance(self.control, XrayControl) and inbound.socks5.enabled:
+            target = copy.deepcopy(inbound)
+            target.enable = True
+            self.core = state_report(await self._probe_network_core(target))
+            if not self._mode_verified(target, target.socks5):
+                await self._quarantine_one(target)
+                raise PanelError(self.tr()("XR_NETWORK_RUNTIME_MISMATCH"))
+        self.bot.state.last_probe = dict(self.core)
         self.register_ddos_port(inbound.port)
-        if hasattr(self.control, "inbound_apply"):
-            applied = await self.control.inbound_apply(
-                self.bot.state.ssh,
-                inbound.id,
-                cfg_text,
-                remark=inbound.remark,
-                version=self.state.install_version(),
-            )
-            self.core = state_report(applied)
-            self.bot.state.last_probe = dict(self.core)
         ddos_state = getattr(self.bot, "ddos_state", None)
         guard = getattr(self.bot, "guard", None)
         if ddos_state is not None and getattr(ddos_state, "enabled", False) and guard is not None:
@@ -843,10 +901,7 @@ class XrayPanel:
         t = self.tr()
         if errors:
             return t("SUBS_VERIFY_FAILED", details="; ".join(errors))
-        configured = bool(
-            (self.state.tunnel_enabled and self.state.public_base())
-            or (self.state.tgcloud_app_id and self.tgcloud_token)
-        )
+        configured = bool(self.state.tunnel_enabled and self.state.public_base())
         if not configured:
             return t("SUBS_PROVIDER_REQUIRED")
         if not good:
@@ -877,7 +932,7 @@ class XrayPanel:
             await self.render(chat_id, msg_id, xscreens.wiz_scan_screen(self.view(), self.wiz_network, self.results))
             return
         if action == "back":
-            await self.render(chat_id, msg_id, xscreens.wiz_scan_screen(self.view(), self.wiz_network or "raw", self.results))
+            await self.render(chat_id, msg_id, xscreens.wiz_scan_screen(self.view(), self.wiz_network or DEFAULT_NETWORK, self.results))
             return
         if action == "scan":
             if arg1 == "vps":
@@ -888,7 +943,7 @@ class XrayPanel:
                         msg_id,
                         xscreens.wiz_scan_screen(
                             self.view(error="server public IPv4 is not detected; enter CIDR manually"),
-                            self.wiz_network or "raw",
+                            self.wiz_network or DEFAULT_NETWORK,
                             self.results,
                         ),
                     )
@@ -899,7 +954,7 @@ class XrayPanel:
             self.last_subnet = ""
             targets = list(self.state.scan_targets or self.state.candidates())
             if not targets:
-                await self.render(chat_id, msg_id, xscreens.wiz_scan_screen(self.view(error="add an owner-controlled target or enter a target/SNI to probe"), self.wiz_network or "raw", self.results))
+                await self.render(chat_id, msg_id, xscreens.wiz_scan_screen(self.view(error="add an owner-controlled target or enter a target/SNI to probe"), self.wiz_network or DEFAULT_NETWORK, self.results))
                 return
             await self.run_wizard_scan(chat_id, msg_id, targets)
             return
@@ -918,13 +973,13 @@ class XrayPanel:
             chosen, probe_error = await self.probe_reality_values(host, port, sni, "reality")
             if probe_error or chosen is None:
                 self.wiz_target = None
-                await self.render(chat_id, msg_id, xscreens.wiz_scan_screen(self.view(error=probe_error or "the target probe failed"), self.wiz_network or "raw", self.results))
+                await self.render(chat_id, msg_id, xscreens.wiz_scan_screen(self.view(error=probe_error or "the target probe failed"), self.wiz_network or DEFAULT_NETWORK, self.results))
                 return
             self.wiz_target = chosen
             dest_host, dest_port = split_target(chosen.target)
             self.picked_dest = f"[{dest_host}]:{dest_port}" if ":" in dest_host else f"{dest_host}:{dest_port}"
             self.picked_sni = sni
-            await self.render(chat_id, msg_id, xscreens.wiz_sec_screen(self.view(), self.wiz_network or "raw", chosen, ctx="wiz"))
+            await self.render(chat_id, msg_id, xscreens.wiz_sec_screen(self.view(), self.wiz_network or DEFAULT_NETWORK, chosen, ctx="wiz"))
             return
         if action == "make":
             await self.finish_wizard_inbound(chat_id, msg_id, arg1)
@@ -954,7 +1009,7 @@ class XrayPanel:
                 concurrency=48 if has_subnet else CONCURRENCY,
             )
         except (OSError, ValueError, ScanError) as exc:
-            await self.render(chat_id, msg_id, xscreens.wiz_scan_screen(self.view(error=str(exc)), self.wiz_network or "raw", self.results))
+            await self.render(chat_id, msg_id, xscreens.wiz_scan_screen(self.view(error=str(exc)), self.wiz_network or DEFAULT_NETWORK, self.results))
             return
         self.results = results
         self.save()
@@ -962,12 +1017,12 @@ class XrayPanel:
         await self.render(
             chat_id,
             msg_id,
-            xscreens.wiz_scan_screen(self.view(notice=t("NOTICE_SCAN_DONE", good=good, total=len(results))), self.wiz_network or "raw", results),
+            xscreens.wiz_scan_screen(self.view(notice=t("NOTICE_SCAN_DONE", good=good, total=len(results))), self.wiz_network or DEFAULT_NETWORK, results),
         )
 
     async def finish_wizard_inbound(self, chat_id: int, msg_id: int, raw_kind: str) -> None:
         t = self.tr()
-        network = self.wiz_network if self.wiz_network in NETWORKS else "raw"
+        network = self.wiz_network if self.wiz_network in NETWORKS else DEFAULT_NETWORK
         try:
             kind = canonical_kind(raw_kind or "reality")
         except ValueError:
@@ -1059,7 +1114,7 @@ class XrayPanel:
 
     async def create_custom(self, chat_id: int, msg_id: int) -> None:
         draft = dict(self.draft)
-        network = draft.get("network", "raw")
+        network = draft.get("network", DEFAULT_NETWORK)
         security = draft.get("security", "reality")
         if network not in NETWORKS:
             raise PanelError(f"the network {network} is not supported")
@@ -1105,7 +1160,11 @@ class XrayPanel:
 
     async def open_inbound(self, chat_id: int, msg_id: int, ident: str) -> None:
         inbound = self.get(ident)
+        self.clear_socks5_draft(inbound.id)
         await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(), inbound))
+
+    async def _socks5_probe(self, config: Socks5Config, **kwargs: Any) -> Any:
+        return await probe_socks5(config, **kwargs)
 
     def xhttp_validation_error(self, field_key: str, exc: XrayError) -> PanelError:
         t = self.tr()
@@ -1265,14 +1324,26 @@ class XrayPanel:
         inbound = self.get(ident)
         t = self.tr()
         await self.render(chat_id, msg_id, xscreens.busy_screen(t("BUSY_INBOUND_STOP"), self.bot.state.language))
-        if hasattr(self.control, "inbound_stop"):
-            try:
+        try:
+            await self._refresh_network_mode()
+            if self._legacy_monolith():
+                if self._other_dirty_inbounds(inbound):
+                    raise PanelError(t("XR_MONOLITH_DIRTY"))
+                self._assert_monolith_ownership(inbound, allow_target_change=True)
+                target = copy.deepcopy(inbound)
+                target.enable = False
+                await self.require_protected_route_safe()
+                stopped = await self.control.apply(self.bot.state.ssh, self._monolith_config(target), version=self.state.install_version())
+            elif callable(getattr(self.control, "inbound_stop", None)):
                 stopped = await self.control.inbound_stop(self.bot.state.ssh, inbound.id)
-                self.core = state_report(stopped)
-                self.bot.state.last_probe = dict(self.core)
-            except RpcError as exc:
-                await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(error=exc.message), inbound))
-                return
+            else:
+                raise PanelError(t("XR_SOCKS5_CONFIG_FAILED"))
+            self.core = state_report(stopped)
+            self.bot.state.last_probe = dict(self.core)
+        except (RpcError, XrayError, PanelError) as exc:
+            message = t("XR_SOCKS5_CONFIG_FAILED") if inbound.socks5.enabled and not isinstance(exc, PanelError) else str(exc)
+            await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(error=message), inbound))
+            return
         inbound.enable = False
         inbound.dirty = False
         self.save()
@@ -1333,14 +1404,23 @@ class XrayPanel:
         verification_error = await self.verify_subscriptions_after_inbound_change()
         await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(notice=self.tr()("NOTICE_KEYS_REGEN"), error=verification_error), inbound))
 
-    def ensure_random_sub_port(self) -> int:
+    def ensure_random_sub_port(self, occupied: Any = ()) -> int:
         current = int(self.state.sub_port or 0)
-        if current in {0, 80, 443, SUB_PORT}:
-            used = set(self.state.ports()) | {int(self.state.api_port)}
+        established = bool(self.state.sub_enabled or self.state.tunnel_host)
+        if not 1 <= current <= 65535 or current in {80, 443} or (not established and (current == SUB_PORT or current in occupied)):
+            used = set(self.state.ports()) | {int(self.state.api_port)} | set(occupied)
             current = random_port(used)
         self.state.sub_port = current
         self.bot.state.sub_port = current
         return current
+
+    async def prepare_sub_port(self) -> int:
+        previous = self.state.sub_port
+        occupied = {owner.port for owner in await self.live_owners()}
+        selected = self.ensure_random_sub_port(occupied)
+        if selected != previous:
+            self.save()
+        return selected
 
     def adopt_public_ip(self, candidate: object) -> bool:
         raw = str(candidate or "").strip()
@@ -1386,6 +1466,11 @@ class XrayPanel:
         return self.adopt_public_ip(getattr(tunnel, "public_ip", "")) or changed
 
     async def call_tunnel_up(self, key: str, host_hint: str, port: int, https_port: int) -> Any:
+        if self.state.tunnel_host and not canonical_tunnel_host(self.state.tunnel_host):
+            raise PanelError(self.tr()("DOM_HOST_BAD"))
+        if not self.state.tunnel_enabled or https_port != current_funnel_port(self.state.tunnel_host):
+            self.pending_funnel_port = https_port
+            self.save()
         kwargs: dict[str, Any] = {
             "https_port": https_port,
             "auto_install": True,
@@ -1393,7 +1478,12 @@ class XrayPanel:
         }
         if self.tunnel_tags:
             kwargs["tags"] = self.tunnel_tags
-        return await self.control.tunnel_up(self.bot.state.ssh, key, host_hint, port, **kwargs)
+        try:
+            return await self.control.tunnel_up(self.bot.state.ssh, key, host_hint, port, **kwargs)
+        except RpcError:
+            raise
+        except Exception:
+            raise RpcError("the Tailscale operation failed", "transport") from None
 
     def approval_note_for(self, url: str = "", step: str = "") -> str:
         t = self.tr()
@@ -1407,12 +1497,18 @@ class XrayPanel:
     def stop_funnel_autopilot(self) -> None:
         task = self.funnel_watch_task
         self.funnel_watch_task = None
-        if task is not None and not task.done():
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if task is not None and not task.done() and task is not current:
             task.cancel()
 
     def start_funnel_autopilot(self, chat_id: int, msg_id: int, port: int, https_port: int = 0) -> None:
         self.stop_funnel_autopilot()
         if getattr(self.bot, "app", None) is None or msg_id <= 0 or not self.state.tunnel_approval_url:
+            return
+        if self.state.tunnel_host and not canonical_tunnel_host(self.state.tunnel_host):
             return
         try:
             loop = asyncio.get_running_loop()
@@ -1424,13 +1520,17 @@ class XrayPanel:
         chosen_https = int(https_port or self.pending_funnel_port or random_funnel_port())
         for step_idx in range(85):
             await asyncio.sleep(3.5)
-            if self.state.tunnel_enabled:
+            if self.state.tunnel_enabled or (self.state.tunnel_host and not canonical_tunnel_host(self.state.tunnel_host)):
                 return
             try:
                 tunnel = await self.control.tunnel_status(self.bot.state.ssh)
             except (RpcError, OSError):
                 tunnel = None
             if tunnel is not None and getattr(tunnel, "url", ""):
+                previous = canonical_tunnel_host(self.state.tunnel_host)
+                if isinstance(self.control, XrayControl) and previous and self.confirmed_tunnel_domain(tunnel, port) != previous:
+                    await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(error=self.tr()("SUBS_OWNER_UNVERIFIED")), self.sub_rows()))
+                    return
                 ready_notice, err = await self.finalize_tunnel_subs(tunnel, port)
                 await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(notice=ready_notice, error=err), self.sub_rows()))
                 return
@@ -1445,6 +1545,10 @@ class XrayPanel:
                     continue
                 except OSError:
                     continue
+                previous = canonical_tunnel_host(self.state.tunnel_host)
+                if isinstance(self.control, XrayControl) and previous and self.confirmed_tunnel_domain(up_tunnel, port) != previous:
+                    await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(error=self.tr()("SUBS_OWNER_UNVERIFIED")), self.sub_rows()))
+                    return
                 ready_notice, err = await self.finalize_tunnel_subs(up_tunnel, port)
                 await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(notice=ready_notice, error=err), self.sub_rows()))
                 return
@@ -1463,31 +1567,52 @@ class XrayPanel:
             return t("DOM_KEY_API_WRONG")
         if code_name == "funnel_disabled":
             expiry = str(meta.get("key_expiry", "") or "").strip()
-            if expiry:
+            if expiry == "never" or re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})", expiry):
                 self.state.tunnel_key_expiry = expiry[:32]
-            self.state.tunnel_expired = bool(meta.get("expired", False))
+            self.state.tunnel_expired = meta.get("expired") is True
             self.state.tunnel_enabled = False
             self.state.tunnel_backend = "Running"
-            self.state.tunnel_approval_url = str(meta.get("approval_url", "") or "")[:200]
-            hp = int(meta.get("https_port", 0) or 0)
+            approval = str(meta.get("approval_url", "") or "")[:200]
+            decoded = unquote(approval).lower()
+            valid_approval = re.fullmatch(r"https://(?:login|console)\.tailscale\.com/[^\s\"'<>]+", approval)
+            self.state.tunnel_approval_url = approval if valid_approval and "tskey-" not in decoded else ""
+            raw_port = meta.get("https_port", 0)
+            hp = raw_port if type(raw_port) is int and raw_port in {443, 8443, 10000} else 0
             if hp:
                 self.pending_funnel_port = hp
             self.adopt_public_ip(meta.get("public_ip", ""))
             self.save()
             return self.approval_note_for(self.state.tunnel_approval_url, str(meta.get("step", "") or ""))
-        return exc.message
+        return t("DOM_OPERATION_TIMEOUT" if code_name == "timeout" else "DOM_OPERATION_FAILED")
+
+    def confirmed_tunnel_domain(self, tunnel: Any, port: int) -> str:
+        confirmed = str(getattr(tunnel, "url", "") or "").strip().lower()
+        domain = canonical_tunnel_host(confirmed.removeprefix("https://").removesuffix("/"))
+        if not confirmed.startswith("https://") or not getattr(tunnel, "funnel", False) or not domain:
+            return ""
+        actual_port = getattr(tunnel, "backend_port", 0)
+        actual_https = getattr(tunnel, "https_port", 0)
+        if isinstance(self.control, XrayControl):
+            hostname = canonical_tunnel_host(getattr(tunnel, "hostname", ""))
+            if (not getattr(tunnel, "installed", False) or getattr(tunnel, "backend", "") != "Running"
+                    or getattr(tunnel, "expired", False) or hostname != domain.split(":", 1)[0]
+                    or type(actual_port) is not int or actual_port != int(port)
+                    or type(actual_https) is not int or actual_https != current_funnel_port(domain)):
+                return ""
+        if (actual_port and actual_port != int(port)) or (actual_https and current_funnel_port(domain) != actual_https):
+            return ""
+        return domain
 
     async def finalize_tunnel_subs(self, tunnel: Any, port: int, raw_host: str = "") -> tuple[str, str]:
         t = self.tr()
-        domain = ""
-        if getattr(tunnel, "url", ""):
-            domain = str(tunnel.url).strip().lower().removeprefix("https://").removeprefix("http://").strip("/")
-        if not domain or not TUNNEL_HOST_RE.match(domain):
-            candidate = str(getattr(tunnel, "hostname", "") or raw_host).strip().lower().rstrip(".")
-            if candidate and TUNNEL_HOST_RE.match(candidate):
-                domain = candidate
+        if self.state.tunnel_host and not canonical_tunnel_host(self.state.tunnel_host):
+            return "", t("DOM_HOST_BAD")
+        domain = self.confirmed_tunnel_domain(tunnel, port)
         if not domain:
             return "", t("DOM_REQUIRED")
+        previous = canonical_tunnel_host(self.state.tunnel_host)
+        if isinstance(self.control, XrayControl) and previous and previous.split(":", 1)[0] != domain.split(":", 1)[0]:
+            return "", t("SUBS_OWNER_UNVERIFIED")
         self.stop_funnel_autopilot()
         self.state.sub_port = int(port)
         self.bot.state.sub_port = int(port)
@@ -1500,18 +1625,22 @@ class XrayPanel:
             self.state.tunnel_backend = "Running"
         await self.ensure_core_probed()
         self.state.ensure_sub_all()
-        try:
-            await self.control.sub_install(self.bot.state.ssh, port, domain)
-            registry = self.state.sub_registry(self.state.address(self.address()), [], title=self.subscription_title())
-            await self.control.sub_sync(self.bot.state.ssh, registry, port, domain)
-        except (RpcError, OSError) as exc:
+        if not await self.bot.subs_sync(force=True, install=True):
             self.save()
-            return "", str(getattr(exc, "message", exc))
-        self.state.sub_enabled = True
-        self.save()
-        return t("DOM_READY"), ""
+            return "", t("NOTICE_SUBS_NO_PORT")
+        if not isinstance(self.control, XrayControl):
+            return t("DOM_LISTENER_UNVERIFIED"), ""
+        bundle = self.sub_bundle()
+        if bundle is None or not bundle.links:
+            return t("DOM_LISTENER_UNVERIFIED"), ""
+        good, errors = await self.check_public_subscriptions()
+        if good and not errors:
+            return t("DOM_READY"), ""
+        return t("DOM_LISTENER_UNVERIFIED"), ""
 
     async def refresh_tunnel_meta(self) -> bool:
+        if self.state.tunnel_host and not canonical_tunnel_host(self.state.tunnel_host):
+            return False
         if not (
             self.state.tunnel_enabled
             or self.state.tunnel_host
@@ -1528,8 +1657,11 @@ class XrayPanel:
         if not self.state.tunnel_enabled and getattr(tunnel, "url", ""):
             port = int(self.state.sub_port or 0)
             if port in {0, 80, 443}:
-                port = self.ensure_random_sub_port()
+                port = await self.prepare_sub_port()
             self.bot.state.sub_port = port
+            if isinstance(self.control, XrayControl) and old_host and self.confirmed_tunnel_domain(tunnel, port) != canonical_tunnel_host(old_host):
+                self.save()
+                return changed
             await self.finalize_tunnel_subs(tunnel, port)
             return changed or self.state.tunnel_host != old_host
         self.save()
@@ -1537,11 +1669,11 @@ class XrayPanel:
 
     async def setup_domain_subs(self) -> tuple[str, str]:
         t = self.tr()
-        port = self.ensure_random_sub_port()
-        await self.ensure_core_probed()
-        raw_host = (self.state.tunnel_host or "").strip().lower()
-        if raw_host and not TUNNEL_HOST_RE.match(raw_host):
+        raw_host = canonical_tunnel_host(self.state.tunnel_host)
+        if self.state.tunnel_host and not raw_host:
             return "", t("DOM_HOST_BAD")
+        port = await self.prepare_sub_port()
+        await self.ensure_core_probed()
         host_hint = raw_host.split(":", 1)[0] if raw_host else self.tunnel_host_hint
         funnel_port = self.pending_funnel_port or current_funnel_port(raw_host) or random_funnel_port()
         self.pending_funnel_port = funnel_port
@@ -1550,6 +1682,32 @@ class XrayPanel:
         except RpcError as exc:
             return "", self.handle_tunnel_error(exc)
         return await self.finalize_tunnel_subs(tunnel, port, raw_host)
+
+    async def disable_subscription_funnel(self, force: bool = False) -> None:
+        self.stop_funnel_autopilot()
+        async with self.bot.subs_lock:
+            await network_input.finish_transaction(self._disable_subscription_funnel_locked(force))
+
+    async def _disable_subscription_funnel_locked(self, force: bool) -> None:
+        if force or self.state.tunnel_enabled:
+            tunnel = await self.control.tunnel_down(self.bot.state.ssh)
+            if getattr(tunnel, "funnel", False) or getattr(tunnel, "url", ""):
+                raise PanelError(self.tr()("DOM_OFF_UNCONFIRMED"))
+            self.state.tunnel_enabled = False
+            self.state.tunnel_approval_url = ""
+            self.pending_funnel_port = 0
+            self.sync_tunnel_meta(tunnel)
+            self.save()
+        if force or self.state.sub_enabled or self.bot.subs_install_pending:
+            result = await self.control.sub_stop(self.bot.state.ssh, self.state.sub_port)
+            if result.listening:
+                self.state.sub_enabled = True
+                self.save()
+                raise PanelError(self.tr()("DOM_OFF_UNCONFIRMED"))
+            self.state.sub_enabled = False
+        self.bot.subs_digest = ""
+        self.bot.subs_install_pending = False
+        self.save()
 
     async def tunnel_action(self, chat_id: int, msg_id: int, action: str) -> None:
         t = self.tr()
@@ -1562,8 +1720,8 @@ class XrayPanel:
                 await self.render(chat_id, msg_id, self.dom_screen(self.view(error=exc.message), None))
                 return
         elif action == "up":
-            raw_host = (self.state.tunnel_host or "").strip().lower()
-            if raw_host and not TUNNEL_HOST_RE.match(raw_host):
+            raw_host = canonical_tunnel_host(self.state.tunnel_host)
+            if self.state.tunnel_host and not raw_host:
                 await self.render(chat_id, msg_id, self.dom_screen(self.view(error=t("DOM_HOST_BAD")), None))
                 return
             has_live_node = bool(self.state.tunnel_key_expiry and not self.state.tunnel_expired)
@@ -1573,7 +1731,7 @@ class XrayPanel:
             await self.render(chat_id, msg_id, xscreens.busy_screen(t("BUSY_TUNNEL_UP"), self.bot.state.language))
             port = int(self.state.sub_port or 0)
             if port in {0, 80, 443}:
-                port = self.ensure_random_sub_port()
+                port = await self.prepare_sub_port()
             self.bot.state.sub_port = port
             key_arg = "" if has_live_node else self.tunnel_key
             host_arg = raw_host or self.tunnel_host_hint
@@ -1591,11 +1749,14 @@ class XrayPanel:
             await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(notice=ready_notice, error=err), self.sub_rows()))
             return
         elif action == "port":
-            raw_host = (self.state.tunnel_host or "").strip().lower()
+            raw_host = canonical_tunnel_host(self.state.tunnel_host)
+            if self.state.tunnel_host and not raw_host:
+                await self.render(chat_id, msg_id, self.dom_screen(self.view(error=t("DOM_HOST_BAD")), None))
+                return
             target_port = other_funnel_port(current_funnel_port(raw_host))
             port = int(self.state.sub_port or 0)
             if port in {0, 80, 443}:
-                port = self.ensure_random_sub_port()
+                port = await self.prepare_sub_port()
             self.bot.state.sub_port = port
             host_arg = raw_host.split(":", 1)[0] if raw_host else self.tunnel_host_hint
             self.pending_funnel_port = target_port
@@ -1611,21 +1772,11 @@ class XrayPanel:
             await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(notice=shown or ready_notice, error=err), self.sub_rows()))
             return
         elif action == "off":
-            self.stop_funnel_autopilot()
             try:
-                tunnel = await self.control.tunnel_down(self.bot.state.ssh)
-            except RpcError as exc:
-                await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(error=exc.message), self.sub_rows()))
+                await self.disable_subscription_funnel(force=True)
+            except (RpcError, PanelError, OSError):
+                await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(error=t("DOM_OFF_UNCONFIRMED")), self.sub_rows()))
                 return
-            self.state.tunnel_enabled = False
-            self.sync_tunnel_meta(tunnel)
-            if self.state.sub_enabled:
-                self.state.sub_enabled = False
-                try:
-                    await self.control.sub_stop(self.bot.state.ssh, self.state.sub_port)
-                except RpcError:
-                    pass
-            self.save()
             await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(notice=t("DOM_OFF_DONE")), self.sub_rows()))
             return
         else:
@@ -1637,7 +1788,7 @@ class XrayPanel:
                 return
             self.sync_tunnel_meta(tunnel)
             self.save()
-        notice = t("DOM_READY") if tunnel is not None and tunnel.healthy() else ""
+        notice = t("DOM_LISTENER_UNVERIFIED") if tunnel is not None and tunnel.healthy() else ""
         await self.render(chat_id, msg_id, self.dom_screen(self.view(notice=notice), tunnel))
 
     async def cloudflared_action(self, chat_id: int, msg_id: int, action: str) -> None:
@@ -1731,14 +1882,28 @@ class XrayPanel:
     async def delete_inbound(self, chat_id: int, msg_id: int, ident: str) -> None:
         inbound = self.get(ident)
         remark = inbound.remark
-        if hasattr(self.control, "inbound_remove"):
-            try:
+        try:
+            await self._refresh_network_mode()
+            if self._legacy_monolith():
+                if self._other_dirty_inbounds(inbound):
+                    raise PanelError(self.tr()("XR_MONOLITH_DIRTY"))
+                self._assert_monolith_ownership(inbound, allow_target_change=True)
+                await self.require_protected_route_safe()
+                removed = await self.control.apply(self.bot.state.ssh, self._monolith_config(None, remove_id=inbound.id), version=self.state.install_version())
+                self.core = state_report(removed)
+                self.bot.state.last_probe = dict(self.core)
+            elif callable(getattr(self.control, "inbound_remove", None)):
                 removed = await self.control.inbound_remove(self.bot.state.ssh, inbound.id)
                 self.core = state_report(removed)
                 self.bot.state.last_probe = dict(self.core)
-            except RpcError as exc:
-                log.debug("inbound_remove skipped: %s", exc)
+            elif inbound.enable:
+                raise PanelError(self.tr()("XR_SOCKS5_CONFIG_FAILED"))
+        except (RpcError, XrayError, PanelError) as exc:
+            message = self.tr()("XR_SOCKS5_CONFIG_FAILED") if inbound.socks5.enabled and not isinstance(exc, PanelError) else str(exc)
+            await self.render(chat_id, msg_id, xscreens.inbound_screen(self.view(error=message), inbound))
+            return
         self.state.remove(ident)
+        self.clear_socks5_draft(inbound.id)
         self.save()
         await self.sync_fail2ban_logpath()
         verification_error = await self.verify_subscriptions_after_inbound_change()
@@ -1792,24 +1957,13 @@ class XrayPanel:
             raise PanelError(t("XR_LINKS_QR_FAILED")) from None
 
     def sub_rows(self) -> list[tuple[str, str, str]]:
+        if self.state.tunnel_host and not canonical_tunnel_host(self.state.tunnel_host):
+            return []
         out: list[tuple[str, str, str]] = []
         host = self.state.address(self.address())
         bundle = self.sub_bundle(host)
         if bundle is not None:
             out.append((self.tr()("XR_SUBS_ALL"), bundle.path(), subs.url_of(bundle, host, self.state.sub_port, self.state.public_base())))
-            if self.state.tgcloud_app_id and bundle.links:
-                try:
-                    url = serverless.subscription_url(self.state.tgcloud_app_id, bundle.id, bundle.key)
-                    try:
-                        serverless.validate_subscription(self.tgcloud_token, url, bundle.links, title=self.subscription_title())
-                    except TypeError as exc:
-                        if "title" not in str(exc):
-                            raise
-                        serverless.validate_subscription(self.tgcloud_token, url, bundle.links)
-                except serverless.ServerlessError:
-                    out.append(("__TGCLOUD_VERIFY_ERROR__", "", ""))
-                else:
-                    out.append((self.tr()("TGCLOUD_SUB"), bundle.path(), url))
         return out
 
     async def refresh_traffic(self) -> bool:
@@ -1830,103 +1984,125 @@ class XrayPanel:
             return None
 
     async def check_public_subscriptions(self) -> tuple[list[str], list[str]]:
-        host = self.state.address(self.address())
+        t = self.tr()
+        base = self.state.public_base()
+        if self.state.tunnel_host and not canonical_tunnel_host(self.state.tunnel_host):
+            return [], [t("DOM_HOST_BAD")]
+        if not self.state.tunnel_enabled or self.state.tunnel_expired or not base:
+            return [], []
         try:
-            bundle = self.sub_bundle(host)
+            bundle = self.sub_bundle(self.state.address(self.address()))
         except Exception:
             bundle = None
-        checks: list[tuple[str, Any]] = []
-        base = self.state.public_base()
-        if self.state.tunnel_enabled and base:
-            checks.append(("Tailscale", lambda: subs.validate_public_subscription(
-                bundle.public_url(base) if bundle is not None else "", bundle.links if bundle is not None else [], title=self.subscription_title())))
-        if self.state.tgcloud_app_id and self.tgcloud_token:
-            try:
-                url = serverless.subscription_url(self.state.tgcloud_app_id, bundle.id if bundle is not None else "", bundle.key if bundle is not None else "")
-            except serverless.ServerlessError as exc:
-                return [], ["Telegram Serverless: " + exc.message]
-            checks.append(("Telegram Serverless", lambda: serverless.validate_subscription(
-                self.tgcloud_token, url, bundle.links if bundle is not None else [], title=self.subscription_title())))
-        if not checks:
-            return [], []
         if bundle is None or not bundle.links:
-            return [], ["%s: no active Xray configurations are available to verify" % label for label, _check in checks]
-        good: list[str] = []
-        errors: list[str] = []
-        for label, check in checks:
+            return [], [t("SUBS_VERIFY_NO_LINKS")]
+        expected = (bundle.public_url(base), bundle.title, tuple(bundle.links))
+        port = int(self.state.sub_port)
+        if isinstance(self.control, XrayControl):
             try:
-                await asyncio.to_thread(check)
-            except Exception as exc:
-                status = int(getattr(exc, "status", 0) or 0)
-                detail = str(getattr(exc, "message", "") or type(exc).__name__)
-                errors.append("%s: HTTP %s; %s" % (label, status if status else "unavailable", detail))
-            else:
-                good.append(label)
-        return good, errors
+                tunnel = await self.control.tunnel_status(self.bot.state.ssh)
+            except Exception:
+                return [], [t("SUBS_OWNER_UNVERIFIED")]
+            domain = self.confirmed_tunnel_domain(tunnel, port)
+            if not domain or "https://" + domain != base:
+                return [], [t("SUBS_OWNER_UNVERIFIED")]
+            if self.state.public_base() != base or self.state.tunnel_expired or int(self.state.sub_port) != port:
+                return [], [t("SUBS_CHECK_CHANGED")]
+            current = self.sub_bundle(self.state.address(self.address()))
+            if current is None or (current.public_url(base), current.title, tuple(current.links)) != expected:
+                return [], [t("SUBS_CHECK_CHANGED")]
+        try:
+            await asyncio.to_thread(subs.validate_public_subscription, expected[0], list(expected[2]), title=expected[1])
+        except Exception as exc:
+            status = int(getattr(exc, "status", 0) or 0)
+            message = t("SUBS_CHECK_HTTP", label="Tailscale", status=status) if status else t("SUBS_CHECK_UNAVAILABLE", label="Tailscale")
+            return [], [message]
+        try:
+            current_base = self.state.public_base()
+            current = self.sub_bundle(self.state.address(self.address()))
+            current_signature = (current.public_url(current_base), current.title, tuple(current.links)) if current is not None and current_base else None
+        except Exception:
+            current_signature = None
+        if not self.state.tunnel_enabled or self.state.tunnel_expired or current_signature != expected:
+            return [], [t("SUBS_CHECK_CHANGED")]
+        return ["Tailscale"], []
 
     async def recover_public_subscriptions(self) -> tuple[list[str], list[str]]:
         good, errors = await self.check_public_subscriptions()
         if not errors:
             return good, []
         diagnostics = list(errors)
+        t = self.tr()
+        if errors in ([t("SUBS_VERIFY_NO_LINKS")], [t("DOM_HOST_BAD")], [t("SUBS_OWNER_UNVERIFIED")]):
+            return [], diagnostics
         try:
-            await self.bot.subs_sync(force=True)
-        except Exception as exc:
-            diagnostics.append("publication refresh failed: " + type(exc).__name__)
-        if self.state.tunnel_enabled and any(item.startswith("Tailscale:") for item in errors):
+            if await self.bot.subs_sync(force=True):
+                refreshed, refreshed_errors = await self.check_public_subscriptions()
+                if refreshed and not refreshed_errors:
+                    return refreshed, []
+                if refreshed_errors in ([t("SUBS_CHECK_CHANGED")], [t("SUBS_OWNER_UNVERIFIED")]):
+                    return [], refreshed_errors
+                diagnostics.extend(item for item in refreshed_errors if item not in diagnostics)
+            else:
+                diagnostics.append(t("SUBS_REFRESH_FAILED"))
+        except Exception:
+            diagnostics.append(t("SUBS_REFRESH_FAILED"))
+        if self.state.tunnel_enabled and not self.state.tunnel_expired and errors:
             try:
                 status = await self.control.tunnel_status(self.bot.state.ssh)
-                if not bool(getattr(status, "installed", False)) or not str(getattr(status, "url", "") or ""):
+                if isinstance(self.control, XrayControl) and self.confirmed_tunnel_domain(status, int(self.state.sub_port)) != self.public_domain():
+                    diagnostics.append(t("SUBS_OWNER_UNVERIFIED"))
+                    return [], diagnostics
+                if not bool(getattr(status, "installed", False)):
                     await self.control.tunnel_install(self.bot.state.ssh)
-                    port = int(self.state.sub_port or self.ensure_random_sub_port())
-                    tunnel = await self.call_tunnel_up(self.tunnel_key, self.tunnel_host_hint, port, self.pending_funnel_port or random_funnel_port())
-                    notice, failure = await self.finalize_tunnel_subs(tunnel, port)
-                    if failure:
-                        diagnostics.append("Tailscale recreation did not complete subscription setup")
-                    elif notice:
-                        diagnostics.append("Tailscale tunnel recreated and subscription publication refreshed")
+                port = int(self.state.sub_port or await self.prepare_sub_port())
+                domain = self.public_domain()
+                if not domain:
+                    return [], diagnostics
+                funnel_port = current_funnel_port(domain)
+                tunnel = await self.call_tunnel_up("", domain.split(":", 1)[0], port, funnel_port)
+                actual = canonical_tunnel_host(str(getattr(tunnel, "url", "") or "").removeprefix("https://").removesuffix("/"))
+                if actual != domain:
+                    diagnostics.append(t("SUBS_REPAIR_ENDPOINT"))
                 else:
-                    await self.control.tunnel_down(self.bot.state.ssh)
-                    await self.control.tunnel_install(self.bot.state.ssh)
-                    port = int(self.state.sub_port or self.ensure_random_sub_port())
-                    tunnel = await self.call_tunnel_up(self.tunnel_key, self.tunnel_host_hint, port, self.pending_funnel_port or random_funnel_port())
-                    notice, failure = await self.finalize_tunnel_subs(tunnel, port)
+                    _, failure = await self.finalize_tunnel_subs(tunnel, port, domain)
                     if failure:
-                        diagnostics.append("Tailscale recreation did not complete subscription setup")
-                    elif notice:
-                        diagnostics.append("Tailscale tunnel fully recreated and subscription publication refreshed")
-            except Exception as exc:
-                diagnostics.append("Tailscale recreation failed: " + type(exc).__name__)
+                        diagnostics.append(t("SUBS_REPAIR_INCOMPLETE"))
+            except Exception:
+                diagnostics.append(t("SUBS_REPAIR_FAILED"))
         good, retry_errors = await self.check_public_subscriptions()
         if retry_errors:
-            diagnostics.append("retry check failed: " + " | ".join(retry_errors))
-        else:
-            diagnostics.append("retry check passed; public subscription link refreshed")
+            diagnostics.append(t("SUBS_RETRY_FAILED", details=" | ".join(retry_errors)))
+        elif good:
+            return good, []
         return good, diagnostics
 
     async def subs_action(self, chat_id: int, msg_id: int, action: str) -> None:
         if action == "skip_tag":
             try:
-                tag = self.set_subscription_tag(self.default_subscription_tag)
+                self.reset_subscription_tag()
                 await self.bot.subs_sync(force=True)
             except Exception as exc:
                 await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(error=str(getattr(exc, "message", exc))), self.sub_rows()))
                 return
-            await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(notice="Xray subscription title set to %s" % subs.title_for_tag(tag)), self.sub_rows()))
+            await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(notice=self.subscription_name_notice()), self.sub_rows()))
             return
         if not action:
-            await self.render(chat_id, msg_id, xscreens.busy_screen("Checking Xray subscriptions and recovering public links...", self.bot.state.language, ["Loading the current Xray list", "Checking HTTP status and exact configuration list", "Repairing publication if needed"]))
+            if self.state.tunnel_host and not canonical_tunnel_host(self.state.tunnel_host):
+                await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(error=self.tr()("DOM_HOST_BAD")), []))
+                return
+            await self.render(chat_id, msg_id, xscreens.busy_screen(self.tr()("SUBS_REFRESH_BUSY"), self.bot.state.language, [self.tr()("SUBS_REFRESH_LIST"), self.tr()("SUBS_REFRESH_HTTP"), self.tr()("SUBS_REFRESH_REPAIR")]))
             await self.ensure_core_probed()
             await self.refresh_traffic()
             await self.refresh_tunnel_meta()
             await self.push_subs_live()
             health_ok, health_diagnostics = await self.recover_public_subscriptions()
             health_error = "\n".join(health_diagnostics) if health_diagnostics else ""
-            health_notice = "Xray public subscriptions verified: " + ", ".join(health_ok) if health_ok else ""
+            health_notice = self.tr()("SUBS_CHECK_VERIFIED", labels=", ".join(health_ok)) if health_ok else ""
             if not self.state.tunnel_enabled and self.state.tunnel_approval_url and not self.state.tunnel_expired:
                 port = int(self.state.sub_port or 0)
                 if port in {0, 80, 443}:
-                    port = self.ensure_random_sub_port()
+                    port = await self.prepare_sub_port()
                 self.bot.state.sub_port = port
                 funnel_port = self.pending_funnel_port or random_funnel_port()
                 self.pending_funnel_port = funnel_port
@@ -1969,10 +2145,9 @@ class XrayPanel:
         await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(), self.sub_rows()))
 
     async def subs_apply(self, chat_id: int, msg_id: int) -> None:
-        state = self.state
         t = self.tr()
         try:
-            domain = self.require_domain()
+            self.require_domain()
         except PanelError as exc:
             await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(error=exc.message), self.sub_rows()))
             return
@@ -1981,46 +2156,46 @@ class XrayPanel:
             msg_id,
             xscreens.busy_screen(t("BUSY_SUBS_WRITE"), self.bot.state.language, [t("BUSY_STEP_FILE"), t("BUSY_STEP_REGISTRY"), t("BUSY_STEP_SERVICE")]),
         )
-        try:
-            port = self.ensure_random_sub_port()
-            await self.control.sub_install(self.bot.state.ssh, port, domain)
-            registry = state.sub_registry(state.address(self.address()), [], title=self.subscription_title())
-            await self.control.sub_sync(self.bot.state.ssh, registry, port, domain)
-        except (RpcError, OSError) as exc:
-            message = getattr(exc, "message", str(exc))
-            await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(error=str(message)), self.sub_rows()))
+        if not await self.bot.subs_sync(force=True, install=True):
+            await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(error=t("NOTICE_SUBS_NO_PORT")), self.sub_rows()))
             return
-        state.sub_enabled = True
-        self.save()
         await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(notice=t("NOTICE_SUBS_APPLIED")), self.sub_rows()))
 
     async def subs_status(self, chat_id: int, msg_id: int) -> None:
         try:
-            state: SubState = await self.control.sub_status(self.bot.state.ssh, self.state.sub_port)
+            async with self.bot.subs_lock:
+                state: SubState = await self.control.sub_status(self.bot.state.ssh, self.state.sub_port)
+                self.state.sub_enabled = bool(state.listening)
+                if not state.listening:
+                    self.bot.subs_digest = ""
+                self.save()
         except RpcError as exc:
             await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(error=exc.message), self.sub_rows()))
             return
         t = self.tr()
         notice = t("NOTICE_SUBS_PORT", port=state.port) if state.listening else t("NOTICE_SUBS_NO_PORT")
-        self.state.sub_enabled = bool(state.listening)
-        self.save()
         await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(notice=notice), self.sub_rows()))
 
     async def subs_stop(self, chat_id: int, msg_id: int) -> None:
         try:
-            await self.control.sub_stop(self.bot.state.ssh, self.state.sub_port)
+            async with self.bot.subs_lock:
+                result = await network_input.finish_transaction(self.control.sub_stop(self.bot.state.ssh, self.state.sub_port))
+                if result.listening:
+                    raise RpcError("subscription service is still listening")
+                self.state.sub_enabled = False
+                self.bot.subs_digest = ""
+                self.bot.subs_install_pending = False
+                self.save()
         except RpcError as exc:
             await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(error=exc.message), self.sub_rows()))
             return
-        self.state.sub_enabled = False
-        self.save()
         await self.render(chat_id, msg_id, xscreens.subs_screen(self.view(notice=self.tr()("NOTICE_SUBS_STOPPED")), self.sub_rows()))
 
     async def check(self, chat_id: int, msg_id: int) -> None:
         t = self.tr()
         await self.render(chat_id, msg_id, xscreens.busy_screen(t("BUSY_CORE_READ"), self.bot.state.language))
         try:
-            state = await self.control.probe(self.bot.state.ssh)
+            state = await self._probe_network_core()
         except RpcError as exc:
             await self.render(chat_id, msg_id, xscreens.core_screen(self.view(error=exc.message)))
             return
@@ -2045,7 +2220,7 @@ class XrayPanel:
                             if status == "active" and hasattr(self.control, "inbound_stop"):
                                 stopped = await self.control.inbound_stop(self.bot.state.ssh, int(inbound_id))
                                 self.core = state_report(stopped)
-                        probed = await self.control.probe(self.bot.state.ssh)
+                        probed = await self._probe_network_core()
                         self.core = state_report(probed)
                         self.save()
                     else:
@@ -2074,6 +2249,11 @@ class XrayPanel:
             await self.apply(chat_id, msg_id)
             return
         if action == "restart":
+            try:
+                await self.require_protected_route_safe(raw_restart=True)
+            except PanelError as exc:
+                await self.render(chat_id, msg_id, xscreens.core_screen(self.view(error=exc.message)))
+                return
             target_error = await self.validate_enabled_reality_targets()
             if target_error:
                 await self.render(chat_id, msg_id, xscreens.core_screen(self.view(error="REALITY preflight failed: " + target_error)))
@@ -2112,6 +2292,7 @@ class XrayPanel:
             ),
         )
         try:
+            await self.require_protected_route_safe()
             response = await self.control.install_core(self.bot.state.ssh, version, force=True)
             state = CoreState.from_dict(response.data)
             self.core = state_report(state)
@@ -2184,9 +2365,14 @@ class XrayPanel:
             xscreens.busy_screen(t("BUSY_CONFIG_WRITE"), self.bot.state.language, [t("BUSY_STEP_VALIDATE"), t("BUSY_STEP_RESTART")]),
         )
         try:
+            await self.require_protected_route_safe()
             state = await self.control.apply(self.bot.state.ssh, config, version=version)
-        except RpcError as exc:
+        except PanelError as exc:
             await self.render(chat_id, msg_id, xscreens.core_screen(self.view(error=exc.message)))
+            return
+        except RpcError as exc:
+            message = t("XR_SOCKS5_CONFIG_FAILED") if any(item.enable and item.socks5.enabled for item in self.state.inbounds) else exc.message
+            await self.render(chat_id, msg_id, xscreens.core_screen(self.view(error=message)))
             return
         self.core = state_report(state)
         self.bot.state.last_probe = dict(self.core)
@@ -2270,11 +2456,14 @@ class XrayPanel:
                 size = max(20, min(2000, int(tail)))
             except ValueError:
                 size = 200
+        configs = [item.socks5 for item in self.state.inbounds] + list(self.socks5_drafts.values())
         try:
             lines = await self.control.logs(self.bot.state.ssh, size)
         except RpcError as exc:
-            await self.render(chat_id, msg_id, xscreens.logs_screen(self.view(error=exc.message), [], size))
+            error = network_input.redact_proxy_secrets(exc.message, configs)
+            await self.render(chat_id, msg_id, xscreens.logs_screen(self.view(error=error), [], size))
             return
+        lines = [network_input.redact_proxy_secrets(line, configs) for line in lines]
         await self.render(chat_id, msg_id, xscreens.logs_screen(self.view(), lines, size))
 
     async def scan_action(self, chat_id: int, msg_id: int, action: str, extra: str, tail: str = "") -> None:
@@ -2401,7 +2590,7 @@ class XrayPanel:
             if ctx == "custom":
                 await self.render(chat_id, msg_id, xscreens.custom_menu(self.view(notice=notice)))
                 return
-            await self.render(chat_id, msg_id, xscreens.wiz_sec_screen(self.view(notice=notice), self.wiz_network or "raw", item, ctx="wiz"))
+            await self.render(chat_id, msg_id, xscreens.wiz_sec_screen(self.view(notice=notice), self.wiz_network or DEFAULT_NETWORK, item, ctx="wiz"))
             return
         await self.render(chat_id, msg_id, xscreens.subnet_scan_screen(self.view(), self.results, ctx="new"))
 
@@ -2707,6 +2896,10 @@ class XrayPanel:
             return t("NOTICE_LOG_LEVEL", value=level)
         if ident == "xr_sub_port":
             port = parse_port(text)
+            if port in {80, 443, int(self.state.api_port)}:
+                raise PanelError("the subscription backend needs a separate local port")
+            if self.state.tunnel_enabled and self.state.tunnel_host and port != self.state.sub_port:
+                raise PanelError("disable the subscription tunnel before changing its backend port")
             for inbound in self.state.inbounds:
                 if inbound.port == port:
                     raise PanelError(f"the port {port} is used by the inbound {inbound.remark}")
@@ -2717,8 +2910,8 @@ class XrayPanel:
             self.state.sub_address = text
             return t("NOTICE_SUB_ADDRESS", value=text) if text else t("NOTICE_SUB_ADDRESS_RESET")
         if ident == "xr_sub_tag":
-            self.set_subscription_tag(text)
-            return "Xray subscription title set to %s" % self.subscription_title()
+            self.set_subscription_tag(value)
+            return self.subscription_name_notice()
         if ident == "xr_bantime":
             if not text.isdigit() or int(text) < 1:
                 raise PanelError("the ban time must be a positive number of minutes")
@@ -2782,21 +2975,27 @@ class XrayPanel:
             return t("NOTICE_DNS", value=", ".join(servers) or t("UI_NONE"))
         if ident == "xr_api_port":
             port = parse_port(text)
+            if port == int(self.state.sub_port):
+                raise PanelError("the API port is used by the subscription backend")
             for inbound in self.state.inbounds:
                 if inbound.port == port:
                     raise PanelError(f"the port {port} is used by the inbound {inbound.remark}")
             self.state.api_port = port
             return t("NOTICE_API_PORT", port=port)
         if ident == "xr_tunnel_host":
-            host = text.lower().rstrip(".")
-            if host and not TUNNEL_HOST_RE.match(host):
+            host = canonical_tunnel_host(text.lower().removesuffix("."))
+            if text and not host:
                 raise PanelError(t("DOM_HOST_BAD"))
-            self.state.tunnel_host = host
-            if not host:
+            if not host or host != canonical_tunnel_host(self.state.tunnel_host):
+                self.stop_funnel_autopilot()
                 self.state.tunnel_enabled = False
+                self.state.tunnel_approval_url = ""
+                self.pending_funnel_port = 0
+            self.state.tunnel_host = host
             return t("NOTICE_TUNNEL_HOST", value=host or t("UI_NONE"))
         if ident == "xr_tunnel_key":
             if not text:
+                self.store_tunnel_key("")
                 self.tunnel_key = ""
                 self.tunnel_exit_node = False
                 self.tunnel_tags = ""
@@ -2804,14 +3003,15 @@ class XrayPanel:
                 self.state.tunnel_exit_node = False
                 self.state.tunnel_tags = ""
                 self.state.tunnel_approval_url = ""
+                self.pending_funnel_port = 0
                 self.bot.tunnel_key = ""
-                self.store_tunnel_key("")
                 return t("NOTICE_TUNNEL_KEY_CLEARED")
             parsed = parse_tailscale_input(text)
             if parsed.kind == "api_token":
                 raise PanelError(t("DOM_KEY_API_WRONG"))
             if not parsed.key:
                 raise PanelError(t("DOM_KEY_BAD"))
+            self.store_tunnel_key(parsed.key)
             self.tunnel_key = parsed.key
             self.tunnel_exit_node = parsed.exit_node
             self.tunnel_tags = parsed.tags
@@ -2819,8 +3019,8 @@ class XrayPanel:
             self.state.tunnel_exit_node = parsed.exit_node
             self.state.tunnel_tags = parsed.tags
             self.state.tunnel_approval_url = ""
+            self.pending_funnel_port = 0
             self.bot.tunnel_key = parsed.key
-            self.store_tunnel_key(parsed.key)
             return t("NOTICE_TUNNEL_KEY", value=self.key_mask())
         if ident == "xr_access_log":
             self.state.access_log = checked(valid_access_log, text)
@@ -2840,39 +3040,14 @@ class XrayPanel:
             return t("NOTICE_PUBKEY")
         raise PanelError(f"the field {ident} is not supported")
 
-    async def apply_tgcloud_key(self, chat_id: int, value: str) -> None:
-        token = (value or "").strip()
-        if not token:
-            self.tgcloud_token = ""
-            self.state.tgcloud_app_id = ""
-            self.store_tgcloud_token("")
-            self.save()
-            await self.send(chat_id, xscreens.subs_screen(self.view(notice=self.tr()("NOTICE_TGCLOUD_CLEARED")), self.sub_rows()))
-            return
-        try:
-            app_id, token = serverless.token_parts(token)
-            await asyncio.to_thread(serverless.verify_token, token)
-        except serverless.ServerlessError as exc:
-            await self.send(chat_id, self.error_screen("xr_tgcloud_key", "subs", exc.message))
-            return
-        self.tgcloud_token = token
-        self.state.tgcloud_app_id = app_id
-        self.store_tgcloud_token(token)
-        self.save()
-        synced = False
-        try:
-            synced = await self.bot.subs_sync(force=True)
-        except Exception as exc:
-            log.warning("Telegram Serverless subscription sync failed: %s", type(exc).__name__)
-        notice = self.tr()("NOTICE_TGCLOUD_SET", app_id=app_id)
-        error = "" if synced else self.tr()("TGCLOUD_SYNC_PENDING")
-        await self.send(chat_id, xscreens.subs_screen(self.view(notice=notice, error=error), self.sub_rows()))
-
     async def apply_input(self, chat_id: int, ident: str, ctx: str, value: str) -> None:
-        if ident == "xr_tgcloud_key":
-            await self.apply_tgcloud_key(chat_id, value)
+        if ident in SOCKS5_INPUT_FIELDS:
+            await self.apply_socks5_input(chat_id, ident, ctx, value)
             return
         logging_before = (self.state.access_log, self.state.mask_address) if ident in {"xr_access_log", "xr_mask_address"} else None
+        clear_tunnel = ident == "xr_tunnel_key" and not (value or "").strip()
+        disable_tunnel = clear_tunnel and bool(self.state.tunnel_enabled or self.state.sub_enabled or self.state.tunnel_approval_url
+                                               or self.pending_funnel_port or self.bot.subs_install_pending or self.funnel_watch_task)
         try:
             notice = self.set_field(ident, ctx, value)
             if logging_before is not None:
@@ -2936,34 +3111,25 @@ class XrayPanel:
                     sni = self.scan_result_sni(chosen, host)
                     self.picked_dest = f"{host}:{port}" if ":" not in host else f"[{host}]:{port}"
                     self.picked_sni = sni
-                    await self.send(chat_id, xscreens.wiz_sec_screen(self.view(), self.wiz_network or "raw", chosen, ctx="wiz"))
+                    await self.send(chat_id, xscreens.wiz_sec_screen(self.view(), self.wiz_network or DEFAULT_NETWORK, chosen, ctx="wiz"))
                     return
                 if not err and is_single_host and results and not results[0].feasible:
                     err = results[0].reason or "the target is not suitable for Reality"
                 good = sum(1 for item in results if item.feasible)
                 shown_notice = "" if err else t("NOTICE_SCAN_DONE", good=good, total=len(results))
-                await self.send(chat_id, xscreens.wiz_scan_screen(self.view(notice=shown_notice, error=err), self.wiz_network or "raw", results))
+                await self.send(chat_id, xscreens.wiz_scan_screen(self.view(notice=shown_notice, error=err), self.wiz_network or DEFAULT_NETWORK, results))
                 return
             good = sum(1 for item in results if item.feasible)
             shown_notice = "" if err else t("NOTICE_SCAN_DONE", good=good, total=len(results))
             await self.send(chat_id, xscreens.subnet_scan_screen(self.view(notice=shown_notice, error=err), results, ctx=scan_ctx))
             return
         if ident == "xr_tunnel_key":
-            if not (value or "").strip():
-                self.stop_funnel_autopilot()
-                if self.state.tunnel_enabled:
-                    try:
-                        await self.control.tunnel_down(self.bot.state.ssh)
-                    except RpcError:
-                        pass
-                    self.state.tunnel_enabled = False
-                if self.state.sub_enabled:
-                    try:
-                        await self.control.sub_stop(self.bot.state.ssh, self.state.sub_port)
-                    except RpcError:
-                        pass
-                    self.state.sub_enabled = False
-                self.save()
+            if clear_tunnel:
+                try:
+                    await self.disable_subscription_funnel(force=disable_tunnel)
+                except (RpcError, PanelError, OSError):
+                    await self.send(chat_id, xscreens.subs_screen(self.view(error=self.tr()("DOM_OFF_UNCONFIRMED")), self.sub_rows()))
+                    return
                 await self.send(chat_id, xscreens.subs_screen(self.view(notice=notice), self.sub_rows()))
                 return
             busy_id = 0
@@ -2986,6 +3152,10 @@ class XrayPanel:
         await self.send(chat_id, await self.screen_for(ident, ctx, notice))
 
     def error_screen(self, ident: str, ctx: str, message: str) -> Any:
+        if ident in SOCKS5_INPUT_FIELDS:
+            inbound = self.active_socks5_input(ctx)
+            if inbound is not None:
+                return self.socks5_screen(inbound, error=self.tr()("XR_SOCKS5_INVALID_SETTINGS"), auth=ident.endswith(("_username", "_pass")))
         xhttp_id, xhttp_field = xhttp_input_from_context(ctx)
         if xhttp_id and xhttp_field:
             inbound = self.state.inbound(xhttp_id)
@@ -2998,6 +3168,10 @@ class XrayPanel:
             return xscreens.home(self.view(error=message))
 
     def back_target(self, ctx: str, ident: str = "") -> str:
+        if ident in SOCKS5_INPUT_FIELDS:
+            parts = str(ctx or "").split(":")
+            if len(parts) == 3 and parts[0].isdigit():
+                return f"xr:net:{parts[0]}:socks5:{parts[2]}"
         xhttp_id, xhttp_field = xhttp_input_from_context(ctx)
         if xhttp_id and xhttp_field:
             section = XHTTP_INPUT_FIELDS[xhttp_field][2]
@@ -3013,6 +3187,10 @@ class XrayPanel:
         return f"xr:in:{parts[0]}" if parts[0].isdigit() else "xr:home"
 
     async def screen_for(self, ident: str, ctx: str, notice: str) -> Any:
+        if ident in SOCKS5_INPUT_FIELDS:
+            inbound = self.active_socks5_input(ctx)
+            if inbound is not None:
+                return self.socks5_screen(inbound, notice=notice, auth=ident.endswith(("_username", "_pass")))
         xhttp_id, xhttp_field = xhttp_input_from_context(ctx)
         if xhttp_id and xhttp_field:
             inbound = self.state.inbound(xhttp_id)
@@ -3030,7 +3208,7 @@ class XrayPanel:
             return screens.settings(self.bot.view(notice=notice))
         if ident == "xr_log_level":
             return xscreens.core_screen(self.view(notice=notice))
-        if ident in {"xr_sub_port", "xr_sub_address", "xr_sub_tag", "xr_sub_refresh", "xr_sub_support", "xr_sub_announce", "xr_tunnel_host", "xr_tunnel_key", "xr_tgcloud_key"}:
+        if ident in {"xr_sub_port", "xr_sub_address", "xr_sub_tag", "xr_sub_refresh", "xr_sub_support", "xr_sub_announce", "xr_tunnel_host", "xr_tunnel_key"}:
             return xscreens.subs_screen(self.view(notice=notice), self.sub_rows())
         if ident in {"xr_ban_ip", "xr_bantime", "xr_ssh_bantime", "xr_ssh_maxretry", "xr_ignoreip"}:
             return screens.ban_screen(self.bot.ban_view(notice=notice))
@@ -3148,6 +3326,7 @@ def state_report(state: CoreState) -> dict[str, Any]:
         "listening": state.listening,
         "service": state.service,
         "daemons": dict(state.daemons),
+        "egress": dict(getattr(state, "egress", {}) or {}),
         "unit": state.unit,
         "systemd": state.systemd,
         "arch": state.arch,

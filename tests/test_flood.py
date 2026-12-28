@@ -33,7 +33,7 @@ class Wire:
 
 
 class IdleControl:
-    async def firewall(self, mode: str, port: int, cidrs: str = "", proto: str = "udp", timeout: float = 0) -> FtGuard:
+    async def firewall(self, mode: str, port: int, cidrs: str = "", proto: str = "udp", timeout: float = 0, keep: str = "") -> FtGuard:
         return FtGuard(port=port, proto=proto, backend="ufw", mode=mode)
 
     async def __getattr__(self, name: str) -> Any:

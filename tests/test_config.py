@@ -129,3 +129,17 @@ def test_a_broken_port_stops_the_start(tmp_path: Path) -> None:
     path.write_text("BOT_TOKEN=123456:ABCDEF\nAPI_ID=12345678\nAPI_HASH=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nOBHOD_API_PORT=abc\n", encoding="utf-8")
     with pytest.raises(ConfigError):
         Config.load(path)
+
+
+@pytest.mark.parametrize("name", ["../escape", "/tmp/escape", "a/b", "..", ".hidden", "bad name", "a" * 65])
+def test_telegram_session_name_stays_inside_state_dir(tmp_path: Path, name: str) -> None:
+    body = ENV_BODY % (HASH, tmp_path / "state")
+    with pytest.raises(ConfigError, match="OBHOD_SESSION"):
+        Config.load(write_env(tmp_path, body + f"OBHOD_SESSION={name}\n"))
+
+
+def test_telegram_custom_session_basename(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OBHOD_STATE_DIR", raising=False)
+    state = tmp_path / "state"
+    cfg = Config.load(write_env(tmp_path, ENV_BODY % (HASH, state) + "OBHOD_SESSION=stable-v2.1\n"))
+    assert cfg.session_name == str(state / "stable-v2.1")

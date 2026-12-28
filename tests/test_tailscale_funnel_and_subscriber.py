@@ -57,7 +57,12 @@ def test_user_linux_server_command_parses_and_activates_subscription(tmp_path: P
     bot = make_bot(tmp_path)
     bot.state.language = "ru"
     evt = FakeEvent(text=USER_LINUX_SERVER_CMD, from_id=7, chat_id=7, msg_id=901)
-    run(bot.on_message(evt))
+
+    async def deliver():
+        await bot.on_message(evt)
+        await bot.idle()
+
+    run(deliver())
     assert (7, 901) in bot.app.deleted
     assert bot.xray.tunnel_key == USER_AUTH_KEY
     assert bot.state.xray.tunnel_exit_node is True
@@ -119,6 +124,10 @@ def test_api_access_token_is_deleted_from_chat_and_explained_clearly(tmp_path: P
 
 def test_run_funnel_captures_interactive_approval_link_without_hanging(tmp_path: Path, monkeypatch) -> None:
     agent = load_agent()
+    monkeypatch.setattr(agent, "INB_STATE_ROOT", str(tmp_path / "state" / "inbounds"))
+    monkeypatch.setattr(agent, "remember_tunnel_mapping", lambda *args: None)
+    monkeypatch.setattr(agent, "saved_tunnel_marker", lambda: {})
+    monkeypatch.setattr(agent, "port_open", lambda port: False)
     approval_link = "https://login.tailscale.com/f/funnel?node=nAbCdEf12345"
     fake_cli = tmp_path / "fake_ts.py"
     fake_cli.write_text(
@@ -152,7 +161,7 @@ def test_run_funnel_captures_interactive_approval_link_without_hanging(tmp_path:
 
     monkeypatch.setattr(agent.shutil, "which", lambda name: "/usr/bin/tailscale")
     monkeypatch.setattr(agent, "tunnel_state", fake_state)
-    monkeypatch.setattr(agent, "run", lambda argv, timeout=180, check=False: (0, ""))
+    monkeypatch.setattr(agent, "run", lambda argv, timeout=180, check=False: (0, "{}" if "funnel" in argv and "status" in argv else ""))
     monkeypatch.setattr(agent, "run_funnel", lambda argv, timeout=30: (1, f"To enable, visit: {approval_link}"))
 
     with pytest.raises(agent.ScriptError) as err_info:
@@ -182,11 +191,15 @@ def test_run_funnel_captures_interactive_approval_link_without_hanging(tmp_path:
 
 def test_single_use_key_recovery_and_dom_up_restarts_sub_server(tmp_path: Path, monkeypatch) -> None:
     agent = load_agent()
+    monkeypatch.setattr(agent, "INB_STATE_ROOT", str(tmp_path / "state" / "inbounds"))
+    monkeypatch.setattr(agent, "remember_tunnel_mapping", lambda *args: None)
+    monkeypatch.setattr(agent, "saved_tunnel_marker", lambda: {})
+    monkeypatch.setattr(agent, "port_open", lambda port: False)
     seen: list[list[str]] = []
 
     def fake_run(argv, timeout=180, check=False):
         seen.append(list(argv))
-        if len(argv) > 1 and argv[1] == "up" and any(x.startswith("--authkey=") for x in argv):
+        if len(argv) > 1 and argv[1] == "up" and any(x.startswith("--auth-key=file:") for x in argv):
             return 1, "backend error: authkey already used"
         if len(argv) > 1 and argv[1] == "status":
             return 0, json.dumps(
@@ -201,7 +214,7 @@ def test_single_use_key_recovery_and_dom_up_restarts_sub_server(tmp_path: Path, 
                 }
             )
         if len(argv) > 1 and argv[1] == "funnel" and "status" in argv:
-            return 0, "https://vps-1.tail9999.ts.net:8443 (Funnel on)"
+            return 0, json.dumps({"TCP": {"8443": {"HTTPS": True}}, "Web": {"vps-1.tail9999.ts.net:8443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:24567"}}}}, "AllowFunnel": {"vps-1.tail9999.ts.net:8443": True}})
         if len(argv) > 1 and argv[1] == "version":
             return 0, "1.82.0"
         return 0, ""
@@ -215,7 +228,7 @@ def test_single_use_key_recovery_and_dom_up_restarts_sub_server(tmp_path: Path, 
     assert err is None
     assert state["funnel"] is True
     assert state["key_expiry"] == "never"
-    reconf_calls = [cmd for cmd in seen if len(cmd) > 1 and cmd[1] == "up" and not any(x.startswith("--authkey=") for x in cmd)]
+    reconf_calls = [cmd for cmd in seen if len(cmd) > 1 and cmd[1] == "up" and not any(x.startswith("--auth-key=file:") for x in cmd)]
     assert len(reconf_calls) == 1
     assert "--advertise-tags=tag:server" in reconf_calls[0]
 
@@ -370,10 +383,16 @@ def test_static_tarball_fallback_installs_into_usr_local_bin_when_apt_fails(tmp_
 
 def test_serve_fallback_surfaces_one_click_https_url_and_autopilot_finishes_subs(tmp_path: Path, monkeypatch) -> None:
     agent = load_agent()
-    serve_link = "https://login.tailscale.com/f/serve?node=nkAY4t2J6711CNTRL"
+    monkeypatch.setattr(agent, "remember_tunnel_mapping", lambda *args: None)
+    monkeypatch.setattr(agent, "saved_tunnel_marker", lambda: {})
+    monkeypatch.setattr(agent, "port_open", lambda port: False)
+    serve_link = "https://login.tailscale.com/f/serve?node=fixture-node"
     autofinish_calls: list[tuple[str, int, int]] = []
+    autofinish_stops = []
 
     def fake_run_host(argv, timeout=180, stdin_bytes=None):
+        if "funnel" in argv and "status" in argv:
+            return 0, "{}"
         if len(argv) > 1 and argv[1] == "status":
             return 0, json.dumps(
                 {
@@ -401,6 +420,7 @@ def test_serve_fallback_surfaces_one_click_https_url_and_autopilot_finishes_subs
     monkeypatch.setattr(agent, "run_host", fake_run_host)
     monkeypatch.setattr(agent, "run_funnel", fake_run_funnel)
     monkeypatch.setattr(agent, "start_funnel_autofinish", lambda f, hp, p: autofinish_calls.append((f, hp, p)))
+    monkeypatch.setattr(agent, "stop_funnel_autofinish", lambda: autofinish_stops.append(True))
 
     with pytest.raises(agent.ScriptError) as err_info:
         agent.cmd_tunnel_up({"key": "", "hostname": "", "port": "24567", "https_port": "8443"}, [])
@@ -409,9 +429,23 @@ def test_serve_fallback_surfaces_one_click_https_url_and_autopilot_finishes_subs
     assert err_info.value.data["approval_url"] == serve_link
     assert err_info.value.data["step"] == "serve"
     assert autofinish_calls == [("/usr/bin/tailscale", 8443, 24567)]
+    assert autofinish_stops == [True]
 
     bot = make_bot(tmp_path)
     bot.state.language = "ru"
+
+    async def fake_ready_tunnel(_cfg):
+        from BOT.xrayrpc import TunnelState
+
+        return TunnelState(installed=True, backend="Running", hostname="obhod.tail1234.ts.net", url="https://obhod.tail1234.ts.net:8443", funnel=True, have_node_key=True)
+
+    monkeypatch.setattr(bot.control, "tunnel_status", fake_ready_tunnel)
+
+    def fake_public_validator(url, expected_links, title=""):
+        assert url.startswith("https://obhod.tail1234.ts.net:8443/")
+        return list(expected_links)
+
+    monkeypatch.setattr("BOT.panel.subs.validate_public_subscription", fake_public_validator)
     panel = XrayPanel(bot, bot.control)
     err_note = panel.handle_tunnel_error(RpcError("serve disabled", "funnel_disabled", err_info.value.data))
     assert err_note == i18n.t("TAILSCALE_SERVE_ENABLE_NOTE", "ru")
@@ -424,6 +458,8 @@ def test_serve_fallback_surfaces_one_click_https_url_and_autopilot_finishes_subs
     assert bot.state.xray.sub_enabled is True
     assert bot.state.xray.tunnel_approval_url == ""
     ready_html = xscreens.subs_screen(panel.view(), panel.sub_rows()).to_html()
-    assert "ts.net" in ready_html
+    assert bot.state.xray.public_base() == "https://obhod.tail1234.ts.net:8443"
+    assert bot.state.xray.public_base() in ready_html
+    assert serve_link not in ready_html
 
 

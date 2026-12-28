@@ -65,7 +65,7 @@ def bench(tmp_path: Path):
                 '  list) if [ "$2" = tables ]; then if [ -s "$STUB_LOADED" ]; then echo "table inet obhod_ddos"; fi; exit 0; fi; if [ -s "$STUB_LOADED" ]; then sed -n "/^table inet obhod_ddos/,\\$p" "$STUB_LOADED"; exit 0; fi; echo "nft: no such file" >&2; exit 1 ;;',
                 '  -c) exit "${STUB_CHECK:-0}" ;;',
                 '  -f) if [ -f "$STUB_FAIL" ]; then echo "syntax error" >&2; exit 1; fi; cp "$2" "$STUB_LOADED"; exit 0 ;;',
-                "  delete) exit 0 ;;",
+                '  delete) : > "$STUB_LOADED"; exit 0 ;;',
                 "esac",
                 "exit 0",
                 "",
@@ -74,7 +74,7 @@ def bench(tmp_path: Path):
     )
     systemctl = script(
         bins / "systemctl",
-        "\n".join(["#!/bin/sh", 'printf "systemctl %s\\n" "$*" >> "$STUB_LOG"', "exit 0", ""]),
+        "\n".join(["#!/bin/sh", 'printf "systemctl %s\\n" "$*" >> "$STUB_LOG"', 'case "$1" in is-active) echo inactive; exit 3;; is-enabled) echo disabled; exit 1;; esac', "exit 0", ""]),
     )
     sysctl = script(
         bins / "sysctl",
@@ -161,14 +161,19 @@ def test_install_writes_and_loads(bench) -> None:
     assert data["policy"]["ports"] == "22,443"
 
 
-def test_the_unit_and_the_sysctl_file_are_written(bench) -> None:
-    bench.run("install")
+def test_the_unit_is_written_without_modifying_global_sysctl(bench) -> None:
+    path = bench.root / "99-obhod-ddos.conf"
+    payload = bench.run("install")
     unit = (bench.root / "obhod-ddos.service").read_text(encoding="utf-8")
     assert "ExecStart=" in unit and "restore" in unit and "ExecStop=" not in unit
     assert "RemainAfterExit=yes" in unit
-    knobs = (bench.root / "99-obhod-ddos.conf").read_text(encoding="utf-8")
-    assert "net.ipv4.tcp_syncookies = 1" in knobs
-    assert "net.core.somaxconn = 4096" in knobs
+    assert not path.exists()
+    assert payload["data"]["sysctl"]["applied"] is False and payload["data"]["sysctl"]["written"] is False
+    path.write_text("owner legacy values\n")
+    payload = bench.run("install")
+    assert path.read_text() == "owner legacy values\n"
+    assert payload["data"]["sysctl"]["legacy_file_retained"] is True
+    assert "sysctl -p" not in bench.log.read_text(encoding="utf-8")
 
 
 def test_a_broken_ruleset_is_never_loaded(bench) -> None:
@@ -319,7 +324,8 @@ def test_missing_nft_is_reported_not_hidden(bench) -> None:
 def test_the_render_command_shows_both_files(bench) -> None:
     data = bench.run("render")["data"]
     assert data["rules"].startswith("table inet obhod_ddos {")
-    assert "net.ipv4.tcp_syncookies" in data["sysctl"]
+    assert data["sysctl"] == ""
+    assert "left unchanged" in data["sysctl_note"]
 
 
 def test_concurrent_installs_keep_the_file_whole(bench) -> None:
@@ -370,8 +376,10 @@ def test_ddos_rules_use_the_current_freeturn_port_without_opening_it(tmp_path: P
     policy = module.policy_from({"ports": "443,56696", "freeturn_ports": "56696"}, {})
     rules = module.rules_text(policy, {"dir": str(tmp_path)})
     assert "udp dport 56696 accept" not in rules
-    assert "udp dport != { 56696 } ip saddr @udp_flood counter drop" in rules
-    assert "udp dport { 443 } update @udp_flood" in rules
+    assert "set freeturn_ports { type inet_service; elements = { 56696 };" in rules
+    assert "set udp_detector_ports { type inet_service; elements = { 443 };" in rules
+    assert "udp dport @udp_detector_ports ip saddr . udp dport @udp_flood counter drop" in rules
+    assert "udp dport @udp_detector_ports update @udp_meter" in rules
 
 
 def test_turn_relay_allow_requires_a_factual_freeturn_port(tmp_path: Path) -> None:
@@ -381,12 +389,12 @@ def test_turn_relay_allow_requires_a_factual_freeturn_port(tmp_path: Path) -> No
     active = module.policy_from({"freeturn_ports": "56696", "turn_allow": "8.8.8.8,85.217.140.2"}, {})
     assert active["turn_allow"] == ["8.8.8.8"]
     rules = module.rules_text(active, {"dir": str(tmp_path)})
-    assert "ip saddr @turn_allow_v4 udp dport { 56696 } accept" in rules
+    assert "ip saddr @turn_allow_v4 udp dport @freeturn_ports accept" in rules
     assert "ip saddr @turn_allow_v4 accept" not in rules
     assert "ip saddr @rkn_allow_v4 accept" not in rules
     blocked = module.policy_from({"freeturn_ports": "56696", "turn_allow": "8.8.8.8", "manual_bans": "8.8.8.8"}, {})
     blocked_rules = module.rules_text(blocked, {"dir": str(tmp_path)})
-    assert blocked_rules.index("ip saddr @manual_ban_v4 counter drop") < blocked_rules.index("ip saddr @turn_allow_v4 udp dport { 56696 } accept")
+    assert blocked_rules.index("ip saddr @manual_ban_v4 counter drop") < blocked_rules.index("ip saddr @turn_allow_v4 udp dport @freeturn_ports accept")
     assert module.parse_rkn_exceptions("85.217.149.2 udp 443;8.8.8.8 udp 443") == ["8.8.8.8 udp 443"]
 
 

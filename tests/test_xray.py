@@ -9,12 +9,15 @@ import pytest
 from BOT.xray import (
     API_PORT,
     API_LISTEN,
+    inbound_daemon_config,
+    socks5_outbound_tag,
     API_SERVICES,
     API_TAG,
     DEFAULT_ACCESS_LOG,
     DEFAULT_ERROR_LOG,
     DEFAULT_METRICS,
     DNS_TAG,
+    DNS_OUTBOUND_TAG,
     FINGERPRINTS,
     NETWORKS,
     PROTOCOLS,
@@ -26,8 +29,10 @@ from BOT.xray import (
     VLESS_HANDSHAKE,
     VLESS_MODES,
     VISION_FLOW,
+    DEFAULT_NETWORK,
     VlessEncryption,
     XrayError,
+    XrayInbound,
     XrayState,
     client_config,
     config_json,
@@ -49,6 +54,7 @@ from BOT.xray import (
     x25519,
     x25519_keypair,
 )
+from BOT.socks5 import Socks5Config
 
 
 def applyable(inbound):
@@ -163,6 +169,8 @@ def test_config_json_is_valid_and_post_quantum_only() -> None:
 
 def test_default_profile_is_encrypted_and_does_not_disable_tls_verification() -> None:
     inbound = applyable(new_inbound())
+    assert DEFAULT_NETWORK == "xhttp"
+    assert inbound.network == DEFAULT_NETWORK
     assert new_inbound().enable is False
     assert new_inbound().dest == new_inbound().sni == ""
     config = config_json([inbound])
@@ -170,7 +178,7 @@ def test_default_profile_is_encrypted_and_does_not_disable_tls_verification() ->
     client_json = client_config(inbound, client, "203.0.113.10")
     link = inbound_link(inbound, "203.0.113.10")
 
-    assert inbound.network == "raw"
+    assert inbound.network == DEFAULT_NETWORK
     assert inbound.security == "reality"
     assert inbound.post_quantum()
     assert inbound.effective_flow(client) == VISION_FLOW
@@ -187,12 +195,52 @@ def test_default_profile_is_encrypted_and_does_not_disable_tls_verification() ->
     assert "allowInsecure" not in json.dumps(tls_json)
 
 
+def test_legacy_profile_without_network_restores_as_raw() -> None:
+    legacy = XrayInbound.from_dict({"id": 7, "port": 443, "remark": "legacy"})
+    saved_raw = XrayInbound.from_dict({"id": 8, "port": 8443, "network": "raw"})
+    assert legacy.network == saved_raw.network == "raw"
+
+
+def test_xhttp_new_inbounds_are_ready_with_random_path_encryption_vision_and_xray_defaults() -> None:
+    inbound = applyable(new_inbound("vless", 443, "xhttp", "reality"))
+    client = inbound.ensure_credential()
+    server_json = inbound.to_json()
+    client_json = client_config(inbound, client, "203.0.113.10")
+    server_xhttp = server_json["streamSettings"]["xhttpSettings"]
+    client_outbound = client_json["outbounds"][0]
+    client_xhttp = client_outbound["streamSettings"]["xhttpSettings"]
+
+    assert re.fullmatch(r"/[A-Za-z0-9_-]{32}", inbound.path)
+    assert inbound.xhttp_mode == "auto"
+    assert inbound.post_quantum()
+    assert inbound.effective_flow(client) == VISION_FLOW
+    assert server_json["settings"]["clients"][0]["flow"] == VISION_FLOW
+    assert server_xhttp["path"] == client_xhttp["path"] == inbound.path
+    assert server_xhttp["mode"] == client_xhttp["mode"] == "auto"
+    assert "extra" not in server_xhttp and "extra" not in client_xhttp
+    assert client_outbound["settings"]["address"] == "203.0.113.10"
+    assert client_outbound["settings"]["id"] == client.ident
+    assert client_outbound["settings"]["flow"] == VISION_FLOW
+    assert "vnext" not in client_outbound["settings"]
+    assert "mux" not in client_outbound
+
+
+def test_xhttp_vision_is_refused_without_vless_encryption() -> None:
+    inbound = new_inbound("vless", 443, "xhttp", "reality")
+    client = inbound.make_client("owner")
+    client.flow = VISION_FLOW
+    inbound.encryption = VlessEncryption()
+
+    assert inbound.supports_vision() is False
+    assert inbound.effective_flow(client) == ""
+
+
 @pytest.mark.parametrize(
     ("network", "security", "flow", "expected"),
     [
         ("raw", "reality", VISION_FLOW, VISION_FLOW),
         ("raw", "tls", VISION_FLOW, VISION_FLOW),
-        ("xhttp", "reality", VISION_FLOW, ""),
+        ("xhttp", "reality", VISION_FLOW, VISION_FLOW),
         ("grpc", "reality", VISION_FLOW, ""),
         ("raw", "none", VISION_FLOW, ""),
         ("raw", "reality", "unsupported-flow", ""),
@@ -207,11 +255,12 @@ def test_profile_serialization_drops_incompatible_or_unknown_flows(
 
     server_entry = inbound.to_json()["settings"]["clients"][0]
     client_json = client_config(inbound, client, "203.0.113.10")
-    user = client_json["outbounds"][0]["settings"]["vnext"][0]["users"][0]
+    user_settings = client_json["outbounds"][0]["settings"]
     link = link_for(inbound, client, "203.0.113.10")
 
     assert server_entry.get("flow", "") == expected
-    assert user["flow"] == expected
+    assert user_settings.get("flow", "") == expected
+    assert "vnext" not in user_settings
     if expected:
         assert "flow=" + expected in link
     else:
@@ -430,9 +479,9 @@ def test_config_dns_block_is_optional() -> None:
     assert "dns" not in plain
     with_dns = config_json([inbound], dns_servers=["1.1.1.1", "8.8.8.8"])
     assert with_dns["dns"]["servers"] == ["1.1.1.1", "8.8.8.8"]
-    assert with_dns["dns"]["queryStrategy"] == "UseIPv4v6"
-    assert with_dns["outbounds"][-1]["tag"] == DNS_TAG
-    assert with_dns["routing"]["rules"][1]["inboundTag"] == [DNS_TAG]
+    assert with_dns["dns"]["queryStrategy"] == "UseIP"
+    assert with_dns["outbounds"][-1] == {"tag": DNS_OUTBOUND_TAG, "protocol": "freedom", "settings": {}}
+    assert with_dns["routing"]["rules"][1] == {"type": "field", "inboundTag": [DNS_TAG], "outboundTag": DNS_OUTBOUND_TAG}
 
 
 def test_state_config_uses_its_own_settings() -> None:
@@ -587,3 +636,167 @@ def test_the_whole_subnet_lands_in_the_config() -> None:
     for inbound in st.inbounds:
         assert inbound.dest == "203.0.113.%d:443" % (inbound.port - 20000)
         assert inbound.sni == "www.cloudflare.com"
+
+
+def test_socks5_config_is_persisted_but_routed_only_by_its_inbound_tag() -> None:
+    proxied = applyable(new_inbound("vless", 31443, "xhttp", "reality"))
+    proxied.id = 7
+    proxied.socks5 = Socks5Config(True, "proxy.example.com", 1080, "edge-user", "unit-test-secret")
+    direct = applyable(new_inbound("vless", 32443, "raw", "reality"))
+    direct.id = 8
+    state = XrayState(inbounds=[proxied, direct])
+
+    config = json.loads(state.to_config())
+    outbounds = {item["tag"]: item for item in config["outbounds"]}
+    route_rules = config["routing"]["rules"]
+    socks = outbounds["obhod-socks5-7"]
+    assert socks == {
+        "protocol": "socks",
+        "settings": {"address": "proxy.example.com", "port": 1080, "user": "edge-user", "pass": "unit-test-secret"},
+        "tag": "obhod-socks5-7",
+    }
+    assert any(rule.get("inboundTag") == [proxied.tag] and rule.get("outboundTag") == "obhod-socks5-7" for rule in route_rules)
+    assert {"type": "field", "inboundTag": [direct.tag], "outboundTag": "direct"} in route_rules
+    assert {"type": "field", "inboundTag": [proxied.tag], "ip": ["::/0"], "outboundTag": "blocked"} in route_rules
+    assert not any(rule.get("inboundTag") == [direct.tag] and rule.get("ip") == ["::/0"] for rule in route_rules)
+    assert config["outbounds"][0]["tag"] == "blocked"
+    proxy_rule = next(index for index, rule in enumerate(route_rules) if rule.get("inboundTag") == [proxied.tag])
+    assert all(rule["outboundTag"] == "blocked" for rule in route_rules[1:proxy_rule])
+    assert config["api"]["tag"] == API_TAG
+    assert config["stats"] == {}
+    assert "unit-test-secret" not in repr(proxied)
+
+    one = json.loads(inbound_daemon_config(proxied))
+    assert any(rule.get("inboundTag") == [proxied.tag] and rule.get("outboundTag") == "obhod-socks5-7" for rule in one["routing"]["rules"])
+    assert "obhod-socks5-8" not in {item["tag"] for item in one["outbounds"]}
+    restored = XrayState.from_dict(state.to_dict()).inbound(7)
+    assert restored is not None
+    assert restored.socks5.password == "unit-test-secret"
+    assert socks5_outbound_tag(restored.id) == "obhod-socks5-7"
+
+
+@pytest.mark.parametrize("network", ("raw", "grpc", "xhttp"))
+def test_egress_does_not_change_existing_client_exports(network: str) -> None:
+    inbound = applyable(new_inbound("vless", 34100, network, "reality"))
+    inbound.id = 19
+    client = inbound.ensure_credential()
+    host = "203.0.113.8"
+    original_json = client_config(inbound, client, host)
+    original_uri = inbound_link(inbound, host)
+    original_inbound = inbound.to_json()
+    inbound.socks5 = Socks5Config(True, "198.51.100.10", 1080)
+    assert client_config(inbound, client, host) == original_json
+    assert inbound_link(inbound, host) == original_uri
+    assert inbound.to_json() == original_inbound
+    proxied = json.loads(inbound_daemon_config(inbound))
+    assert proxied["outbounds"][0]["tag"] == "blocked"
+    assert proxied["outbounds"][-1]["settings"] == {"address": "198.51.100.10", "port": 1080}
+    inbound.socks5.enabled = False
+    direct = json.loads(inbound_daemon_config(inbound))
+    assert [item["tag"] for item in direct["outbounds"]] == ["direct", "blocked"]
+    assert not any(inbound.tag in rule.get("inboundTag", []) for rule in direct["routing"]["rules"])
+    assert client_config(inbound, client, host) == original_json
+    assert inbound_link(inbound, host) == original_uri
+
+
+@pytest.mark.parametrize("collision", ("same-tag", "same-id", "same-id-direct", "reserved-api", "reserved-dns"))
+def test_proxy_route_rejects_ambiguous_identity(collision: str) -> None:
+    one = applyable(new_inbound("vless", 34101, "raw", "reality"))
+    two = applyable(new_inbound("vless", 34102, "raw", "reality"))
+    one.id, two.id = 21, 22
+    one.socks5 = Socks5Config(True, "198.51.100.10", 1080)
+    two.socks5 = Socks5Config(True, "198.51.100.11", 1080)
+    if collision == "same-tag":
+        two.tag = one.tag
+    elif collision in {"same-id", "same-id-direct"}:
+        two.id = one.id
+        if collision == "same-id-direct":
+            two.socks5.enabled = False
+    elif collision == "reserved-api":
+        one.tag = API_TAG
+    else:
+        one.tag = DNS_TAG
+    with pytest.raises(XrayError):
+        config_json([one, two])
+
+
+def test_proxy_route_udp_disabled_and_dns_priority() -> None:
+    inbound = applyable(new_inbound("vless", 34103, "raw", "reality"))
+    inbound.id = 23
+    inbound.socks5 = Socks5Config(True, "198.51.100.10", 1080, udp_supported=False)
+    config = json.loads(inbound_daemon_config(inbound, dns_servers=["127.0.0.1"]))
+    rules = config["routing"]["rules"]
+    assert [rule["outboundTag"] for rule in rules] == [API_TAG, DNS_OUTBOUND_TAG, "blocked", "blocked", "blocked", "blocked", "obhod-socks5-23"]
+    assert rules[-3] == {"type": "field", "inboundTag": [inbound.tag], "ip": ["::/0"], "outboundTag": "blocked"}
+    assert rules[-2] == {"type": "field", "inboundTag": [inbound.tag], "network": "udp", "outboundTag": "blocked"}
+
+
+@pytest.mark.parametrize("raw", (None, {}, [], "invalid", {"enabled": "true"}))
+def test_explicit_malformed_socks_state_fails_closed(raw) -> None:
+    inbound = applyable(new_inbound("vless", 34104, "raw", "reality"))
+    inbound.id = 24
+    body = inbound.to_dict()
+    body["socks5"] = raw
+    restored = XrayInbound.from_dict(body)
+    assert restored.socks5.enabled
+    with pytest.raises(XrayError):
+        inbound_daemon_config(restored)
+    del body["socks5"]
+    assert XrayInbound.from_dict(body).socks5.enabled is False
+
+
+def test_legacy_raw_migration_preserves_configured_proxy() -> None:
+    inbound = applyable(new_inbound("vless", 34105, "raw", "reality"))
+    inbound.id = 25
+    inbound.remark = "default"
+    inbound.make_client("owner")
+    inbound.socks5 = Socks5Config(True, "198.51.100.10", 1080)
+    state = XrayState.from_dict({"inbounds": [inbound.to_dict()], "manual_schema": 0})
+    assert state.inbound(25).socks5.enabled
+
+
+
+def test_daemon_config_keeps_newly_created_client_credentials() -> None:
+    inbound = new_inbound("vless", 34106, "raw", "none")
+    inbound.id = 26
+    assert not inbound.clients and not inbound.enable
+    body = json.loads(inbound_daemon_config(inbound))
+    assert not inbound.enable
+    assert inbound.clients
+    assert body["inbounds"][1]["settings"]["clients"][0]["id"] == inbound.clients[0].ident
+    inbound.socks5 = Socks5Config(True, "198.51.100.10", 1080)
+    proxied = json.loads(inbound_daemon_config(inbound))
+    assert proxied["inbounds"] == body["inbounds"]
+
+
+@pytest.mark.parametrize("inbounds", (None, {}, ["invalid"], [{"clients": None}], [{"clients": ["invalid"]}], [{"clients": [{"email": "owner", "ident": 123}]}], [{"clients": [{"email": "owner"}]}], [{"encryption": []}], [{"reality_private": ["invalid"]}], [{"short_ids": "abcd"}], [{"enable": "false"}], [{"clients": [{"ident": "uuid", "enable": "false"}]}]))
+def test_legacy_state_does_not_silently_discard_or_regenerate_unknown_credentials(inbounds) -> None:
+    with pytest.raises(XrayError):
+        XrayState.from_dict({"inbounds": inbounds})
+
+
+def test_legacy_client_id_alias_is_preserved_without_regeneration() -> None:
+    inbound = new_inbound("vless", 34128, "raw", "none")
+    inbound.id = 48
+    client = inbound.make_client("owner")
+    body = inbound.to_dict()
+    saved = body["clients"][0]
+    saved["id"] = saved.pop("ident")
+    restored = XrayState.from_dict({"inbounds": [body]}).inbound(48)
+    assert restored.clients[0].ident == client.ident
+    assert restored.clients[0].sub_key == client.sub_key
+    saved["ident"] = "different-identity"
+    with pytest.raises(XrayError):
+        XrayState.from_dict({"inbounds": [body]})
+
+
+@pytest.mark.parametrize("tag", (DNS_TAG, DNS_OUTBOUND_TAG))
+@pytest.mark.parametrize("dedicated", (False, True))
+def test_internal_dns_route_cannot_be_used_as_client_inbound(tag: str, dedicated: bool) -> None:
+    inbound = applyable(new_inbound("vless", 34105, "raw", "reality"))
+    inbound.tag = tag
+    with pytest.raises(XrayError):
+        if dedicated:
+            inbound_daemon_config(inbound, dns_servers=["127.0.0.2"])
+        else:
+            config_json([inbound], dns_servers=["127.0.0.2"])

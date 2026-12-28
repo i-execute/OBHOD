@@ -1,21 +1,26 @@
 from __future__ import annotations
 
 import base64
+import copy
 import ipaddress
+import hashlib
 import json
 import re
 import secrets
 import string
 import uuid as uuidlib
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from time import monotonic
 from typing import Any
 
 from . import portguard
 
-from . import i18n, subs, xrayrpc
+from . import i18n, sub_names, subs, xrayrpc
 from .dpi import MIN_CORE_TAG as XRAY_VERSION
 from .scan import DEFAULT_CANDIDATES
+from .socks5 import Socks5Config, Socks5Error
 
 LEGACY_JAIL = "3x-ipl"
 DEFAULT_JAIL = "obhod-ipl"
@@ -27,6 +32,7 @@ def guard_jail(raw: Any) -> str:
 
 PROTOCOLS = ("vless",)
 NETWORKS = ("raw", "grpc", "xhttp")
+DEFAULT_NETWORK = "xhttp"
 SECURITIES = ("reality", "tls", "none")
 SECURITY_KINDS = (
     "reality",
@@ -156,19 +162,21 @@ SUB_PORT = 2096
 FUNNEL_PORTS = (8443, 10000)
 RANDOM_PORT_MIN = 20000
 RANDOM_PORT_MAX = 59999
-TUNNEL_HOST_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}(\.[a-z0-9-]{1,63}){2,4}(?::(?:[1-9][0-9]{3,4}))?$")
+TUNNEL_HOST_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,3}ts\.net(?::(?:443|8443|10000))?$")
+
+
+def canonical_tunnel_host(host: object) -> str:
+    text = str(host or "").strip().lower()
+    return text.removesuffix(":443") if TUNNEL_HOST_RE.fullmatch(text) else ""
 
 
 def random_port(exclude: Any = ()) -> int:
     busy = {int(item) for item in (exclude or ()) if str(item).isdigit()}
     busy.update({80, 443, API_PORT, 11111})
-    for _ in range(256):
-        candidate = RANDOM_PORT_MIN + secrets.randbelow(RANDOM_PORT_MAX - RANDOM_PORT_MIN + 1)
-        if candidate in busy or candidate in portguard.CRITICAL:
-            continue
-        if candidate <= 65535:
-            return candidate
-    return 37481
+    free = [port for port in range(RANDOM_PORT_MIN, RANDOM_PORT_MAX + 1) if port not in busy and port not in portguard.CRITICAL]
+    if not free:
+        raise XrayError("no subscription backend port is available")
+    return secrets.choice(free)
 
 
 def random_funnel_port() -> int:
@@ -176,12 +184,10 @@ def random_funnel_port() -> int:
 
 
 def current_funnel_port(host: object) -> int:
-    text = str(host or "").strip().lower().removeprefix("https://").removeprefix("http://").strip("/")
-    if ":" in text:
-        tail = text.rsplit(":", 1)[-1]
-        if tail.isdigit() and int(tail) in FUNNEL_PORTS:
-            return int(tail)
-    return 0
+    text = canonical_tunnel_host(str(host or "").strip().lower().removeprefix("https://").removesuffix("/"))
+    if not text:
+        return 0
+    return int(text.rsplit(":", 1)[-1]) if ":" in text else 443
 
 
 def other_funnel_port(current: int) -> int:
@@ -324,6 +330,7 @@ API_LISTEN = "127.0.0.1"
 API_PORT = 62789
 API_SERVICES = ("HandlerService", "LoggerService", "StatsService", "RoutingService")
 DNS_TAG = "dns"
+DNS_OUTBOUND_TAG = "obhod-dns-upstream"
 DEFAULT_ACCESS_LOG = "/var/log/xray/access.log"
 DEFAULT_SSH_BANTIME = "7d"
 DEFAULT_BANTIME_MIN = 10080
@@ -963,6 +970,10 @@ def sanitize_remark(value: object, limit: int = 40) -> str:
     return text[:limit]
 
 
+def is_sub_segment(value: object) -> bool:
+    return isinstance(value, str) and len(value) == SUB_SEGMENT_LEN and all(char in SUB_ALPHABET for char in value)
+
+
 def valid_sub_segment(value: object) -> str:
     text = str(value or "")
     if len(text) != SUB_SEGMENT_LEN:
@@ -1031,7 +1042,12 @@ class VlessEncryption:
 
     @staticmethod
     def from_dict(raw: dict[str, Any] | None) -> "VlessEncryption":
+        if raw is not None and not isinstance(raw, dict):
+            raise XrayError("the saved VLESS encryption record is invalid")
         data = raw or {}
+        for key in ("private_key", "public_key"):
+            if data.get(key) is not None and not isinstance(data[key], str):
+                raise XrayError("the saved VLESS encryption key is invalid")
         return VlessEncryption(
             mode=str(data.get("mode", "native") or "native"),
             ticket=str(data.get("ticket", "600s") or "600s"),
@@ -1123,9 +1139,9 @@ class XrayClient:
     fingerprint: str = ""
 
     def ensure_subscription(self) -> tuple[str, str]:
-        if not self.sub_id:
+        if not is_sub_segment(self.sub_id):
             self.sub_id = gen_sub_segment()
-        if not self.sub_key:
+        if not is_sub_segment(self.sub_key):
             self.sub_key = gen_sub_segment()
         return self.sub_id, self.sub_key
 
@@ -1153,10 +1169,27 @@ class XrayClient:
 
     @staticmethod
     def from_dict(raw: dict[str, Any] | None) -> "XrayClient":
+        if raw is not None and not isinstance(raw, dict):
+            raise XrayError("the saved client record is invalid")
         data = raw or {}
+        for key in ("email", "ident", "sub_id", "sub_key", "short_id", "spider_x", "fingerprint"):
+            if data.get(key) is not None and not isinstance(data[key], str):
+                raise XrayError("the saved client credential is invalid")
+        ident = data.get("ident") or ""
+        alias = data.get("id")
+        if not ident and alias is not None:
+            if not isinstance(alias, str):
+                raise XrayError("the saved client identity is invalid")
+            ident = alias
+        elif ident and isinstance(alias, str) and alias and ident != alias:
+            raise XrayError("the saved client identity is ambiguous")
+        if "enable" in data and (type(data["enable"]) not in (bool, int) or data["enable"] not in (0, 1)):
+            raise XrayError("the saved client enabled state is invalid")
+        if not ident and any(data.get(key) for key in ("email", "sub_id", "sub_key", "short_id")):
+            raise XrayError("the saved client has no identity; recover the existing credentials")
         return XrayClient(
-            email=str(data.get("email", "")),
-            ident=str(data.get("ident", "")),
+            email=str(data.get("email", "") or ""),
+            ident=ident,
             flow=str(data.get("flow", "")),
             limit_ip=int(data.get("limit_ip", 0) or 0),
             total_gb=int(data.get("total_gb", 0) or 0),
@@ -1188,6 +1221,15 @@ class XrayClient:
         return body
 
 
+def inbound_socks_config(data: dict[str, Any]) -> Socks5Config:
+    if "socks5" not in data:
+        return Socks5Config()
+    raw = data["socks5"]
+    if not isinstance(raw, dict) or type(raw.get("enabled")) is not bool:
+        return Socks5Config(enabled=True, port=0)
+    return Socks5Config.from_dict(raw)
+
+
 @dataclass
 class XrayInbound:
     id: int = 0
@@ -1195,7 +1237,7 @@ class XrayInbound:
     protocol: str = "vless"
     port: int = 443
     listen: str = ""
-    network: str = "raw"
+    network: str = DEFAULT_NETWORK
     security: str = "reality"
     tag: str = ""
     enable: bool = False
@@ -1220,6 +1262,7 @@ class XrayInbound:
     service_name: str = ""
     multi_mode: bool = False
     dirty: bool = False
+    socks5: Socks5Config = field(default_factory=Socks5Config)
     encryption: VlessEncryption = field(default_factory=VlessEncryption)
 
     def client(self, email: str) -> XrayClient | None:
@@ -1262,7 +1305,7 @@ class XrayInbound:
         raise XrayError("could not generate a unique REALITY short id")
 
     def ensure_credential(self) -> XrayClient:
-        wanted_flow = "xtls-rprx-vision" if (self.security in {"reality", "tls"} and self.network == "raw") else ""
+        wanted_flow = VISION_FLOW if self.supports_vision() else ""
         if self.clients:
             first = self.clients[0]
             if not first.ident:
@@ -1295,8 +1338,8 @@ class XrayInbound:
         if self.client(name) is not None:
             raise XrayError("a client with this name already exists")
         client = XrayClient(email=name, ident=gen_uuid(), short_id=self.new_client_short_id(), spider_x=gen_spider_x(), fingerprint=DEFAULT_FINGERPRINT)
-        if self.security in {"reality", "tls"} and self.network == "raw":
-            client.flow = "xtls-rprx-vision"
+        if self.supports_vision():
+            client.flow = VISION_FLOW
         client.ensure_subscription()
         self.clients.append(client)
         return client
@@ -1312,11 +1355,18 @@ class XrayInbound:
     def post_quantum(self) -> bool:
         return bool(self.encryption.private_key and self.encryption.public_key)
 
+    def supports_vision(self) -> bool:
+        if self.security not in {"reality", "tls"}:
+            return False
+        if self.network == "raw":
+            return True
+        return self.network == "xhttp" and self.post_quantum()
+
     def effective_flow(self, client: XrayClient) -> str:
         flow = str(client.flow or "").strip()
         if flow not in FLOWS:
             return ""
-        if flow == VISION_FLOW and (self.network != "raw" or self.security not in {"reality", "tls"}):
+        if flow == VISION_FLOW and not self.supports_vision():
             return ""
         return flow
 
@@ -1426,12 +1476,27 @@ class XrayInbound:
             "service_name": self.service_name,
             "multi_mode": bool(self.multi_mode),
             "dirty": bool(self.dirty),
+            "socks5": self.socks5.to_dict(),
             "encryption": self.encryption.to_dict(),
         }
 
     @staticmethod
     def from_dict(raw: dict[str, Any] | None) -> "XrayInbound":
+        if raw is not None and not isinstance(raw, dict):
+            raise XrayError("the saved inbound record is invalid")
         data = raw or {}
+        clients = data.get("clients", [])
+        if not isinstance(clients, list) or not all(isinstance(item, dict) for item in clients):
+            raise XrayError("the saved inbound client list is invalid")
+        for key in ("reality_private", "reality_public", "private_key", "public_key", "mldsa65_seed", "mldsa65_verify", "tag"):
+            if data.get(key) is not None and not isinstance(data[key], str):
+                raise XrayError("the saved inbound credential or tag is invalid")
+        for key in ("short_ids", "alpn"):
+            values = data.get(key)
+            if values is not None and (not isinstance(values, list) or not all(isinstance(item, str) for item in values)):
+                raise XrayError("the saved inbound list is invalid")
+        if "enable" in data and (type(data["enable"]) not in (bool, int) or data["enable"] not in (0, 1)):
+            raise XrayError("the saved inbound enabled state is invalid")
         return XrayInbound(
             id=int(data.get("id", 0) or 0),
             remark=str(data.get("remark", "")),
@@ -1440,9 +1505,9 @@ class XrayInbound:
             listen=str(data.get("listen", "")),
             network=str(data.get("network", "raw")),
             security=str(data.get("security", "reality")),
-            tag=str(data.get("tag", "")),
+            tag=str(data.get("tag", "") or ""),
             enable=bool(data.get("enable", True)),
-            clients=[XrayClient.from_dict(item) for item in data.get("clients") or [] if isinstance(item, dict)],
+            clients=[XrayClient.from_dict(item) for item in clients],
             dest=str(data.get("dest", "") or ""),
             sni=str(data.get("sni", "") or ""),
             short_ids=[str(item) for item in data.get("short_ids") or []],
@@ -1463,6 +1528,7 @@ class XrayInbound:
             service_name=str(data.get("service_name", "")),
             multi_mode=bool(data.get("multi_mode", False)),
             dirty=bool(data.get("dirty", False)),
+            socks5=inbound_socks_config(data),
             encryption=VlessEncryption.from_dict(data.get("encryption")),
         )
 
@@ -1478,7 +1544,7 @@ def relevant_fields(security: str, network: str) -> tuple[str, ...]:
 def new_inbound(
     protocol: str = "vless",
     port: int = 443,
-    network: str = "raw",
+    network: str = DEFAULT_NETWORK,
     security: str = "reality",
     remark: str = "",
 ) -> XrayInbound:
@@ -1496,6 +1562,8 @@ def new_inbound(
         remark=remark or "vless-%d-%s" % (port, network),
     )
     inbound.tag = "in-%d-%s" % (port, network)
+    if network == "xhttp":
+        inbound.path = "/" + secrets.token_urlsafe(24)
     inbound.encryption = VlessEncryption().generate()
     if security == "reality":
         inbound.reality_private, inbound.reality_public = x25519_keypair()
@@ -1544,12 +1612,98 @@ def api_inbound(tag: str = API_TAG, port: int = API_PORT) -> dict[str, Any]:
     }
 
 
-def routing_block(tag: str = API_TAG, dns_tag: str = "") -> dict[str, Any]:
+def socks5_outbound_tag(inbound_id: object) -> str:
+    if type(inbound_id) is int:
+        ident = inbound_id
+    elif isinstance(inbound_id, str) and inbound_id.isascii() and inbound_id.isdecimal() and len(inbound_id) <= 6:
+        ident = int(inbound_id)
+    else:
+        raise XrayError("the inbound id for SOCKS5 routing is invalid")
+    if not 1 <= ident <= 100000:
+        raise XrayError("the inbound id for SOCKS5 routing is invalid")
+    return "obhod-socks5-%d" % ident
+
+
+def fallback_outbound_tag(inbound_id: object) -> str:
+    return socks5_outbound_tag(inbound_id).replace("obhod-socks5-", "obhod-fallback-", 1)
+
+
+def socks5_endpoint_fingerprint(config: Socks5Config) -> str:
+    checked = copy.copy(config)
+    checked.validate()
+    if not checked.enabled:
+        return ""
+    payload = {"host": checked.host, "port": int(checked.port), "auth": bool(checked.username)}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+
+
+def socks5_outbound(inbound: XrayInbound) -> dict[str, Any]:
+    config = copy.copy(inbound.socks5)
+    try:
+        config.validate()
+    except Socks5Error as exc:
+        raise XrayError(str(exc)) from None
+    if not config.enabled:
+        raise XrayError("the inbound has no SOCKS5 proxy configured")
+    settings: dict[str, Any] = {"address": config.host, "port": int(config.port)}
+    if config.username:
+        settings["user"] = config.username
+        settings["pass"] = config.password
+    return {"protocol": "socks", "settings": settings, "tag": socks5_outbound_tag(inbound.id)}
+
+
+def inbound_routing_tag(inbound: XrayInbound) -> str:
+    return inbound.tag or "%s-%d" % (DEFAULT_TAG_PREFIX, int(inbound.port))
+
+
+def routing_inbounds(inbounds: list[XrayInbound] | None) -> list[XrayInbound]:
+    active = [inbound for inbound in (inbounds or []) if inbound.enable]
+    if not any(inbound.socks5.enabled for inbound in active):
+        return []
+    tags: set[str] = {API_TAG, DNS_TAG, DNS_OUTBOUND_TAG, "metrics_out"}
+    socks_tags: set[str] = set()
+    ids = Counter(inbound.id for inbound in active)
+    credentials = {
+        value for item in active if item.socks5.enabled
+        for value in (item.socks5.username, item.socks5.password)
+        if isinstance(value, str) and value
+    }
+    for inbound in active:
+        tag = inbound_routing_tag(inbound)
+        if not isinstance(tag, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", tag):
+            raise XrayError("inbound routing tags must use 1 to 128 safe ASCII characters")
+        if any(secret == tag or (len(secret) >= 8 and secret in tag) for secret in credentials):
+            raise XrayError("inbound routing tags cannot contain SOCKS5 credentials")
+        if tag in tags:
+            raise XrayError("inbound routing tags must be unique and cannot use reserved tags")
+        tags.add(tag)
+        if inbound.socks5.enabled:
+            socks_tag = socks5_outbound_tag(inbound.id)
+            if socks_tag in socks_tags or ids[inbound.id] != 1:
+                raise XrayError("inbound SOCKS5 routes must have unique ids")
+            socks_tags.add(socks_tag)
+    return active
+
+
+def routing_block(tag: str = API_TAG, dns_tag: str = "", proxy_inbounds: list[XrayInbound] | None = None) -> dict[str, Any]:
     rules: list[dict[str, Any]] = [{"type": "field", "inboundTag": [tag], "outboundTag": tag}]
     if dns_tag:
-        rules.append({"type": "field", "inboundTag": [dns_tag], "outboundTag": dns_tag})
+        rules.append({"type": "field", "inboundTag": [dns_tag], "outboundTag": DNS_OUTBOUND_TAG})
     rules.append({"type": "field", "ip": ["geoip:private"], "outboundTag": "blocked"})
     rules.append({"type": "field", "protocol": ["bittorrent"], "outboundTag": "blocked"})
+    for inbound in routing_inbounds(proxy_inbounds):
+        inbound_tag = inbound_routing_tag(inbound)
+        if inbound_tag in {tag, dns_tag, DNS_OUTBOUND_TAG}:
+            raise XrayError("the inbound routing tag is reserved")
+        if inbound.socks5.enabled:
+            rules.append({"type": "field", "inboundTag": [inbound_tag], "ip": ["::/0"], "outboundTag": "blocked"})
+            if inbound.socks5.effective_mode == "proxy" and inbound.socks5.udp_supported is False:
+                rules.append({"type": "field", "inboundTag": [inbound_tag], "network": "udp", "outboundTag": "blocked"})
+        rules.append({
+            "type": "field",
+            "inboundTag": [inbound_tag],
+            "outboundTag": socks5_outbound_tag(inbound.id) if inbound.socks5.effective_mode == "proxy" else "blocked" if inbound.socks5.effective_mode == "off" else fallback_outbound_tag(inbound.id) if inbound.socks5.enabled else "direct",
+        })
     return {"domainStrategy": "AsIs", "rules": rules}
 
 
@@ -1615,23 +1769,17 @@ def client_config(inbound: XrayInbound, client: XrayClient, address: str, port: 
     remark_head = inbound.remark or inbound.network
     remarks = "%s-%s" % (remark_head, client.email) if client.email else remark_head
     flow = inbound.effective_flow(client)
+    settings: dict[str, Any] = {
+        "address": address,
+        "port": int(port or inbound.port),
+        "id": client.ident,
+        "encryption": inbound.encryption.encryption(),
+    }
+    if flow:
+        settings["flow"] = flow
     outbound: dict[str, Any] = {
         "protocol": "vless",
-        "settings": {
-            "vnext": [
-                {
-                    "address": address,
-                    "port": int(port or inbound.port),
-                    "users": [
-                        {
-                            "id": client.ident,
-                            "encryption": inbound.encryption.encryption(),
-                            "flow": flow,
-                        }
-                    ],
-                }
-            ]
-        },
+        "settings": settings,
         "streamSettings": client_stream(inbound, client),
         "tag": "proxy",
     }
@@ -1655,8 +1803,8 @@ def client_config(inbound: XrayInbound, client: XrayClient, address: str, port: 
     }
 
 
-def outbound_block() -> list[dict[str, Any]]:
-    return [
+def outbound_block(proxy_inbounds: list[XrayInbound] | None = None) -> list[dict[str, Any]]:
+    outbounds: list[dict[str, Any]] = [
         {
             "protocol": "freedom",
             "settings": {
@@ -1669,6 +1817,20 @@ def outbound_block() -> list[dict[str, Any]]:
         },
         {"protocol": "blackhole", "settings": {}, "tag": "blocked"},
     ]
+    routed = routing_inbounds(proxy_inbounds)
+    if routed:
+        outbounds.reverse()
+        for inbound in routed:
+            if inbound.socks5.effective_mode == "proxy":
+                outbounds.append(socks5_outbound(inbound))
+            elif inbound.socks5.enabled and inbound.socks5.effective_mode == "direct":
+                outbounds.append({
+                    "protocol": "freedom",
+                    "settings": {"finalRules": [{"action": "block", "ip": ["geoip:private", "::/0"]}, {"action": "allow"}]},
+                    "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4"}},
+                    "tag": fallback_outbound_tag(inbound.id),
+                })
+    return outbounds
 
 
 def log_block(log_level: str = "warning", access: str = DEFAULT_ACCESS_LOG, error: str = DEFAULT_ERROR_LOG, mask: str = "half") -> dict[str, Any]:
@@ -1682,7 +1844,7 @@ def log_block(log_level: str = "warning", access: str = DEFAULT_ACCESS_LOG, erro
 
 
 def dns_block(servers: list[str], dns_tag: str = "dns") -> dict[str, Any]:
-    return {"servers": list(servers), "queryStrategy": "UseIPv4v6", "disableCache": False, "tag": dns_tag}
+    return {"servers": list(servers), "queryStrategy": "UseIP", "disableCache": False, "tag": dns_tag}
 
 
 def config_json(
@@ -1702,8 +1864,8 @@ def config_json(
     config: dict[str, Any] = {
         "log": log_block(log_level, access_log, error_log, mask_address),
         "inbounds": [item.to_json() for item in active],
-        "outbounds": outbound_block(),
-        "routing": routing_block(API_TAG, DNS_TAG if servers else ""),
+        "outbounds": outbound_block(active),
+        "routing": routing_block(API_TAG, DNS_TAG if servers else "", active),
         "policy": policy_block(levels),
         "stats": {},
     }
@@ -1713,8 +1875,10 @@ def config_json(
     if metrics:
         config["metrics"] = {"listen": metrics, "tag": "metrics_out"}
     if servers:
+        if any(item.get("tag") in {DNS_TAG, DNS_OUTBOUND_TAG} for item in config["inbounds"]):
+            raise XrayError("the inbound routing tag is reserved")
         config["dns"] = dns_block(servers, DNS_TAG)
-        config["outbounds"] = config["outbounds"] + [{"protocol": "dns", "settings": {"nonIPQuery": "drop", "rewriteAddress": API_LISTEN}, "tag": DNS_TAG}]
+        config["outbounds"] = config["outbounds"] + [{"protocol": "freedom", "settings": {}, "tag": DNS_OUTBOUND_TAG}]
     return config
 
 
@@ -1757,19 +1921,24 @@ def inbound_daemon_config(
     error_path = f"{clean_dir}/error.log" if clean_dir else ""
     resolved_api = int(api_port) if int(api_port or 0) > 0 else inbound_api_port(inbound.id)
     servers = [str(item).strip() for item in (dns_servers or []) if str(item).strip()]
+    inbound_body = inbound.to_json()
+    deployed = copy.copy(inbound)
+    deployed.enable = True
     config: dict[str, Any] = {
         "log": log_block(log_level, access_log or access_path or DEFAULT_ACCESS_LOG, error_path, mask_address),
         "api": api_block(API_TAG),
-        "inbounds": [api_inbound(API_TAG, resolved_api), inbound.to_json()],
-        "outbounds": outbound_block(),
-        "routing": routing_block(API_TAG, DNS_TAG if servers else ""),
+        "inbounds": [api_inbound(API_TAG, resolved_api), inbound_body],
+        "outbounds": outbound_block([deployed]),
+        "routing": routing_block(API_TAG, DNS_TAG if servers else "", [deployed]),
         "policy": policy_block((0,)),
         "stats": {},
     }
     if servers:
+        if any(item.get("tag") in {DNS_TAG, DNS_OUTBOUND_TAG} for item in config["inbounds"]):
+            raise XrayError("the inbound routing tag is reserved")
         config["dns"] = dns_block(servers, DNS_TAG)
         config["outbounds"] = config["outbounds"] + [
-            {"protocol": "dns", "settings": {"nonIPQuery": "drop", "rewriteAddress": API_LISTEN}, "tag": DNS_TAG}
+            {"protocol": "freedom", "settings": {}, "tag": DNS_OUTBOUND_TAG}
         ]
     return json.dumps(config, ensure_ascii=False, indent=2, sort_keys=False)
 
@@ -2058,15 +2227,16 @@ class XrayState:
     tunnel_exit_node: bool = False
     tunnel_tags: str = ""
     tunnel_approval_url: str = ""
+    tunnel_pending_port: int = 0
     tunnel_expiry_notified: str = ""
     tunnel_address: str = ""
-    tgcloud_app_id: str = ""
     api_enabled: bool = True
     api_port: int = API_PORT
     metrics: str = DEFAULT_METRICS
     dns_servers: list[str] = field(default_factory=list)
     manual_schema: int = 1
     purged_auto_raw: bool = False
+    subscription_routes: dict[str, tuple[str, Any]] = field(default_factory=dict, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2075,7 +2245,7 @@ class XrayState:
             "log_level": self.log_level,
             "scan_targets": list(self.scan_targets),
             "scan_results": list(self.scan_results),
-            "last_core": dict(self.last_core),
+            "last_core": xrayrpc.strip_egress_proofs(self.last_core),
             "sub_port": int(self.sub_port),
             "sub_enabled": bool(self.sub_enabled),
             "sub_address": self.sub_address,
@@ -2105,9 +2275,9 @@ class XrayState:
             "tunnel_exit_node": bool(self.tunnel_exit_node),
             "tunnel_tags": normalize_tailscale_tags(self.tunnel_tags),
             "tunnel_approval_url": self.tunnel_approval_url[:200],
+            "tunnel_pending_port": int(self.tunnel_pending_port) if self.tunnel_pending_port in (443, *FUNNEL_PORTS) else 0,
             "tunnel_expiry_notified": self.tunnel_expiry_notified[:64],
             "tunnel_address": str(self.tunnel_address or "")[:64],
-            "tgcloud_app_id": str(self.tgcloud_app_id or "")[:20],
             "api_enabled": bool(self.api_enabled),
             "api_port": int(self.api_port),
             "metrics": self.metrics,
@@ -2117,22 +2287,21 @@ class XrayState:
 
     @staticmethod
     def from_dict(raw: dict[str, Any] | None) -> "XrayState":
+        if raw is not None and not isinstance(raw, dict):
+            raise XrayError("the saved Xray state is invalid")
         data = raw or {}
         targets = [str(item) for item in data.get("scan_targets") or []]
-        loaded = [XrayInbound.from_dict(item) for item in data.get("inbounds") or [] if isinstance(item, dict)]
-        schema = int(data.get("manual_schema", 0) or 0)
-        purged = False
-        if raw and schema < 1 and loaded:
-            kept = [item for item in loaded if not is_auto_default_raw(item)]
-            purged = len(kept) != len(loaded)
-            loaded = kept
+        entries = data.get("inbounds", [])
+        if not isinstance(entries, list) or not all(isinstance(item, dict) for item in entries):
+            raise XrayError("the saved Xray inbound list is invalid")
+        loaded = [XrayInbound.from_dict(item) for item in entries]
         return XrayState(
             inbounds=loaded,
             version=str(data.get("version", LATEST_CHOICE) or LATEST_CHOICE),
             log_level=str(data.get("log_level", "warning") or "warning"),
             scan_targets=targets,
             scan_results=[item for item in data.get("scan_results") or [] if isinstance(item, dict)],
-            last_core=dict(data.get("last_core") or {}),
+            last_core=xrayrpc.strip_egress_proofs(data.get("last_core") or {}),
             sub_port=int(data.get("sub_port", SUB_PORT) or SUB_PORT),
             sub_enabled=bool(data.get("sub_enabled", False)),
             sub_address=str(data.get("sub_address", "") or ""),
@@ -2166,15 +2335,15 @@ class XrayState:
             tunnel_exit_node=bool(data.get("tunnel_exit_node", False)),
             tunnel_tags=normalize_tailscale_tags(data.get("tunnel_tags", "")),
             tunnel_approval_url=str(data.get("tunnel_approval_url", "") or "")[:200],
+            tunnel_pending_port=int(data["tunnel_pending_port"]) if str(data.get("tunnel_pending_port")) in {"443", "8443", "10000"} else 0,
             tunnel_expiry_notified=str(data.get("tunnel_expiry_notified", "") or "")[:64],
             tunnel_address=str(data.get("tunnel_address", "") or "")[:64],
-            tgcloud_app_id=str(data.get("tgcloud_app_id", "") or "")[:20],
             api_enabled=bool(data.get("api_enabled", True)),
             api_port=int(data.get("api_port", API_PORT) or API_PORT),
             metrics=str(data.get("metrics", DEFAULT_METRICS) or ""),
             dns_servers=[str(item) for item in data.get("dns_servers") or []],
             manual_schema=1,
-            purged_auto_raw=purged,
+            purged_auto_raw=False,
         )
 
     def inbound(self, ident: object) -> XrayInbound | None:
@@ -2205,6 +2374,7 @@ class XrayState:
             if item.port == inbound.port:
                 raise XrayError("port %d is already used by inbound %s" % (inbound.port, item.remark))
         inbound.id = self.next_id()
+        self.invalidate_subscription_route(inbound.id)
         self.inbounds.append(inbound)
         return inbound
 
@@ -2213,6 +2383,7 @@ class XrayState:
         if item is None:
             return False
         self.inbounds.remove(item)
+        self.invalidate_subscription_route(item.id)
         return True
 
     def ports(self) -> list[int]:
@@ -2309,8 +2480,8 @@ class XrayState:
         return value if value in VERSION_CHOICES else LATEST_CHOICE
 
     def ensure_sub_all(self) -> tuple[str, str]:
-        id_ok = len(self.sub_all_id) == SUB_SEGMENT_LEN and all(char in SUB_ALPHABET for char in self.sub_all_id)
-        key_ok = len(self.sub_all_key) == SUB_SEGMENT_LEN and all(char in SUB_ALPHABET for char in self.sub_all_key)
+        id_ok = is_sub_segment(self.sub_all_id)
+        key_ok = is_sub_segment(self.sub_all_key)
         if id_ok and key_ok:
             return self.sub_all_id, self.sub_all_key
         for client in self.canonical_clients():
@@ -2331,7 +2502,7 @@ class XrayState:
         found: list[tuple[str, int, Any]] = []
         for inbound in self.inbounds:
             for client in inbound.clients:
-                if client.sub_id and client.sub_key:
+                if is_sub_segment(client.sub_id) and is_sub_segment(client.sub_key):
                     found.append((client.email, int(inbound.id), client))
         found.sort(key=lambda item: (item[0], item[1]))
         return [item[2] for item in found]
@@ -2393,17 +2564,15 @@ class XrayState:
         return None
 
     def tunnel_base(self) -> str:
-        host = (self.tunnel_host or "").strip().lower()
-        if not self.tunnel_enabled or not host:
-            return ""
-        if not TUNNEL_HOST_RE.match(host):
-            return ""
-        return "https://" + host
+        host = canonical_tunnel_host(self.tunnel_host)
+        return "https://" + host if self.tunnel_enabled and host else ""
 
     def public_base(self) -> str:
         return self.tunnel_base()
 
     def sub_url_host(self, fallback: str = "") -> str:
+        if self.tunnel_host and not canonical_tunnel_host(self.tunnel_host):
+            return ""
         return self.public_base() or self.address(fallback)
 
     def metric_parts(self) -> tuple[str, int]:
@@ -2426,6 +2595,8 @@ class XrayState:
                 taken.add(found)
                 own.add(found)
         for label, name in (("api", "api_port"), ("sub", "sub_port")):
+            if name == "sub_port" and self.tunnel_host and (self.sub_enabled or self.tunnel_enabled):
+                continue
             value = int(getattr(self, name) or 0)
             if value not in taken and value not in own:
                 continue
@@ -2440,14 +2611,60 @@ class XrayState:
             own.add(found)
         return moves
 
+    @staticmethod
+    def subscription_route_revision(inbound: XrayInbound) -> str:
+        settings = inbound.socks5.to_dict()
+        settings.pop("active_mode", None)
+        payload = {
+            "id": inbound.id,
+            "port": inbound.port,
+            "tag": inbound.tag,
+            "enabled": inbound.enable,
+            "credential": inbound.clients[0].ident if inbound.clients else "",
+            "socks5": settings,
+        }
+        return hashlib.sha256(json.dumps(payload, ensure_ascii=True, sort_keys=True).encode("ascii")).hexdigest()
+
+    def update_subscription_route(self, inbound_id: object, route: Any, expected_revision: str = "") -> bool:
+        inbound = self.inbound(inbound_id)
+        if inbound is None or not inbound.enable:
+            return False
+        key = str(inbound.id)
+        revision = self.subscription_route_revision(inbound)
+        expected = expected_revision or getattr(route, "revision", "")
+        if expected and expected != revision:
+            return False
+        previous = self.subscription_route_label(inbound, ignore_expiry=True)
+        self.subscription_routes[key] = (revision, route if sub_names.route_is_fresh(route, monotonic()) else None)
+        return previous != self.subscription_route_label(inbound)
+
+    def invalidate_subscription_route(self, inbound_id: object) -> bool:
+        return self.subscription_routes.pop(str(inbound_id), None) is not None
+
+    def subscription_route_health(self, inbound: XrayInbound, *, ignore_expiry: bool = False, now: float | None = None) -> Any:
+        cached = self.subscription_routes.get(str(inbound.id))
+        route = cached[1] if cached is not None and cached[0] == self.subscription_route_revision(inbound) else None
+        if not ignore_expiry and not sub_names.route_is_fresh(route, monotonic() if now is None else now):
+            return None
+        return route
+
+    def subscription_route_label(self, inbound: XrayInbound, *, ignore_expiry: bool = False, now: float | None = None) -> sub_names.RouteLabel:
+        route = self.subscription_route_health(inbound, ignore_expiry=ignore_expiry, now=now)
+        return sub_names.route_label(route, proxy_configured=bool(inbound.socks5.enabled))
+
+    def publication_link(self, inbound: XrayInbound, client: XrayClient, address: str, label: sub_names.RouteLabel) -> str:
+        return sub_names.decorated_link(link_for(inbound, client, address, inbound.port), label, max_length=subs.MAX_LINK)
+
     def subscriptions(self, address: str = "") -> list[Subscription]:
         host = self.address(address)
+        now = monotonic()
         order: list[str] = []
         links: dict[str, list[str]] = {}
         canon: dict[str, tuple[int, str, str]] = {}
         for inbound in self.inbounds:
             if not inbound.enable:
                 continue
+            label = self.subscription_route_label(inbound, now=now)
             for client in inbound.clients:
                 if not client.sub_id or not client.sub_key:
                     continue
@@ -2458,7 +2675,7 @@ class XrayState:
                 if not host:
                     continue
                 try:
-                    link = link_for(inbound, client, host, inbound.port)
+                    link = self.publication_link(inbound, client, host, label)
                 except XrayError:
                     link = ""
                 if link:
@@ -2508,42 +2725,62 @@ class XrayState:
     def announce(self) -> str:
         return " ".join((self.sub_announce or "").split())[:200]
 
-    def all_links(self, address: str = "") -> list[str]:
+    def publication_items(self, address: str = "", *, now: float | None = None) -> list[tuple[str, sub_names.RouteLabel]]:
         host = self.address(address)
         if not host:
             return []
-        out: list[str] = []
+        now = monotonic() if now is None else now
+        out: list[tuple[str, sub_names.RouteLabel]] = []
+        seen: set[str] = set()
         for inbound in self.inbounds:
             if not inbound.enable:
                 continue
             creds = inbound.clients if inbound.clients else [inbound.ensure_credential()]
+            label = self.subscription_route_label(inbound, now=now)
             for client in creds:
                 try:
-                    link = link_for(inbound, client, host, inbound.port)
+                    link = self.publication_link(inbound, client, host, label)
                 except XrayError:
                     continue
-                if link and link not in out:
-                    out.append(link)
+                if link and link not in seen:
+                    seen.add(link)
+                    out.append((link, label))
         return out
 
-    def client_configs(self, address: str = "") -> list[dict[str, Any]]:
+    def all_links(self, address: str = "") -> list[str]:
+        return [link for link, _ in self.publication_items(address)]
+
+    def client_configs(self, address: str = "", *, now: float | None = None) -> list[dict[str, Any]]:
         host = self.address(address)
         if not host:
             return []
+        now = monotonic() if now is None else now
         out: list[dict[str, Any]] = []
         for inbound in self.inbounds:
             if not inbound.enable:
                 continue
             creds = inbound.clients if inbound.clients else [inbound.ensure_credential()]
+            label = self.subscription_route_label(inbound, now=now)
             for client in creds:
                 try:
-                    out.append(client_config(inbound, client, host, inbound.port))
+                    config = client_config(inbound, client, host, inbound.port)
                 except XrayError:
                     continue
+                try:
+                    link = self.publication_link(inbound, client, host, label)
+                    config["remarks"] = sub_names.link_remark(link) or sub_names.display_name(
+                        _remark_suffix(inbound, client.email), label, sub_names.MAX_LINK_NAME,
+                    )
+                except XrayError:
+                    config["remarks"] = sub_names.display_name(
+                        _remark_suffix(inbound, client.email), label, sub_names.MAX_LINK_NAME,
+                    )
+                out.append(config)
         return out
 
     def aggregate_entry(self, address: str = "", extra_links: Any = None, refresh: int = 0, title: str = "") -> dict[str, Any]:
-        bundle = subs.aggregate(self, extra_links, address, self.sub_port, title=title)
+        now = monotonic()
+        bundle = subs.aggregate(self, extra_links, address, self.sub_port, title=title, now=now)
         quotas: list[dict[str, int]] = []
         seen: set[str] = set()
         for client in self.only_client():
@@ -2552,7 +2789,7 @@ class XrayState:
             quotas.append(subs.quota_of(client, usage))
         bundle.quotas = quotas
         entry = subs.entry_of(bundle, refresh or self.sub_refresh)
-        entry["configs"] = self.client_configs(address)
+        entry["configs"] = self.client_configs(address, now=now)
         entry["support_url"] = self.support_url()
         entry["announce"] = self.announce()
         return entry
@@ -2592,22 +2829,3 @@ class XrayState:
             tuple(sorted({0})),
             self.effective_mask_address(),
         )
-
-
-def is_auto_default_raw(inbound: XrayInbound) -> bool:
-    if inbound.network != "raw":
-        return False
-    remark = str(inbound.remark or "").strip()
-    emails = [item.email for item in inbound.clients]
-    if emails not in ([], ["owner"]):
-        return False
-    if remark.startswith("sub-"):
-        return True
-    if remark in {
-        "default",
-        "raw-%d" % inbound.port,
-        "%s-%d" % (inbound.security, inbound.port),
-        "%s-%d-raw" % (inbound.protocol, inbound.port),
-    }:
-        return True
-    return False

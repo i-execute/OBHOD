@@ -50,11 +50,12 @@ class FakeXrayControl:
         return "SEEDVALUE", "VERIFYVALUE"
 
     async def probe(self, _ssh: Any) -> CoreState:
-        return CoreState(installed=True, running=True, service="active", version="26.3.27", inbounds=len(self.applied_configs[-1]["inbounds"]) if self.applied_configs else 1)
+        return CoreState(installed=True, service="active", version="26.3.27", inbounds=len(self.applied_configs[-1]["inbounds"]) if self.applied_configs else 1)
 
-    async def apply(self, _ssh: Any, config: dict[str, Any], version: str = "") -> CoreState:
-        self.applied_configs.append(config)
-        return CoreState(installed=True, running=True, service="active", version=version or "26.3.27", inbounds=len(config.get("inbounds") or []))
+    async def apply(self, _ssh: Any, config: str | dict[str, Any], version: str = "") -> CoreState:
+        decoded = json.loads(config) if isinstance(config, str) else config
+        self.applied_configs.append(decoded)
+        return CoreState(installed=True, service="active", version=version or "26.3.27", inbounds=len(decoded.get("inbounds") or []))
 
     async def sub_install(self, _ssh: Any, port: int, domain: str) -> SubState:
         self.sub_installs.append((int(port), str(domain)))
@@ -70,18 +71,16 @@ class FakeXrayControl:
     async def tunnel_up(self, _ssh: Any, key: str, hostname: str, port: int, **kwargs: Any) -> TunnelState:
         https_port = int(kwargs.get("https_port", 443) or 443)
         self.tunnel_calls.append({"key": key, "hostname": hostname, "port": int(port), "https_port": https_port})
-        base = hostname.split(":", 1)[0] if hostname else "obhod-node.tail9999.ts.net"
-        if not base.endswith(".ts.net"):
-            base = f"{base}.tail9999.ts.net"
+        base = hostname.split(":", 1)[0] if hostname else "obhod-node.test-tail.ts.net"
+        if not base.endswith(".test-tail.ts.net"):
+            base = f"{base}.test-tail.ts.net"
         url = f"https://{base}" if https_port == 443 else f"https://{base}:{https_port}"
         return TunnelState(
             installed=True,
-            running=True,
             funnel=True,
             backend="Running",
             hostname=base,
             url=url,
-            port=int(port),
             key_expiry="2027-01-01T00:00:00Z",
             expired=False,
             have_node_key=True,
@@ -91,12 +90,10 @@ class FakeXrayControl:
     async def tunnel_status(self, _ssh: Any) -> TunnelState:
         return TunnelState(
             installed=True,
-            running=True,
             funnel=True,
             backend="Running",
-            hostname="obhod-node.tail9999.ts.net",
-            url="https://obhod-node.tail9999.ts.net:8443",
-            port=29123,
+            hostname="obhod-node.test-tail.ts.net",
+            url="https://obhod-node.test-tail.ts.net:8443",
             key_expiry="2027-01-01T00:00:00Z",
             expired=False,
             have_node_key=True,
@@ -135,9 +132,23 @@ def make_bot(tmp_path: Path, control: FakeXrayControl | None = None) -> tuple[Bo
     return bot, ctl
 
 
+def mock_public_validation(monkeypatch: Any) -> list[str]:
+    verified = []
+
+    def validate(url: str, expected_links: list[str], title: str = "") -> list[str]:
+        assert url.startswith("https://obhod-node.test-tail.ts.net:8443/")
+        assert expected_links and all(link.startswith("vless://") for link in expected_links)
+        verified.append(url)
+        return list(expected_links)
+
+    monkeypatch.setattr("BOT.panel.subs.validate_public_subscription", validate)
+    return verified
+
+
 def test_no_clients_anywhere_and_all_inbounds_hosted_on_single_sub(tmp_path: Path, monkeypatch: Any) -> None:
+    verified = mock_public_validation(monkeypatch)
     bot, ctl = make_bot(tmp_path)
-    bot.state.xray.tunnel_host = "obhod-node.tail9999.ts.net:8443"
+    bot.state.xray.tunnel_host = "obhod-node.test-tail.ts.net:8443"
     bot.state.xray.tunnel_enabled = True
     bot.state.xray.sub_enabled = True
     bot.state.xray.sub_port = 29123
@@ -190,12 +201,15 @@ def test_no_clients_anywhere_and_all_inbounds_hosted_on_single_sub(tmp_path: Pat
     rows = bot.xray.sub_rows()
     assert len(rows) == 1
     _label, sub_path, sub_url = rows[0]
-    assert sub_url == f"https://obhod-node.tail9999.ts.net:8443{sub_path}"
+    assert sub_url == f"https://obhod-node.test-tail.ts.net:8443{sub_path}"
+    assert asyncio.run(bot.xray.check_public_subscriptions()) == (["Tailscale"], [])
+    assert verified == [sub_url]
 
     registry = bot.state.xray.sub_registry("185.199.108.25", [])
     assert len(registry["entries"]) == 1
     reg_file = tmp_path / "subscriptions.json"
     reg_file.write_text(json.dumps(registry), encoding="utf-8")
+    reg_file.chmod(0o600)
 
     sub_srv = load_module("subscription_server_consistency", "Storage/remote/sub_server.py")
     monkeypatch.setattr(sub_srv, "REGISTRY", str(reg_file))
@@ -226,9 +240,10 @@ def test_no_clients_anywhere_and_all_inbounds_hosted_on_single_sub(tmp_path: Pat
 
 
 def test_subscription_url_never_changes_across_deletes_rotations_and_vps_reboot(tmp_path: Path, monkeypatch: Any) -> None:
+    mock_public_validation(monkeypatch)
     ctl = FakeXrayControl()
     bot, _ = make_bot(tmp_path, ctl)
-    bot.state.xray.tunnel_host = "obhod-node.tail9999.ts.net:8443"
+    bot.state.xray.tunnel_host = "obhod-node.test-tail.ts.net:8443"
     bot.state.xray.tunnel_enabled = True
     bot.state.xray.sub_enabled = True
     bot.state.xray.sub_port = 29123
@@ -262,12 +277,17 @@ def test_subscription_url_never_changes_across_deletes_rotations_and_vps_reboot(
 
     ctl_after_reboot = FakeXrayControl()
     rebooted_bot, _ = make_bot(tmp_path, ctl_after_reboot)
+
+    async def fake_freeturn_warmup() -> None:
+        return None
+
+    monkeypatch.setattr(rebooted_bot, "freeturn_warmup", fake_freeturn_warmup)
     asyncio.run(rebooted_bot.ensure_cores_warm())
 
     assert rebooted_bot.xray.sub_rows()[0][1] == first_path
     assert rebooted_bot.xray.sub_rows()[0][2] == first_url
     assert rebooted_bot.state.xray.sub_port == 29123
-    assert rebooted_bot.state.xray.tunnel_host == "obhod-node.tail9999.ts.net:8443"
+    assert rebooted_bot.state.xray.tunnel_host == "obhod-node.test-tail.ts.net:8443"
     assert len(ctl_after_reboot.tunnel_calls) == 1
     assert ctl_after_reboot.tunnel_calls[0]["port"] == 29123
     assert ctl_after_reboot.tunnel_calls[0]["https_port"] == 8443

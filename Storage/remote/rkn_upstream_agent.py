@@ -44,13 +44,15 @@ def arch_info():
 
 def root_path(flags):
     path = str(flags.get("dir", "/etc/obhod") or "/etc/obhod")
-    if not os.path.isabs(path) or ".." in path.split(os.sep):
-        raise UpstreamError("bad_path", "directory must be a simple absolute path")
+    if not os.path.isabs(path) or any(part in {"..", "."} for part in path.split(os.sep)) or os.path.realpath(path) != os.path.abspath(path):
+        raise UpstreamError("bad_path", "directory must be a simple owned absolute path")
     return os.path.join(path, "upstream-rkn-guard")
 
 
 def ensure_private_dir(path):
     os.makedirs(path, mode=0o700, exist_ok=True)
+    if os.path.realpath(path) != os.path.abspath(path):
+        raise UpstreamError("unsafe_path", "upstream directory cannot contain symbolic links")
     st = os.lstat(path)
     if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
         raise UpstreamError("unsafe_path", "upstream directory must be owned by the current user and not writable by others")
@@ -65,19 +67,26 @@ def file_digest(path):
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return ""
-    except OSError as exc:
-        raise UpstreamError("unsafe_path", "cannot safely open installed binary: " + str(exc)[:120])
+    except OSError:
+        raise UpstreamError("unsafe_path", "cannot safely open installed binary") from None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022 or st.st_size > MAX_BINARY:
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022 or st.st_nlink != 1 or not 0 < st.st_size <= MAX_BINARY:
             raise UpstreamError("unsafe_path", "installed binary has unsafe ownership, type, permissions or size")
         digest = hashlib.sha256()
+        count = 0
         with os.fdopen(fd, "rb", closefd=False) as stream:
             while True:
                 data = stream.read(65536)
                 if not data:
                     break
+                count += len(data)
+                if count > MAX_BINARY:
+                    raise UpstreamError("unsafe_path", "installed binary exceeds size limit")
                 digest.update(data)
+        after = os.fstat(fd)
+        if count != st.st_size or (after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_nlink) != (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink):
+            raise UpstreamError("unsafe_path", "installed binary changed during verification")
         return digest.hexdigest()
     finally:
         os.close(fd)
@@ -86,7 +95,7 @@ def file_digest(path):
 def safe_url(url):
     try:
         value = urllib.parse.urlsplit(url)
-        return value.scheme == "https" and value.hostname in HOSTS and not value.username and not value.password and value.port in (None, 443)
+        return value.scheme == "https" and value.hostname in HOSTS and not value.username and not value.password and not value.fragment and value.port in (None, 443)
     except ValueError:
         return False
 
@@ -101,8 +110,8 @@ class Redirects(urllib.request.HTTPRedirectHandler):
 def build_info(path):
     try:
         result = subprocess.run([path, "build-info"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=False)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise UpstreamError("bad_binary", "cannot run verified upstream binary: " + str(exc)[:120])
+    except (OSError, subprocess.SubprocessError):
+        raise UpstreamError("bad_binary", "cannot run verified upstream binary") from None
     lines = result.stdout.decode("utf-8", "replace").strip().splitlines()
     if result.returncode != 0 or not lines or lines[0].strip() != VERSION:
         raise UpstreamError("bad_binary", "verified binary did not report the pinned version")
@@ -139,7 +148,7 @@ def install(flags):
     started = time.monotonic()
     try:
         request = urllib.request.Request(url, headers={"User-Agent": "OBHOD-rkn-guard/1", "Accept": "application/octet-stream"})
-        opener = urllib.request.build_opener(Redirects())
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), Redirects())
         with os.fdopen(fd, "wb") as output:
             try:
                 with opener.open(request, timeout=30) as response:
@@ -156,8 +165,8 @@ def install(flags):
                             raise UpstreamError("too_large", "upstream binary is too large")
                         digest.update(chunk)
                         output.write(chunk)
-            except (urllib.error.URLError, OSError) as exc:
-                raise UpstreamError("download_failed", "upstream download failed: " + str(exc)[:120])
+            except (urllib.error.URLError, OSError):
+                raise UpstreamError("download_failed", "upstream download failed") from None
             output.flush()
             os.fsync(output.fileno())
         if digest.hexdigest() != expected:
@@ -192,7 +201,11 @@ def main(argv):
         elif command == "install":
             root = root_path(flags)
             ensure_private_dir(root)
-            descriptor = os.open(os.path.join(root, ".lock"), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            descriptor = os.open(os.path.join(root, ".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+                os.close(descriptor)
+                raise UpstreamError("unsafe_path", "upstream lock is unsafe")
             lock = os.fdopen(descriptor, "a+")
             fcntl.flock(lock, fcntl.LOCK_EX)
             data = install(flags)

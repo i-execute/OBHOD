@@ -128,8 +128,10 @@ def test_xray_vless_settings_omit_fallbacks_and_parse_real_mlkem768_output(tmp_p
 def test_antiddos_port_scan_excludes_vpn_ports_and_ufw_opens_inbound_ports(monkeypatch) -> None:
     policy = antiddos.Policy(enabled=True, ports=[443, 8443, 24443])
     rules = antiddos.nft_table(policy)
-    assert "tcp dport != { 443, 8443, 24443 } tcp flags & (fin|syn|rst|ack) == syn update @port_scan" in rules
-    assert "tcp dport { 443, 8443, 24443 } tcp flags & (fin|syn|rst|ack) == syn update @port_scan" not in rules
+    assert "tcp dport != { 443, 8443, 24443 } tcp flags & (fin|syn|rst|ack) == syn update @scan_meter" in rules
+    assert "add @port_scan { ip saddr } counter drop" in rules
+    assert "tcp dport { 443, 8443, 24443 } tcp flags & (fin|syn|rst|ack) == syn update @scan_meter" not in rules
+    assert "update @port_scan" not in rules
     assert antiddos.SYN_RATE >= 150
     assert antiddos.SCAN_RATE >= 50
 
@@ -212,6 +214,7 @@ def test_single_subscription_url_has_no_json_suffix_and_serves_incy_base64(tmp_p
     reg = bot.state.xray.sub_registry("203.0.113.10", [])
     reg_path = tmp_path / "subs.json"
     reg_path.write_text(json.dumps(reg), encoding="utf-8")
+    reg_path.chmod(0o600)
     sub_srv = load_module("subscription_server_wizard", "Storage/remote/sub_server.py")
     monkeypatch.setattr(sub_srv, "REGISTRY", str(reg_path))
     sub_srv.CACHE["key"] = None

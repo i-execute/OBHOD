@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+set +x
 
 REPO="${OBHOD_REPO:-i-execute/OBHOD}"
 REF="${OBHOD_REF:-}"
@@ -13,6 +14,9 @@ DEST_FIXED=0
 HAS_INSTALLER_ARGS=0
 ARGS=()
 WORK=""
+SOURCE_STAGE=""
+SOURCE_BACKUP=""
+SOURCE_PROMOTED=0
 
 say() { printf '%s\n' "$*" ; }
 note() { printf '%s\n' "$*" >&2 ; }
@@ -23,31 +27,37 @@ check_dest() {
     /*) ;;
     *) die "OBHOD_DIR must be an absolute path" ;;
   esac
-  case "$DEST" in
-    /|/bin|/boot|/dev|/etc|/home|/lib|/lib64|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var|\\.|\\.\\.)
-      die "OBHOD_DIR must point at a directory of its own, not $DEST" ;;
+  command -v realpath >/dev/null 2>&1 || die "realpath is required for safe source synchronization"
+  local normal resolved protected item
+  normal="$(realpath -ms -- "$DEST")" || die "the source directory could not be normalized"
+  resolved="$(realpath -m -- "$DEST")" || die "the source directory could not be resolved"
+  [ "$normal" = "$resolved" ] || die "the source directory must not pass through a symbolic link"
+  case "$normal" in
+    /|/bin|/boot|/dev|/etc|/home|/lib|/lib64|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var)
+      die "OBHOD_DIR must point at a directory of its own, not $normal" ;;
   esac
-  case "$DEST" in
-    */../*|*/..) die "OBHOD_DIR must not contain .." ;;
-  esac
+  case "$DEST" in */../*|*/..) die "OBHOD_DIR must not contain .." ;; esac
+  protected="${OBHOD_PREFIX:-/opt/obhod}"
+  for item in "${ARGS[@]}"; do case "$item" in --prefix=*) protected="${item#*=}" ;; esac; done
+  for item in "$protected" "${OBHOD_STATE_DIR:-/var/lib/obhod}" "${ENV_PATH:-/etc/obhod/obhod.env}"; do
+    item="$(realpath -m -- "$item")" || die "a protected runtime path could not be resolved"
+    case "$normal/" in "$item/"*) die "the source directory overlaps the installed runtime or configuration" ;; esac
+    case "$item/" in "$normal/"*) die "the source directory contains the installed runtime or configuration" ;; esac
+  done
+  DEST="$normal"
+  [ ! -e "$DEST" ] || [ -d "$DEST" ] || die "the source destination is not a directory"
   return 0
 }
 
 pick_writable_dest() {
-  if [ -n "${OBHOD_DIR:-}" ] || [ "${DEST_FIXED:-0}" = "1" ]; then
-    return 0
-  fi
-  local candidate
+  if [ -n "${OBHOD_DIR:-}" ] || [ "${DEST_FIXED:-0}" = "1" ]; then return 0; fi
+  local candidate parent
   for candidate in "/opt/obhod-src" "/usr/local/share/obhod-src" "/var/lib/obhod-src" "/home/obhod-src"; do
-    mkdir -p "$candidate" 2>/dev/null || continue
-    if touch "$candidate/.obhod-write-test" 2>/dev/null; then
-      rm -f "$candidate/.obhod-write-test"
-      DEST="$candidate"
-      return 0
-    fi
-    if [ -d "$candidate" ] && [ "$(ls -A "$candidate" 2>/dev/null | wc -l)" = "0" ]; then
-      rmdir "$candidate" 2>/dev/null || true
-    fi
+    parent="$(dirname -- "$candidate")"
+    [ -d "$parent" ] && [ -w "$parent" ] && [ ! -L "$candidate" ] || continue
+    if [ -d "$candidate" ] && [ -n "$(ls -A -- "$candidate")" ] && [ ! -f "$candidate/.obhod-src" ]; then continue; fi
+    DEST="$candidate"
+    return 0
   done
   return 0
 }
@@ -111,9 +121,17 @@ step_done() {
 }
 
 cleanup() {
-  if [ -n "$WORK" ] && [ -d "$WORK" ]; then
-    rm -rf "$WORK"
+  if [ -n "$SOURCE_BACKUP" ] && [ -d "$SOURCE_BACKUP" ]; then
+    if [ ! -e "$DEST" ] && [ ! -L "$DEST" ]; then
+      mv -T --no-clobber -- "$SOURCE_BACKUP" "$DEST" || note "the prior source is retained at $SOURCE_BACKUP"
+    elif [ "$SOURCE_PROMOTED" = "1" ] && source_owned; then
+      rm -rf -- "$SOURCE_BACKUP" || note "the prior source is retained at $SOURCE_BACKUP"
+    else
+      note "the prior source is retained at $SOURCE_BACKUP"
+    fi
   fi
+  if [ -n "$SOURCE_STAGE" ] && [ -d "$SOURCE_STAGE" ]; then rm -rf -- "$SOURCE_STAGE"; fi
+  if [ -n "$WORK" ] && [ -d "$WORK" ]; then rm -rf -- "$WORK"; fi
   return 0
 }
 trap 'echo_on; cleanup' EXIT
@@ -135,13 +153,19 @@ done
 if [ "${#ARGS[@]}" -eq 0 ]; then
   ARGS=("install")
 fi
+MODE="install"
+for item in "${ARGS[@]}"; do
+  case "$item" in install|reinstall|update|uninstall|nuke|status|start|stop|restart|logs|help) MODE="$item" ;; esac
+done
+NEEDS_CREDS=0
+case "$MODE" in install|reinstall) NEEDS_CREDS=1 ;; esac
 
 if [ "$(id -u)" != "0" ]; then
   die "the install is possible only from root, run curl ... | sudo bash"
 fi
 
 CREDS=0
-if [ -n "${OBHOD_TOKEN:-}${BOT_TOKEN:-}" ] || [ -n "${OBHOD_API_ID:-}${API_ID:-}" ] || [ -n "${OBHOD_API_HASH:-}${API_HASH:-}" ] || [ -n "${OBHOD_ADMIN_ID:-}${ADMIN_ID:-}" ]; then
+if [ "$NEEDS_CREDS" = "1" ] && { [ -n "${OBHOD_TOKEN:-}${BOT_TOKEN:-}" ] || [ -n "${OBHOD_API_ID:-}${API_ID:-}" ] || [ -n "${OBHOD_API_HASH:-}${API_HASH:-}" ] || [ -n "${OBHOD_ADMIN_ID:-}${ADMIN_ID:-}" ]; }; then
   CREDS=1
 fi
 
@@ -149,6 +173,8 @@ TOKEN="${OBHOD_TOKEN:-${BOT_TOKEN:-}}"
 API_ID="${OBHOD_API_ID:-${API_ID:-}}"
 API_HASH="${OBHOD_API_HASH:-${API_HASH:-}}"
 ADMIN_ID="${OBHOD_ADMIN_ID:-${ADMIN_ID:-}}"
+export -n TOKEN API_ID API_HASH ADMIN_ID
+unset BOT_TOKEN OBHOD_TOKEN OBHOD_API_ID OBHOD_API_HASH OBHOD_ADMIN_ID OBHOD_INSTALL_TOKEN OBHOD_INSTALL_API_ID OBHOD_INSTALL_API_HASH OBHOD_INSTALL_ADMIN_ID
 
 tty_available() {
   if [ -t 0 ]; then
@@ -167,10 +193,10 @@ need_tools() {
   if command -v git >/dev/null 2>&1; then
     return 0
   fi
-  if command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
+  if command -v curl >/dev/null 2>&1 && command -v "${OBHOD_PYTHON:-python3}" >/dev/null 2>&1; then
     return 0
   fi
-  die "git is needed, or curl and tar, install them and repeat"
+  die "git is needed, or curl and Python for a validated archive, install them and repeat"
 }
 
 download_archive() {
@@ -182,10 +208,10 @@ download_archive() {
   fi
   say "downloading $primary"
   mkdir -p "$WORK/repo"
-  if ! curl -fL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 \
+  if ! curl -fL --proto '=https' --proto-redir '=https' --max-filesize 268435456 --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 \
       "${progress[@]}" "$primary" -o "$WORK/repo.tar.gz" </dev/null; then
     note "primary archive host failed, trying $fallback"
-    if ! curl -fL --retry 2 --retry-delay 2 --connect-timeout 15 --max-time 300 \
+    if ! curl -fL --proto '=https' --proto-redir '=https' --max-filesize 268435456 --retry 2 --retry-delay 2 --connect-timeout 15 --max-time 300 \
         "${progress[@]}" "$fallback" -o "$WORK/repo.tar.gz" </dev/null; then
       note "the archive could not be downloaded, check the network and the proxy settings"
       return 1
@@ -197,17 +223,52 @@ download_archive() {
     [ "$actual" = "$OBHOD_SHA256" ] || die "the source archive digest does not match"
     say "source digest matches"
   fi
-  tar -xzf "$WORK/repo.tar.gz" --strip-components=1 -C "$WORK/repo" </dev/null || return 1
+  "${OBHOD_PYTHON:-python3}" - "$WORK/repo.tar.gz" "$WORK/repo" <<'PYTHON' || return 1
+import copy
+import pathlib
+import sys
+import tarfile
+
+try:
+    with tarfile.open(sys.argv[1], "r:gz") as archive:
+        members, seen, first, total = [], set(), None, 0
+        for member in archive:
+            path = pathlib.PurePosixPath(member.name)
+            if path.is_absolute() or ".." in path.parts or not path.parts or len(member.name) > 1024:
+                raise ValueError("unsafe archive path")
+            if not (member.isdir() or member.isfile()):
+                raise ValueError("unsupported archive member")
+            if first is None:
+                first = path.parts[0]
+            if path.parts[0] != first:
+                raise ValueError("multiple archive roots")
+            if len(path.parts) == 1:
+                if not member.isdir():
+                    raise ValueError("invalid archive root")
+                continue
+            name = str(pathlib.PurePosixPath(*path.parts[1:]))
+            if name in seen or len(members) >= 30000:
+                raise ValueError("archive member limit or duplicate")
+            total += member.size
+            if total > 536870912:
+                raise ValueError("archive size limit")
+            seen.add(name)
+            info = copy.copy(member)
+            info.name = name
+            members.append(info)
+        if not members:
+            raise ValueError("empty archive")
+        archive.extractall(sys.argv[2], members=members, filter="data")
+except (OSError, ValueError, tarfile.TarError):
+    print("error: the downloaded source archive did not pass validation", file=sys.stderr)
+    raise SystemExit(1)
+PYTHON
   SRC="$WORK/repo"
   return 0
 }
 
 clone_repo() {
   local args=(clone --depth 1 --single-branch --no-tags --filter=blob:none)
-  if [ -d "$DEST/.git" ]; then
-    rm -f "$DEST/.git/index.lock" 2>/dev/null || true
-    args+=(--reference-if-able "$DEST" --dissociate)
-  fi
   if [ -n "$REF" ]; then
     args+=(--branch "$REF")
   fi
@@ -253,208 +314,102 @@ fetch_source() {
   die "the source could not be fetched: no git clone and no archive, check that github.com is reachable from this server"
 }
 
-helper_is_writable() {
-  local target="$1"
-  if [ -e "$target" ]; then
-    [ -w "$target" ] || return 1
-    local owner
-    owner="$(stat -c '%u:%g' "$target" 2>/dev/null || echo "")"
-    local me
-    me="$(id -u):$(id -g)"
-    local root_id="0:0"
-    if [ "$owner" = "$me" ] || [ "$owner" = "$root_id" ]; then
-      return 0
-    fi
-    return 1
+validate_source_destination() {
+  if [ -n "$SRC_DIR" ] && [ "$(realpath -m -- "$SRC_DIR")" = "$DEST" ]; then return 0; fi
+  if [ -d "$DEST" ] && [ -n "$(ls -A -- "$DEST")" ] && ! source_owned; then
+    die "the destination is not a managed OBHOD source directory; choose an empty directory"
   fi
-  local dir
-  dir="$(dirname "$target")"
-  [ -w "$dir" ]
 }
 
-install_helper() {
-  [ "$NO_INSTALL" = "0" ] || return 0
-  local target="/usr/local/bin/obhod-get"
-  if [ ! -f "$DEST/get.sh" ]; then
-    note "the helper $target is not installed, the bot fetches get.sh over https"
-    return 0
-  fi
-  if helper_is_writable "$target"; then
-    if install -m 700 "$DEST/get.sh" "$target" 2>/dev/null; then
-      say "helper installed: $target (the bot can update itself without a root shell)"
-    else
-      note "the helper $target was not installed, the bot keeps fetching get.sh over https"
-    fi
-    return 0
-  fi
-  if sudo -n install -m 700 "$DEST/get.sh" "$target" 2>/dev/null; then
-    say "helper installed with sudo: $target"
-    return 0
-  fi
-  note "the helper $target is owned by root and cannot be replaced from here, the bot keeps fetching get.sh over https"
-  note "to let the bot self-update, run once as root: install -m 700 $DEST/get.sh $target"
-  return 0
+source_owned() {
+  [ -d "$DEST" ] && [ ! -L "$DEST" ] || return 1
+  [ ! -L "$DEST/.obhod-src" ] && [ -f "$DEST/.obhod-src" ] && [ -f "$DEST/Storage/obhod_install.sh" ] && [ -d "$DEST/BOT" ]
 }
 
-install_cli_wrapper() {
-  [ "$NO_INSTALL" = "0" ] || return 0
-  local target="/usr/local/bin/obhod"
-  [ -f "$DEST/Storage/obhod_setup.py" ] || return 0
-  local tmp="${WORK:-/tmp}/obhod-cli-$$"
-  mkdir -p "$(dirname "$tmp")" 2>/dev/null || return 0
-  {
-    printf '\043!/usr/bin/env bash\n'
-    cat <<EOF
-set -euo pipefail
-export OBHOD_PREFIX="\${OBHOD_PREFIX:-/opt/obhod}"
-export OBHOD_ENV_FILE="\${OBHOD_ENV_FILE:-/etc/obhod/obhod.env}"
-export OBHOD_STATE_DIR="\${OBHOD_STATE_DIR:-/var/lib/obhod}"
-for candidate in "\$OBHOD_PREFIX/Storage/obhod_setup.py" "$DEST/Storage/obhod_setup.py" "/opt/obhod-src/Storage/obhod_setup.py"; do
-  if [ -f "\$candidate" ]; then
-    exec python3 "\$candidate" "\$@"
+acquire_source_lock() {
+  local parent lock permissions
+  parent="$(dirname -- "$DEST")"
+  mkdir -p -- "$parent" || return 1
+  [ -w "$parent" ] || die "the source directory parent cannot be written; choose a writable directory"
+  [ "$(stat -c %u -- "$parent")" = "$EUID" ] || die "the source parent must belong to the installing account"
+  permissions="$(stat -c %a -- "$parent")" || return 1
+  (( (8#$permissions & 8#022) == 0 )) || die "the source parent must not be writable by other users"
+  lock="$DEST.obhod-source.lock"
+  [ ! -L "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } || die "the source lock is not a regular file"
+  command -v flock >/dev/null 2>&1 || die "flock is required for safe source synchronization"
+  umask 077
+  if [ -e "$lock" ]; then
+    [ "$(stat -c '%u:%h' -- "$lock")" = "$EUID:1" ] || die "the source lock has an unsafe owner or link count"
   fi
-done
-printf 'error: OBHOD TUI not found\n' >&2
-exit 1
-EOF
-  } > "$tmp"
-  if helper_is_writable "$target"; then
-    install -m 755 "$tmp" "$target" 2>/dev/null || true
-  else
-    sudo -n install -m 755 "$tmp" "$target" 2>/dev/null || true
-  fi
-  rm -f "$tmp" 2>/dev/null || true
-  return 0
+  exec 8>>"$lock" || return 1
+  [ "$(stat -Lc '%d:%i' -- "/proc/$$/fd/8")" = "$(stat -c '%d:%i' -- "$lock")" ] || die "the source lock changed while opening"
+  flock -n 8 || die "another OBHOD source synchronization is already active"
+  check_dest
+  validate_source_destination
 }
 
-heal_dest() {
-  local missing=0
-  mkdir -p "$DEST" || return 1
-  if ! touch "$DEST/.obhod-write-test" 2>/dev/null; then
-    note "the directory $DEST is not writable"
-    return 1
+validate_runtime_source() {
+  local actual="$1"
+  [ -d "$actual/BOT" ] && [ -d "$actual/Storage" ] && [ -f "$actual/Storage/obhod_install.sh" ] || return 1
+  if [ -n "$(find "$actual/BOT" "$actual/Storage" ! -type d ! -type f -print -quit)" ]; then
+    die "the payload contains a symbolic link or special file in the runtime source"
   fi
-  rm -f "$DEST/.obhod-write-test"
-  for item in BOT Storage get.sh; do
-    if [ ! -w "$DEST/$item" ] && [ -e "$DEST/$item" ]; then
-      missing=$((missing + 1))
-    fi
-  done
-  if [ "$missing" -gt 0 ]; then
-    say "some files in $DEST are read-only, the tree is recreated once"
-    rm -rf "$DEST" || true
-    mkdir -p "$DEST" || return 1
+  if [ -n "$(find "$actual/BOT" "$actual/Storage" -type f \( -name '.env' -o -name 'obhod.env' -o -name '*.session' -o -name '*.session-*' -o -name '*.sqlite' -o -name '*.db' \) -print -quit)" ]; then
+    die "the runtime source contains a private configuration or session file"
   fi
-  return 0
-}
-
-copy_entry() {
-  local item="$1"
-  local name
-  name="$(basename -- "$item")"
-  if [ -d "$item" ]; then
-    rm -rf "${DEST:?}/$name" 2>/dev/null || true
-    cp -a "$item" "$DEST/" 2>/dev/null && return 0
-    mkdir -p "$DEST/$name" 2>/dev/null || return 1
-    cp -a "$item/." "$DEST/$name/" 2>/dev/null && return 0
-    return 1
-  fi
-  rm -f "${DEST:?}/$name" 2>/dev/null || true
-  cp -a "$item" "$DEST/$name" 2>/dev/null && return 0
-  cp -f "$item" "$DEST/$name" 2>/dev/null && return 0
-  return 1
+  bash -n "$actual/Storage/obhod_install.sh"
 }
 
 sync_source() {
-  if ! heal_dest; then
-    die "the directory $DEST cannot be written: the service unit keeps it read-only, run get.sh from a root shell over ssh, or stop the service first (systemctl stop obhod)"
+  local actual parent item name copied=0
+  actual="$(realpath -e -- "$SRC")" || return 1
+  validate_runtime_source "$actual" || return 1
+  if [ "$actual" = "$DEST" ]; then
+    say "using existing source at $DEST"
+    return 0
   fi
-  if [ -e "$DEST/.obhod-src" ]; then
-    if ! rm -rf "$DEST" 2>/dev/null; then
-      note "some old files in $DEST refused to be removed, they are overwritten one by one"
-    fi
-  fi
-  mkdir -p "$DEST" || die "the directory $DEST could not be created"
-  local copied=0
-  local failed=()
-  local item
-  for item in "$SRC"/* "$SRC"/.[!.]*; do
+  case "$actual/" in "$DEST/"*) die "the source is inside the destination" ;; esac
+  case "$DEST/" in "$actual/"*) die "the destination is inside the source" ;; esac
+  validate_source_destination
+  parent="$(dirname -- "$DEST")"
+  SOURCE_STAGE="$(mktemp -d "$parent/.obhod-source-stage-XXXXXXXX")" || return 1
+  for item in "$actual"/* "$actual"/.[!.]*; do
     [ -e "$item" ] || continue
-    case "$(basename -- "$item")" in
-      .venv|__pycache__|.pytest_cache|.obhod-src) continue ;;
+    name="$(basename -- "$item")"
+    case "$name" in
+      .venv|venv|__pycache__|.pytest_cache|.obhod-src|.env|obhod.env|.state|*.session|*.session-*|*.sqlite|*.db|*.log|.obhod-runtime-*|.obhod-stage-*|.obhod-deps-backup-*|.obhod-install.lock|*.obhod-source.lock) continue ;;
+      .git) [ -d "$item" ] || continue ;;
     esac
-    if copy_entry "$item"; then
-      copied=$((copied + 1))
-    else
-      failed+=("$(basename -- "$item")")
-    fi
+    [ ! -L "$item" ] || die "the source contains an unsafe top-level symbolic link"
+    cp -a -- "$item" "$SOURCE_STAGE/$name" || return 1
+    copied=$((copied+1))
   done
-  if [ "${#failed[@]}" -gt 0 ]; then
-    note "these paths could not be copied into $DEST: ${failed[*]}"
-    note "a read-only file inside $DEST is the usual reason, the rest of the tree was updated"
+  validate_runtime_source "$SOURCE_STAGE" || return 1
+  : > "$SOURCE_STAGE/.obhod-src" || return 1
+  chmod 600 "$SOURCE_STAGE/.obhod-src" || return 1
+  if [ -d "$DEST" ]; then
+    SOURCE_BACKUP="$(mktemp -d "$parent/.obhod-source-backup-XXXXXXXX")" || return 1
+    rmdir -- "$SOURCE_BACKUP" || return 1
+    mv -T --no-clobber -- "$DEST" "$SOURCE_BACKUP" || return 1
+    [ ! -e "$DEST" ] || return 1
+  fi
+  if ! mv -T --no-clobber -- "$SOURCE_STAGE" "$DEST" || [ -e "$SOURCE_STAGE" ]; then
+    if [ -n "$SOURCE_BACKUP" ] && [ ! -e "$DEST" ]; then mv -T --no-clobber -- "$SOURCE_BACKUP" "$DEST" || true; fi
     return 1
   fi
-  say "copied $copied paths into $DEST (no tar pipe, so one read-only file cannot break the whole sync)"
-  : > "$DEST/.obhod-src" 2>/dev/null || true
-  chmod 600 "$DEST/.obhod-src" 2>/dev/null || true
+  SOURCE_PROMOTED=1
+  SOURCE_STAGE=""
+  if [ -n "$SOURCE_BACKUP" ]; then rm -rf -- "$SOURCE_BACKUP" || note "the prior source is retained at $SOURCE_BACKUP"; SOURCE_BACKUP=""; fi
+  say "copied $copied paths into $DEST (validated and atomically promoted)"
   return 0
 }
 
-write_env_file() {
-  local path="$1"
-  if ! mkdir -p "$(dirname "$path")" 2>/dev/null; then
-    note "the env directory $(dirname "$path") could not be created"
-    return 1
-  fi
-  if ! ( umask 077; {
-      printf 'BOT_TOKEN=%s\n' "$TOKEN"
-      printf 'API_ID=%s\n' "$API_ID"
-      printf 'API_HASH=%s\n' "$API_HASH"
-      printf 'ADMIN_ID=%s\n' "$ADMIN_ID"
-    } > "$path" ) 2>/dev/null; then
-    note "the env file $path could not be written: $(dirname "$path") is on a read-only mount"
-    return 1
-  fi
-  chmod 600 "$path" 2>/dev/null || true
-  return 0
-}
-
-runtime_writable() {
-  local path="$1"
-  local dir
-  dir="$(dirname "$path")"
-  if [ -w "$dir" ] && [ ! -e "$path" ]; then
-    return 0
-  fi
-  if [ -w "$path" ]; then
-    return 0
-  fi
-  return 1
-}
-
-pick_runtime_env() {
-  if [ -n "${OBHOD_ENV_FILE:-}" ]; then
-    return 0
-  fi
-  local candidate
-  local existing
-  existing="$(existing_env_path)"
-  if runtime_writable "$existing"; then
-    ENV_PATH="$existing"
-    return 0
-  fi
-  for candidate in "/etc/obhod/obhod.env" "/opt/obhod/obhod.env" "/var/lib/obhod/obhod.env"; do
-    if runtime_writable "$candidate"; then
-      ENV_PATH="$candidate"
-      return 0
-    fi
-  done
-  return 0
-}
-
-check_dest
-pick_writable_dest
+if ! [[ "$REPO" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then die "the repository must be owner/name on GitHub"; fi
+if [ -n "$REF" ]; then
+  if ! [[ "$REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$REF" == *..* || "$REF" == *//* || "$REF" == */ ]]; then die "invalid Git reference"; fi
+fi
 need_tools
+check_dest
 say "repository: $REPO"
 say "branch: ${REF:-default}"
 say "directory: $DEST"
@@ -465,10 +420,12 @@ if [ "$DRY_RUN" = "1" ]; then
   elif command -v git >/dev/null 2>&1; then
     say "step: git clone --depth 1 https://github.com/$REPO.git"
   else
-    say "step: curl https://codeload.github.com/$REPO/tar.gz/${REF:-HEAD} and tar -xzf"
+    say "step: curl https://codeload.github.com/$REPO/tar.gz/${REF:-HEAD} and validate the source archive"
   fi
   say "step: syncing the files into $DEST"
-  if [ "$CREDS" = "1" ]; then
+  if [ "$NEEDS_CREDS" = "0" ]; then
+    say "credentials: unchanged"
+  elif [ "$CREDS" = "1" ]; then
     say "credentials: from the environment $(mask_token "$TOKEN") api_id:${API_ID:-missing} $(mask_hash "$API_HASH")"
   else
     _ep="$(existing_env_path)"
@@ -480,13 +437,7 @@ if [ "$DRY_RUN" = "1" ]; then
     fi
     say "credentials: asked in the terminal (masked as ****, first 6 chars visible while typing)"
   fi
-  if [ -n "$ENV_PATH" ]; then
-    if [ "$CREDS" = "1" ]; then
-      if write_env_file "$ENV_PATH"; then
-        say "env file: $ENV_PATH"
-      fi
-    fi
-  fi
+  if [ -n "$ENV_PATH" ]; then say "env file (not written during dry run): $ENV_PATH"; fi
   if [ "$TUI" = "1" ] && [ "$HAS_INSTALLER_ARGS" = "0" ] && [ "$CREDS" = "0" ]; then
     say "screen: python3 $DEST/Storage/obhod_setup.py"
   fi
@@ -494,10 +445,20 @@ if [ "$DRY_RUN" = "1" ]; then
   exit 0
 fi
 
-if [ "$NO_INSTALL" = "0" ] && [ "$CREDS" = "0" ] && ! tty_available; then
-  die "there is no terminal for the input, pass BOT_TOKEN API_ID API_HASH ADMIN_ID through the environment"
+if [ "$NO_INSTALL" = "0" ] && [ "$NEEDS_CREDS" = "1" ] && [ "$CREDS" = "0" ] && ! tty_available; then
+  _existing="$(existing_env_path)"
+  case " ${ARGS[*]} " in
+    *" --yes "*)
+      for _key in BOT_TOKEN API_ID API_HASH ADMIN_ID; do [ -n "$(env_get "$_key" "$_existing")" ] || die "there is no terminal and the existing credentials are incomplete"; done ;;
+    *) die "there is no terminal for the input, pass BOT_TOKEN API_ID API_HASH ADMIN_ID through the environment" ;;
+  esac
 fi
 
+if [ -n "$SRC_DIR" ] && [ ! -f "$SRC_DIR/Storage/obhod_install.sh" ]; then die "there is no Storage/obhod_install.sh in $SRC_DIR"; fi
+pick_writable_dest
+check_dest
+validate_source_destination
+acquire_source_lock
 detach_stdin
 echo_off
 fetch_source
@@ -515,8 +476,6 @@ fi
 if [ "$TUI" = "1" ] && [ "$HAS_INSTALLER_ARGS" = "0" ] && [ "$CREDS" = "0" ] && tty_available; then
   PY_BIN="$(command -v python3 || true)"
   if [ -n "$PY_BIN" ] && [ -f "$DEST/Storage/obhod_setup.py" ]; then
-    install_helper
-    install_cli_wrapper
     if [ -n "$ENV_PATH" ]; then
       export OBHOD_ENV_FILE="$ENV_PATH"
     fi
@@ -534,25 +493,27 @@ fi
 INSTALL_ARGS=("${ARGS[@]}")
 if [ "$CREDS" = "1" ]; then
   if [ -z "$ENV_PATH" ]; then
-    pick_runtime_env
+    case " ${ARGS[*]} " in *" --dev "*) ;; *) ENV_PATH="$(existing_env_path)" ;; esac
   fi
-  if [ -z "$ENV_PATH" ] || ! write_env_file "$ENV_PATH"; then
-    WORK="${WORK:-$(mktemp -d)}"
-    ENV_PATH="$WORK/obhod.env"
-    write_env_file "$ENV_PATH" || die "the env file could not be written anywhere, pass --env-file to a writable path"
-    note "the system env directory is read-only, the config is passed from $ENV_PATH"
-  fi
-  INSTALL_ARGS+=("--env-file=$ENV_PATH" "--yes")
-  unset BOT_TOKEN API_ID API_HASH ADMIN_ID OBHOD_TOKEN OBHOD_API_ID OBHOD_API_HASH OBHOD_ADMIN_ID
+  INSTALL_ARGS+=("--yes")
   say "credentials: from the environment $(mask_token "$TOKEN") api_id:${API_ID:-missing} admin:${ADMIN_ID:-missing}"
-else
+  if [ -n "$TOKEN" ]; then export OBHOD_INSTALL_TOKEN="$TOKEN"; fi
+  if [ -n "$API_ID" ]; then export OBHOD_INSTALL_API_ID="$API_ID"; fi
+  if [ -n "$API_HASH" ]; then export OBHOD_INSTALL_API_HASH="$API_HASH"; fi
+  if [ -n "$ADMIN_ID" ]; then export OBHOD_INSTALL_ADMIN_ID="$ADMIN_ID"; fi
+  unset BOT_TOKEN API_ID API_HASH ADMIN_ID OBHOD_TOKEN OBHOD_API_ID OBHOD_API_HASH OBHOD_ADMIN_ID
+elif [ "$NEEDS_CREDS" = "1" ]; then
   _ep2="$(existing_env_path)"
   if [ -f "$_ep2" ]; then
     say "existing config at $_ep2 - press enter to keep current values ($(mask_token "$(env_get BOT_TOKEN "$_ep2")") / $(mask_hash "$(env_get API_HASH "$_ep2")"))"
     say "current services will be kept"
   fi
-  say "credentials: asked in the terminal (masked as ****)"
+  say "credentials: existing values or terminal input (masked as ****)"
+else
+  unset BOT_TOKEN API_ID API_HASH ADMIN_ID OBHOD_TOKEN OBHOD_API_ID OBHOD_API_HASH OBHOD_ADMIN_ID
+  say "credentials: unchanged"
 fi
+if [ -n "$ENV_PATH" ]; then INSTALL_ARGS+=("--env-file=$ENV_PATH"); fi
 
 say "starting the installer"
 if [ -t 0 ]; then
@@ -564,8 +525,7 @@ else
 fi
 
 echo_on
-install_helper
-install_cli_wrapper
+unset OBHOD_INSTALL_TOKEN OBHOD_INSTALL_API_ID OBHOD_INSTALL_API_HASH OBHOD_INSTALL_ADMIN_ID
 say "done, check the service with systemctl status obhod (or run: obhod)"
 say "to update later run this script again with the same keys"
 say "sources on the server: $DEST"

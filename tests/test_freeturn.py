@@ -91,9 +91,10 @@ def test_relay_peer_parser_accepts_only_turn_log_endpoints(monkeypatch: pytest.M
         "relay_log_text",
         lambda tail: "client 198.51.100.1 connected\nclient relay: 9.9.9.9\nrelay peer 8.8.8.8:3478\nTURN endpoint [2001:4860:4860::8888]:3478\nrelay server relay.example.org:3478\n",
     )
+    monkeypatch.setattr(agent, "verified_relay_sockets", lambda: {("8.8.8.8", 3478), ("2001:4860:4860::8888", 3478)})
     assert agent.relay_peers({"tail": "512"}) == {
         "addresses": ["8.8.8.8", "2001:4860:4860::8888"],
-        "hosts": ["relay.example.org"],
+        "hosts": [],
     }
 
 
@@ -339,7 +340,8 @@ def test_complete_link_adds_transport_and_arq_profile() -> None:
 
 
 @pytest.mark.asyncio
-async def test_control_apply_raw_response_probes_and_keeps_fresh_owner_link() -> None:
+async def test_control_apply_raw_response_probes_and_keeps_fresh_owner_link(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(freeturn.releases, "latest_tag", lambda *args: pytest.fail("a pinned mock apply must not request release metadata"))
     fresh_key = "b" * 64
     owner_uri = encode_link(
         {
@@ -377,7 +379,7 @@ async def test_control_apply_raw_response_probes_and_keeps_fresh_owner_link() ->
 
     shell = SequenceShell()
     control = FtControl(shell=shell, version=freeturn.FALLBACK_VERSION)
-    state = await control.apply(FtConfig(method="docker", backend="new", listen_port=56696))
+    state = await control.apply(FtConfig(method="docker", backend="new", listen_port=56696, version=FT_FALLBACK_VERSION))
     assert state.installed is True
     assert state.running is True
     assert state.key_present is True
@@ -400,7 +402,7 @@ def test_healer_does_not_automatically_add_a_freeturn_input_accept_rule() -> Non
     start = body.index("heal_system() {")
     end = body.index("\nunit_runtime() {", start)
     healer = body[start:end]
-    assert "FreeTurn trusted-peer firewall remains authoritative" in healer
+    assert any(note in healer for note in ("FreeTurn trusted-peer firewall remains authoritative", "existing routing runtimes and firewall are preserved"))
     for marker in ("ufw allow", "firewall-cmd --add-port", "iptables -I INPUT", "nft insert rule"):
         assert marker not in healer
 
@@ -449,15 +451,16 @@ async def test_control_sends_the_pinned_script_flags(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.asyncio
-async def test_control_apply_passes_the_key_only_when_given() -> None:
+async def test_control_apply_passes_the_key_only_when_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(freeturn.releases, "latest_tag", lambda *args: pytest.fail("a pinned mock apply must not request release metadata"))
     shell = FakeShell(ok_envelope({"installed": True}))
     control = FtControl(shell=shell, version=freeturn.FALLBACK_VERSION)
-    await control.apply(FtConfig(listen_port=56123))
+    await control.apply(FtConfig(listen_port=56123, version=FT_FALLBACK_VERSION))
     assert not any("--obf-key" in item for item in shell.calls[-1][0])
-    await control.apply(FtConfig(listen_port=56123), obf_key="a" * 64)
+    await control.apply(FtConfig(listen_port=56123, version=FT_FALLBACK_VERSION), obf_key="a" * 64)
     assert any("--obf-key=" + "a" * 64 in item for item in shell.calls[-1][0])
     with pytest.raises(FtError):
-        await control.apply(FtConfig(listen_port=56123), obf_key="short")
+        await control.apply(FtConfig(listen_port=56123, version=FT_FALLBACK_VERSION), obf_key="short")
 
 
 @pytest.mark.asyncio
@@ -523,8 +526,9 @@ def test_agent_parses_arguments() -> None:
         module.parse_argv(["probe", "name=phone"])
 
 
-def test_agent_builds_the_script_command_line() -> None:
+def test_agent_builds_the_script_command_line(monkeypatch: pytest.MonkeyPatch) -> None:
     module = load_agent()
+    monkeypatch.setattr(module, "api_tag", lambda *args: pytest.fail("argument building without a version must not request release metadata"))
     argv = module.command_argv("apply", {"method": "systemd", "listen_port": "56123", "obf_profile": "rtpopus3", "wg_net": "10.13.13.0/24"})
     assert argv == ["apply", "--method=systemd", "--listen_port=56123".replace("_", "-"), "--wg-net=10.13.13.0/24", "--obf-profile=rtpopus3"]
     with pytest.raises(module.AgentError):
@@ -1372,6 +1376,7 @@ def test_runtime_drift_auto_reapplies_and_checks_udp_listener_in_tcp_mode(monkey
     monkeypatch.setattr(module, "INSTALL_ROOT", str(root))
     monkeypatch.setattr(module, "read_install_conf", lambda: dict(installed))
     monkeypatch.setattr(module, "ensure_runtime_network", lambda installed: None)
+    monkeypatch.setattr(module, "lifecycle_ownership_preflight", lambda: None)
     monkeypatch.setattr(module, "run_script", fake_run_script)
     monkeypatch.setattr(module, "port_listening", fake_port_listening)
     monkeypatch.setattr(module, "read_client_links", lambda: {})
@@ -1383,3 +1388,89 @@ def test_runtime_drift_auto_reapplies_and_checks_udp_listener_in_tcp_mode(monkey
     assert proto_checks and all(proto == "udp" for _p, proto in proto_checks)
 
 
+
+
+def test_relay_socket_snapshot_requires_owned_connected_udp_and_same_pid(monkeypatch):
+    agent=load_agent()
+    monkeypatch.setattr(agent,"read_install_conf",lambda: {"INSTALL_METHOD":"systemd","LISTEN_PORT":"56123"})
+    monkeypatch.setattr(agent,"relay_main_pid",lambda: (42,"123"))
+    lines="\n".join([
+        'ESTAB 0 0 10.1.2.3:56123 87.1.2.3:3478 users:(("server",pid=42,fd=15))',
+        'ESTAB 0 0 10.1.2.3:56123 87.1.2.4:3478 users:(("other",pid=420,fd=16))',
+        'UNCONN 0 0 10.1.2.3:56123 87.1.2.5:3478 users:(("server",pid=42,fd=17))',
+        'ESTAB 0 0 10.1.2.3:56124 87.1.2.6:3478 users:(("server",pid=42,fd=18))',
+        'ESTAB 0 0 10.1.2.3:56123 10.1.2.5:3478 users:(("server",pid=42,fd=19))',
+    ])
+    monkeypatch.setattr(agent,"run_tool",lambda argv,timeout: (0,lines))
+    assert agent.verified_relay_sockets()==set()
+    lines="\n".join(line for line in lines.splitlines() if "pid=420" not in line and "87.1.2.5" not in line)
+    monkeypatch.setattr(agent,"run_tool",lambda argv,timeout:(0,lines))
+    assert agent.verified_relay_sockets()=={("87.1.2.3",3478)}
+    identities=iter([(42,"123"),(42,"124")])
+    monkeypatch.setattr(agent,"relay_main_pid",lambda:next(identities))
+    assert agent.verified_relay_sockets()==set()
+
+
+def test_relay_log_must_match_exact_active_socket_endpoint(monkeypatch):
+    agent=load_agent()
+    monkeypatch.setattr(agent,"verified_relay_sockets",lambda:{("87.1.2.3",3478)})
+    monkeypatch.setattr(agent,"relay_log_text",lambda _tail: "relay peer 87.1.2.3:3479\nrelay endpoint attacker.example:3478\nrelay peer 87.1.2.4:3478")
+    assert agent.relay_peers({})=={"addresses":[],"hosts":[]}
+
+
+@pytest.mark.parametrize("scenario,expected",[("active","active"),("foreign","inactive"),("empty","inactive"),("missing_owner","unknown"),("changed_pid","unknown"),("failed_service","inactive"),("command_error","unknown")])
+def test_turn_listener_snapshot_distinguishes_confirmed_loss_and_unknown(monkeypatch,scenario,expected):
+    agent=load_agent()
+    config={"INSTALL_METHOD":"systemd","BACKEND":"new","PROXY_MODE":"udp","LISTEN_PORT":"56123"}
+    monkeypatch.setattr(agent,"turn_listener_config",lambda:config)
+    own='UNCONN 0 0 0.0.0.0:56123 0.0.0.0:* users:(("server",pid=42,fd=7))'
+    foreign='UNCONN 0 0 0.0.0.0:56123 0.0.0.0:* users:(("other",pid=99,fd=7))'
+    rows={"foreign":own+"\n"+foreign,"empty":"","missing_owner":"UNCONN 0 0 0.0.0.0:56123 0.0.0.0:*"}.get(scenario,own)
+    identities=iter([(42,"1"),(42,"2")]) if scenario=="changed_pid" else None
+    monkeypatch.setattr(agent,"relay_main_pid",lambda:next(identities) if identities else (42,"1"))
+    def run(argv,timeout):
+        if argv[0]=="ss": return (1,"") if scenario=="command_error" else (0,rows)
+        if scenario=="failed_service":return 0,"MainPID=0\nLoadState=loaded\nActiveState=failed"
+        return 0,"MainPID=42\nLoadState=loaded\nActiveState=active"
+    monkeypatch.setattr(agent,"run_tool",run)
+    assert agent.turn_listener_snapshot({})==({"state":"active","port":56123,"method":"systemd","backend":"new","mode":"udp"} if expected=="active" else {"state":expected,"port":0})
+
+
+def test_turn_listener_rpc_is_read_only_and_strict():
+    import asyncio
+    shell=FakeShell(ok_envelope({"state":"active","port":56123,"method":"systemd","backend":"new","mode":"udp"}))
+    control=FtControl(shell)
+    assert asyncio.run(control.turn_listener_scope())==("active",56123,"systemd","new","udp")
+    assert "turn-listener" in shell.calls[0][0]
+    shell=FakeShell(ok_envelope({"state":"active","port":"56123"}))
+    with pytest.raises(FtError):asyncio.run(FtControl(shell).turn_listener_scope())
+
+
+def test_absent_config_and_checked_empty_unit_inventory_confirms_inactive(monkeypatch):
+    agent=load_agent()
+    monkeypatch.setattr(agent,"turn_listener_config",lambda:None)
+    def run(argv,timeout):
+        if argv[1]=="show": return 1,""
+        return 0,""
+    monkeypatch.setattr(agent,"run_tool",run)
+    assert agent.turn_listener_snapshot({})=={"state":"inactive","port":0}
+    monkeypatch.setattr(agent,"run_tool",lambda argv,timeout:(1,"") if argv[1] in {"show","list-unit-files"} else (0,""))
+    assert agent.turn_listener_snapshot({})=={"state":"unknown","port":0}
+
+
+def test_external_tcp_mode_still_uses_udp_listener(monkeypatch):
+    agent=load_agent()
+    config={"INSTALL_METHOD":"systemd","BACKEND":"external","PROXY_MODE":"tcp","LISTEN_PORT":"56123"}
+    monkeypatch.setattr(agent,"turn_listener_config",lambda:config)
+    monkeypatch.setattr(agent,"relay_main_pid",lambda:(42,"1"))
+    def run(argv,timeout):
+        if argv[0]=="ss":
+            assert "-Huanp" in argv
+            return 0,'UNCONN 0 0 0.0.0.0:56123 0.0.0.0:* users:(("server",pid=42,fd=7))'
+        return 0,"MainPID=42\nLoadState=loaded\nActiveState=active"
+    monkeypatch.setattr(agent,"run_tool",run)
+    assert agent.turn_listener_snapshot({})=={"state":"active","port":56123,"method":"systemd","backend":"external","mode":"tcp"}
+    data={"installed":True,"running":True,"config":{"listen_port":56123,"mode":"tcp"}}
+    monkeypatch.setattr(agent,"port_listening",lambda port,proto:port==56123 and proto=="udp")
+    agent.listener_snapshot(data,"probe",config)
+    assert data["listening"] and data["listen_ports"]==[56123]

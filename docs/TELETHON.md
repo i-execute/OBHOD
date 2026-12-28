@@ -1,0 +1,53 @@
+# Telegram transport: Telethon migration
+
+OBHOD uses Telethon 1.46.0 and MTProto for bot authentication, message intake, callback queries, inline queries and chosen inline results. The regular bot runtime no longer needs the previous Telegram client library.
+
+## Upgrade and state
+
+1. Keep the existing `BOT_TOKEN`, `API_ID`, `API_HASH`, `ADMIN_ID` and state directory. No Xray or FreeTurn client configuration changes are required for the transport upgrade.
+2. Use the normal installer or bot updater, including dependency installation. `run.sh` detects a virtual environment missing the new runtime and installs `requirements.txt` before starting. Do not select `--skip-deps` for the first upgrade unless the required versions are already installed. The command-line installer stages dependencies and source in an isolated runtime before changing an existing installation, and restores the previous payload/runtime if activation fails and the new service is confirmed stopped. If the stop cannot be confirmed, rollback is blocked and the private recovery snapshot is retained; resolve the service before retrying. Persistent state is not automatically reverted. Keep a private state backup before upgrading or downgrading, since an older runtime can omit newer settings when saving. The older `run.sh bootstrap` entry point refuses to overwrite an existing installation; use the transactional installer for updates.
+3. The first launch authenticates this bot with the configured token and creates a new SQLite session in `OBHOD_STATE_DIR/telegram-sessions/`. The session basename follows `OBHOD_SESSION` (default `obhod`), with a `telethon`, bot ID and irreversible token fingerprint suffix. Updating with the same token reuses its native session. Changing the token uses a distinct session. Existing old client session files are not changed or removed.
+4. Session files are private (mode `0600`), including SQLite sidecars; the dedicated session directory is mode `0700`. Its enclosing state directory must not be writable by other users or resolve through symbolic links. A session authenticated as a different user or bot is rejected before dispatching commands.
+5. Keep inline mode enabled in BotFather. The installer/preflight may still query the public Bot API `getMe` endpoint before dependencies are present; those health checks are not part of bot runtime transport.
+6. Use dedicated state and log directories outside the install prefix. The installer marks new or empty custom directories before use. Legacy nonempty custom directories without an ownership marker remain usable for updates, but recursive wipe is refused. Review and back up their contents before manually removing only the intended OBHOD files. An uninstall refuses to remove the install prefix while stored state, configuration or logs live inside it; move those data paths first.
+
+If `OBHOD_DC_HOST` and `OBHOD_DC_PORT` are configured, they seed a new session's initial MTProto connection. An authenticated session retains its Telegram-selected data center, so a legitimate DC migration is not overwritten on restart.
+
+## Native interface
+
+The existing rich HTML is encoded as `InputRichMessageHTML` and carried in `messages.sendMessage`, `messages.editMessage`, `messages.editInlineBotMessage` and inline article results. Rich headings, tables, details, buttons, copy controls, icons and inline text entry remain represented in the native wire payload.
+
+Only a deterministic rejection of the rich representation may trigger a fallback to ordinary text/entities and native inline keyboards. That fallback expands collapsed sections and flattens tables into readable text; rich colors and button placement inside tables are not available in ordinary messages. Callback, inline-query, URL and copy controls remain interactive. A network timeout does not retry the same send as a different message.
+
+Inline edits use the data center included in the inline message identifier, and callback edits clear stale external keyboards when the replacement supplies none.
+
+## Layout
+
+- `BOT/telegram.py`: authenticated client/session lifecycle, updates and delivery.
+- `BOT/telegram_payloads.py`: explicit native TL payload construction and bounded fallback formatting.
+- `BOT/rich.py`: local rich HTML content object.
+- `BOT/screen_parts/`: reusable common view and independently importable update and diagnostic protection screens; existing `BOT/screens.py` and `BOT/dscreens.py` remain public facades.
+
+## Local verification
+
+Install `requirements.txt` and `requirements-dev.txt` in a clean Python 3.13 environment. Run `python -m pytest -q tests/test_telethon_transport.py`. The tests use native Telethon TL serialization with local fixture clients, not a Telegram account, and cover direct sends, ordinary and inline edits, inline answers, callback/chosen updates, command/photo operations, failure handling and protected session storage. The systemd unit waits for the native client to authenticate the configured bot before receiving `READY=1`; the installer checks a stable active main process before discarding the rollback generation. A real login, deployed bot, and client-side rich rendering require a private live verification after installing on the owner's server. The service startup limit is 720 seconds because protected route reconciliation can require up to 100 seconds for Xray and 450 seconds for FreeTurn before Telegram authentication. READY is still emitted only after the configured bot authenticates. Detached update supervision allows 840 seconds per restart, 120 seconds for stop or application verification, and 2400 seconds overall for rollback and verification. These are maximum budgets, not fixed waits. Use the command-line installer for the first upgrade from a version with the previous shorter restart budgets; an already running older updater cannot extend its own detached supervisor timeout.
+
+References: [Telethon sessions](https://docs.telethon.dev/en/stable/concepts/sessions.html), [Telethon events](https://docs.telethon.dev/en/stable/quick-references/events-reference.html), [Telegram rich messages](https://core.telegram.org/bots/features), [Telegram inline routing](https://core.telegram.org/api/bots/inline).
+
+## Subscription provider migration
+
+Xray subscriptions are published through Tailscale Funnel. Configure Tailscale in the subscription screen and keep the existing subscription URL when refreshing profiles or updating OBHOD.
+
+The aggregate keyed subscription URL and subscription, Tailscale and SOCKS5 configuration values are restricted to the owner's private bot chat. The keyed path is a bearer credential, not encryption. Existing explicit direct VLESS links and FreeTurn client exports remain available in authorized group workflows; they contain client credentials and should only be shared with the intended audience.
+
+Telegram Serverless publication is retired. Upgrades leave existing Tailscale subscription paths, client credentials and ports unchanged. The old cloud token file, if present, is not read or used. If you previously published a static subscription to Telegram Serverless, revoke that old deployment in its owner console and remove its URL from your clients. An application update cannot revoke an already published external file.
+
+## Dynamic subscription names
+
+Edit the subscription name in the Telegram subscription screen; the manual name is retained separately from the route label. Each Xray profile displays `[PROXY ON]` for a currently verified SOCKS5 exit, `[PROXY OFF]` when direct egress is selected or an explicitly permitted fallback is active, or `[OFF]` when the selected proxy has no currently verified usable exit, including unknown or expired health or route evidence. A country flag is shown only with a verified external IPv4 and country; `[OFF]` has no flag. An aggregate with different statuses uses `[MIXED]` without a flag; a shared status with different or unknown countries also has no group flag. Each profile retains its own label. These labels are observations, not proof that client traffic is flowing or blocked. The actual route and optional fallback are enforced per connection, independent of subscription refresh. The updated label appears when the client reloads the same subscription URL.
+
+Manual names support up to 40 letters, numbers, ordinary spaces, dots, underscores or hyphens. The full stored name is not shortened by client display constraints. [INCY's subscription management documentation](https://docs.incy.cc/app-management/) specifies a 25-character display name limit, so INCY may shorten the combined status, flag and name. OBHOD publishes the full configured text through the UTF-8 Base64 `Profile-Title` header and updates profile remarks in subscription content. If unusually large transport options leave little room in a VLESS URI, OBHOD shortens only the display remark to preserve the existing valid connection; persisted names and transport credentials remain unchanged. When the transport URI itself exceeds 4096 characters, the compact text endpoint cannot represent that profile. Its complete Xray configuration remains available at the same keyed URL with `/json` appended. The group status includes both text and JSON-only profiles; `/info` reports `textCount` and `configCount` separately. An authenticated subscription with valid JSON profiles but no representable text links returns 406 (Not Acceptable), not a missing-subscription response; use the explicit JSON URL in a compatible client. Text endpoint verification does not imply JSON client compatibility.
+
+Use the unchanged keyed path (two independent cryptographically random 64-character URL-safe segments). A new installation selects a free random local backend port; established subscription URLs and backend ports are preserved. Tailscale Funnel offers only public HTTPS ports 443, 8443 and 10000, so the public port is selected once from that set, not arbitrarily rotated. [Tailscale Funnel documentation](https://tailscale.com/docs/features/tailscale-funnel). Verify the returned subscription over the exact HTTPS endpoint when client configurations are present; a configured listener alone is not proof of public reachability.
+
+INCY interprets `Profile-Update-Interval` in whole hours, and client settings or OS scheduling may override the provider interval. Some clients retain a locally assigned subscription group name, so per-node remarks are the portable fallback. OBHOD does not implement an INCY Premium verified-domain push service; the new metadata is available on the next client reload. See [INCY subscription management](https://docs.incy.cc/app-management/).

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,26 @@ from BOT.store import State
 from BOT import update
 from BOT.update import TAG_RE, UpdateError, Updater
 from BOT.xray import XrayState
+
+
+class FakeSystemdTools:
+    def __getattr__(self, name):
+        return getattr(shutil, name)
+
+    def which(self, name, *args, **kwargs):
+        if name in {"systemctl", "systemd-run"}:
+            return "/fixture/bin/" + name
+        return shutil.which(name, *args, **kwargs)
+
+
+@pytest.fixture(autouse=True)
+def fake_systemd_tool_availability(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(update, "shutil", FakeSystemdTools())
+
+
+@pytest.fixture(autouse=True)
+def private_update_stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OBHOD_STAGE_DIR", str(tmp_path / "stage"))
 
 
 class FakeShell:
@@ -39,7 +60,7 @@ class FakeShell:
 def build(root: Path, answers: dict[str, tuple[int, str]] | None = None, compile_code: int = 0) -> tuple[Updater, FakeShell]:
     root.mkdir(parents=True, exist_ok=True)
     (root / "BOT").mkdir(exist_ok=True)
-    (root / "requirements.txt").write_text("goygram\n", encoding="utf-8")
+    (root / "requirements.txt").write_text("telethon\n", encoding="utf-8")
     shell = FakeShell(answers, compile_code)
     updater = Updater(shell=shell, root=root, state_dir=root / "state")
     return updater, shell
@@ -229,7 +250,7 @@ def test_a_symlinked_marker_is_refused(tmp_path: Path) -> None:
     marker.symlink_to(outside)
     assert updater.marker() == {}
     updater.write_marker({"pending": True})
-    assert not marker.is_symlink()
+    assert marker.is_symlink()
     assert json.loads(marker.read_text(encoding="utf-8"))["pending"] is True
 
 
@@ -423,13 +444,13 @@ def test_reinstall_runs_get_sh_and_reports_tail(tmp_path: Path, monkeypatch: pyt
     reinstall_calls = [item for item in launched if "--unit=obhod-reinstall" in item]
     assert reinstall_calls and "--property=Type=oneshot" in " ".join(reinstall_calls[0])
     timer = [item for item in launched if "--unit=obhod-self-update-timer" in item]
-    assert timer and "systemctl" in timer[0] and "restart" in timer[0]
+    assert not timer
 
 
 def test_reinstall_failure_raises_with_tail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(update, "fetch_get_body", lambda url, timeout=0: "bash /opt/obhod-src/Storage/obhod_install.sh install")
     monkeypatch.setattr(update.shutil, "which", lambda name: None)
-    shell = FakeShell({"get.sh": (2, "curl: (28) timeout")})
+    shell = FakeShell({"get-": (2, "curl: (28) timeout")})
 
     updater = Updater(shell=shell, root=tmp_path / "src", state_dir=tmp_path / "state")
     with pytest.raises(UpdateError) as exc:
@@ -450,9 +471,8 @@ def test_reinstall_prefers_the_detached_unit(tmp_path: Path, monkeypatch: pytest
     assert "--no-block" in launched[0]
     reinstall_calls = [item for item in launched if "--unit=obhod-reinstall" in item]
     restart_calls = [item for item in launched if "--unit=obhod-self-update-timer" in item]
-    assert reinstall_calls and restart_calls
-    assert "systemctl" in restart_calls[0] and "restart" in restart_calls[0]
-    assert not [item for item in shell.calls if "bash" == item[0] and any("get.sh" in part for part in item)]
+    assert reinstall_calls and not restart_calls
+    assert not [item for item in shell.calls if "bash" == item[0] and any("get-" in part for part in item)]
 
 
 def test_a_plain_restart_is_queued_without_blocking_the_bot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -674,7 +694,7 @@ files updated in /opt/obhod-src
 def test_the_blocked_reason_names_the_system_path() -> None:
     assert update.code_blocked("/etc/obhod/obhod.env: Read-only file system") == "blocked"
     assert update.code_blocked("cp: cannot create '/opt/obhod/BOT/app.py': Read-only file system") == "blocked"
-    assert update.code_blocked("ModuleNotFoundError: no module named goygram") == ""
+    assert update.code_blocked("ModuleNotFoundError: no module named telethon") == ""
     assert "/etc/obhod" in update.plain_error("/etc/obhod/obhod.env: Read-only file system")
     assert update.plain_error("cp: read-only file system") != "a file is on a read-only mount, the unit needs the write access to the install directory"
 
@@ -790,7 +810,11 @@ def test_fetch_get_falls_back_to_mirror_and_blocks_evil_redirect(tmp_path: Path,
             return b"echo pwn"
 
     monkeypatch.undo()
-    monkeypatch.setattr(update.urllib.request, "urlopen", lambda req, timeout=0: EvilRedirect())
+    class FakeOpener:
+        def open(self, req, timeout=0):
+            return EvilRedirect()
+
+    monkeypatch.setattr(update, "get_download_opener", lambda: FakeOpener())
     with pytest.raises(UpdateError) as caught:
         update.fetch_get_body(update.GET_URL)
     assert "redirect" in caught.value.message

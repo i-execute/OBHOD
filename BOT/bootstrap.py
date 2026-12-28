@@ -71,15 +71,20 @@ class BootstrapPlan:
         return SshSettings()
 
     def validate(self) -> None:
-        safe_path(self.install_dir, "the install directory")
-        safe_path(self.state_dir, "the state directory")
-        for name, value in (("BOT_TOKEN", self.token), ("API_HASH", self.api_hash)):
-            if any(char in value for char in "\n\r\x00") or "OBHODENV" in value or "OBHODUNIT" in value:
-                raise BootstrapError("%s contains a forbidden character" % name)
-        if not str(self.api_id).isdigit() or int(self.api_id) <= 0:
+        root = Path(safe_path(self.install_dir, "the install directory"))
+        state = Path(safe_path(self.state_dir, "the state directory"))
+        if root == state or root in state.parents or state in root.parents:
+            raise BootstrapError("the install and state directories must not overlap")
+        if not isinstance(self.token, str) or not re.fullmatch(r"[0-9]{1,16}:[A-Za-z0-9_-]+", self.token) or not 1 <= int(self.token.split(":", 1)[0]) < 2**52:
+            raise BootstrapError("BOT_TOKEN must be a valid Telegram bot token")
+        if not isinstance(self.api_hash, str) or not re.fullmatch(r"[A-Fa-f0-9]{32}", self.api_hash):
+            raise BootstrapError("API_HASH must contain 32 hexadecimal characters")
+        if not str(self.api_id).isdigit() or not 1 <= int(self.api_id) <= 2147483647:
             raise BootstrapError("API_ID must be a positive number")
-        if not str(self.admin_id).isdigit() or int(self.admin_id) < 0:
+        if not str(self.admin_id).isdigit() or not 0 <= int(self.admin_id) < 2**52:
             raise BootstrapError("ADMIN_ID must be a number, zero means the first user claims it")
+        if not isinstance(self.python, str) or not re.fullmatch(r"(?:/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*|[A-Za-z0-9._-]+)", self.python) or ".." in self.python.split("/"):
+            raise BootstrapError("the Python executable must be a simple path")
 
     def env_text(self) -> str:
         pairs = [
@@ -93,12 +98,13 @@ class BootstrapPlan:
         return "\n".join(f"{name}={value}" for name, value in pairs) + "\n"
 
 
-SAFE_PATH = re.compile(r"^/[A-Za-z0-9._/-]{1,120}$")
+SAFE_PATH = re.compile(r"^(?:/[A-Za-z0-9._-]+)+$")
+SHARED_PATHS = {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var", "/var/lib", "/var/log", "/var/tmp"}
 
 
 def safe_path(value: str, label: str) -> str:
     text = str(value or "").strip()
-    if not SAFE_PATH.match(text) or ".." in text.split("/"):
+    if not SAFE_PATH.fullmatch(text) or text in SHARED_PATHS or len(text) > 120 or any(part in (".", "..") for part in text.split("/")):
         raise BootstrapError("%s must be a simple absolute path" % label)
     return text
 
@@ -149,7 +155,10 @@ UNIT_TEMPLATE = (
     "Wants=network-online.target\n"
     "\n"
     "[Service]\n"
-    "Type=simple\n"
+    "Type=notify\n"
+    "NotifyAccess=main\n"
+    "TimeoutStartSec=720\n"
+    "TimeoutStopSec=90\n"
     "WorkingDirectory={root}\n"
     "EnvironmentFile={env}\n"
     "Environment=HOME=/root\n"
@@ -172,9 +181,11 @@ UNIT_TEMPLATE = (
     "RestrictNamespaces=true\n"
     "LockPersonality=true\n"
     "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK\n"
-    "ReadWritePaths={state} /var/log /root/.goygram -/etc/fail2ban -/etc/ssh -/etc/systemd/system -/usr/local/bin -/usr/local/etc/xray -/usr/local/share/xray -/var/lib/xray-manager -/root/.ssh -/home -/opt -/var/tmp/obhod-stage -/etc/obhod -"
+    "ReadWritePaths={state} /var/log -/etc/fail2ban -/etc/ssh -/etc/systemd/system -/usr/local/bin -/usr/local/etc/xray -/usr/local/share/xray -/var/lib/xray-manager -/root/.ssh -/home -/opt -/var/tmp/obhod-stage -/etc/obhod -"
     + FT_TUN_DIR
     + " -/etc/sysctl.d -/etc/ufw -/etc/firewalld -/var/lib/tailscale -/run/tailscale\n"
+    "StateDirectory=obhod\n"
+    "StateDirectoryMode=0700\n"
     "LogsDirectory=obhod\n"
     "LogsDirectoryMode=0700\n"
     "\n"
@@ -184,18 +195,25 @@ UNIT_TEMPLATE = (
 
 
 def install_script(plan: BootstrapPlan, phase: str = "deps") -> str:
+    plan.validate()
     t = tr()
     head = [
         "set -euo pipefail",
+        "set +x",
+        "umask 077",
         "ROOT=" + shlex.quote(safe_path(plan.install_dir, "the install directory")),
         "STATE=" + shlex.quote(safe_path(plan.state_dir, "the state directory")),
         f"ENV_FILE={ENV_FILE}",
         f"UNIT={UNIT_PATH}",
-        f'PY="${{PYTHON:-{plan.python}}}"',
+        "DEFAULT_PY=" + shlex.quote(plan.python),
+        'PY="${PYTHON:-$DEFAULT_PY}"',
         'if [ "$(id -u)" != "0" ]; then ' + _printf(t("BOOT_ROOT_FIRST")) + "; exit 1; fi",
         'if ! command -v "$PY" >/dev/null 2>&1; then ' + _printf(t("BOOT_NO_PYTHON")) + "; exit 1; fi",
+        '"$PY" -c "import sys; sys.exit(0 if sys.version_info >= (3, 13) else 1)" || { printf "%s\\n" "Python 3.13 or newer is required" >&2; exit 1; }',
+        'if [ -e "$ENV_FILE" ] || [ -L "$ENV_FILE" ] || [ -e "$UNIT" ] || [ -L "$UNIT" ]; then printf "%s\n" "existing OBHOD installation detected; use the transactional installer update" >&2; exit 1; fi',
+        'if [ "$(realpath -m "$ROOT")" != "$ROOT" ] || [ "$(realpath -m "$STATE")" != "$STATE" ]; then printf "%s\n" "unsafe install or state directory" >&2; exit 1; fi',
         'mkdir -p "$ROOT" "$STATE" "$STATE/freeturn" "$(dirname "$ENV_FILE")"',
-        'mkdir -p -m 700 /root/.goygram /root/.ssh /var/tmp/obhod-stage ' + FT_TUN_DIR,
+        'mkdir -p -m 700 /root/.ssh /var/tmp/obhod-stage ' + FT_TUN_DIR,
         'mkdir -p /etc/fail2ban/filter.d /etc/fail2ban/jail.d /etc/fail2ban/action.d /etc/ssh/sshd_config.d /etc/sysctl.d',
         'mkdir -p /usr/local/bin /usr/local/etc/xray /usr/local/share/xray /etc/systemd/system /opt/free-turn-proxy',
         'mkdir -p /var/lib/xray-manager /var/log/xray /var/log/obhod',
@@ -205,26 +223,31 @@ def install_script(plan: BootstrapPlan, phase: str = "deps") -> str:
     if phase == "deps":
         lines.extend(
             [
-                'rm -rf "$ROOT/.venv"',
+                'if [ -e "$ROOT/.venv" ] || [ -L "$ROOT/.venv" ]; then printf "%s\\n" "existing runtime detected; use the transactional installer update" >&2; exit 1; fi',
                 '"$PY" -m venv "$ROOT/.venv"',
                 '"$ROOT/.venv/bin/pip" install --quiet --upgrade pip',
                 '"$ROOT/.venv/bin/pip" install --quiet -r "$ROOT/requirements.txt"',
+                '(cd "$ROOT" && .venv/bin/python -B -c "from telethon.tl.types import InputRichMessageHTML; from BOT.telegram import TelethonTransport; import BOT.app")',
                 _printf(t("BOOT_DEPS_DONE")),
             ]
         )
     if phase == "finalize":
         lines.extend(
             [
-                'OBHOD_TAG_OLD="$(sed -n \'s/^OBHOD_TAG=//p\' "$ENV_FILE" 2>/dev/null | tail -n1)"',
-                'cat > "$ENV_FILE" <<OBHODENV',
+                'TEMP_ENV="$(mktemp "$(dirname "$ENV_FILE")/.obhod-env-XXXXXXXX")"',
+                'TEMP_UNIT="$(mktemp "$(dirname "$UNIT")/.obhod-unit-XXXXXXXX")"',
+                "trap 'rm -f -- \"$TEMP_ENV\" \"$TEMP_UNIT\"' EXIT",
+                "cat > \"$TEMP_ENV\" <<'OBHODENV'",
                 plan.env_text().rstrip("\n"),
                 "OBHODENV",
-                'if [ -n "$OBHOD_TAG_OLD" ]; then printf "OBHOD_TAG=%s\\n" "$OBHOD_TAG_OLD" >> "$ENV_FILE"; fi',
-                'chmod 600 "$ENV_FILE"',
-                'cat > "$UNIT" <<OBHODUNIT',
+                'chmod 600 "$TEMP_ENV"',
+                "cat > \"$TEMP_UNIT\" <<'OBHODUNIT'",
                 UNIT_TEMPLATE.format(root=plan.install_dir, env=ENV_FILE, state=plan.state_dir).rstrip("\n"),
                 "OBHODUNIT",
-                'chmod 644 "$UNIT"',
+                'chmod 644 "$TEMP_UNIT"',
+                'ln -T -- "$TEMP_ENV" "$ENV_FILE"',
+                'if ! ln -T -- "$TEMP_UNIT" "$UNIT"; then rm -f -- "$ENV_FILE"; exit 1; fi',
+                'rm -f -- "$TEMP_ENV" "$TEMP_UNIT"',
                 "if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then",
                 "  systemctl daemon-reload",
                 "  systemctl enable obhod.service >/dev/null 2>&1 || true",
@@ -321,10 +344,18 @@ async def run_script(shell: LocalShell, script: str, timeout: float = 600.0) -> 
 
 
 async def push_files(shell: LocalShell, blob: bytes, plan: BootstrapPlan) -> ShellOutput:
-    prepare = await shell.run_argv(
-        ["/bin/sh", "-c", f"mkdir -p {shlex.quote(plan.install_dir)} {shlex.quote(plan.state_dir)}"],
-        timeout=120,
+    root = shlex.quote(plan.install_dir)
+    state = shlex.quote(plan.state_dir)
+    command = (
+        f"ROOT={root}; STATE={state}; ENV_FILE={shlex.quote(ENV_FILE)}; UNIT={shlex.quote(UNIT_PATH)}; "
+        'if [ -e "$ENV_FILE" ] || [ -L "$ENV_FILE" ] || [ -e "$UNIT" ] || [ -L "$UNIT" ] || '
+        '{ [ -d "$ROOT" ] && [ -n "$(find "$ROOT" -mindepth 1 -maxdepth 1 -print -quit)" ]; }; then '
+        'printf "%s\\n" "existing OBHOD installation detected; use the transactional installer update" >&2; exit 1; fi; '
+        'if [ "$(realpath -m "$ROOT")" != "$ROOT" ] || [ "$(realpath -m "$STATE")" != "$STATE" ]; then '
+        'printf "%s\\n" "unsafe install or state directory" >&2; exit 1; fi; '
+        'mkdir -p "$ROOT" "$STATE"'
     )
+    prepare = await shell.run_argv(["/bin/sh", "-c", command], timeout=120)
     if prepare.code != 0:
         return prepare
     return await shell.run_argv(["/bin/tar", "-xzf", "-", "-C", plan.install_dir], stdin=blob, timeout=600)
@@ -383,7 +414,7 @@ async def bootstrap(
     plan.admin_id = admin_id
     await note(message)
     try:
-        out = await run_script(client, install_script(plan, "finalize"))
+        out = await run_script(client, install_script(plan, "finalize"), timeout=900.0)
     except ShellError as exc:
         raise BootstrapError(f"the service start did not finish: {exc.message}") from None
     if out.code != 0:

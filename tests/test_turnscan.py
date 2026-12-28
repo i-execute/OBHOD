@@ -15,12 +15,13 @@ def test_scan_results_update_allow_entries_and_filter_modat() -> None:
         now=100,
         randbelow=lambda width: 0,
         resolver=lambda host: ["1.1.1.1"] if host == "relay.example.org" else [],
+        ports=[56123],
     )
-    assert entries == ["8.8.8.8", "1.1.1.1"]
+    assert entries == ["8.8.8.8"]
     policy = antiddos.Policy(turn_allow=entries, freeturn_ports=[56123]).normalise()
     table = antiddos.nft_table(policy, rkn_v4=[], rkn_v6=[])
     assert "8.8.8.8" in table
-    assert "1.1.1.1" in table
+    assert "1.1.1.1" not in table
     assert "85.217.140.0/24" not in table
     assert state.next_scan_at == 100 + turnscan.MIN_INTERVAL
 

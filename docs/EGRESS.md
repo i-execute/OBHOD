@@ -1,0 +1,38 @@
+# Per-connection network exit
+
+OBHOD runs on the entry server (server 2). The SOCKS5 service runs on a separate exit server (server 1). Existing VLESS and FreeTurn client configurations remain pointed at server 2.
+
+| Connection | Current server | SOCKS5 exit |
+| --- | --- | --- |
+| Xray | Client → server 2 → network | Client → Xray inbound on server 2 → SOCKS5 on server 1 → network |
+| FreeTurn | Client → VK TURN → FreeTurn/WireGuard on server 2 → network | Client → VK TURN → FreeTurn/WireGuard on server 2 → transparent Xray proxy → SOCKS5 on server 1 → network |
+
+## Configure a connection
+
+Open the specific inbound in Xray, or the installed plan in FreeTurn, and select **Network**. This setting is not a subscription property. Choose the current server to use its normal connection, or Proxy to set a SOCKS5 server address and port. Username and password are optional. Confirm only after the endpoint check succeeds. Back cancels an uncommitted edit.
+
+The exit server must allow connections from the entry server; scope its firewall to that source address. SOCKS5 itself does not encrypt the transport between servers. If traffic or credentials require confidentiality on that link, place the exit service behind a suitable private or encrypted link. Do not expose an unauthenticated SOCKS5 listener to the public internet.
+
+Xray's configured DNS servers are used for its own resolver on the entry server, through a separately tagged internal DNS outbound. This is control-plane DNS, not a DNS exception for client inbounds. Proxied customer domain names are sent to SOCKS5 without entry-side resolution; client DNS datagrams follow their selected route. Direct mode can use the configured resolver. No customer inbound may reuse the internal DNS tags.
+
+A successful TCP check alone does not demonstrate UDP support. The FreeTurn proxy option checks UDP; when unsupported, UDP must remain blocked rather than fall back to the entry server. This includes DNS datagrams. The server-side IPv6 block covers IPv6 packets that enter the managed WireGuard interface; it cannot change traffic that a client routes outside its tunnel. Xray also blocks explicit IPv6 destinations for proxied inbounds without resolving customer domains on the entry server. A domain resolved by the exit server can still reach IPv6 through that exit; configure a corresponding exit-side address policy if it must be unavailable. By default, a proxy failure is an outage for the selected connection and is not authorization to change its mode automatically.
+
+## Health checks and optional fallback
+
+The per-connection **Direct fallback** setting is off by default, including migrated installations. If it is explicitly enabled, two consecutive failed proxy observations can switch only that connection to direct IPv4 egress from server 2. Two confirmed recoveries return it to the configured proxy. Switching off the fallback policy while direct fallback is active requires a safe transition away from direct egress; it does not depend on a working proxy. Runtime mode and desired proxy credentials are separate, and the original proxy is retained for recovery.
+
+The bot checks health each cycle (30 seconds between cycles, plus bounded probe and transition time). Public IPv4 is observed over TLS through the configured SOCKS5 connection using [ipify](https://www.ipify.org/) and an independent IPv4 endpoint, and separately for direct egress. Where possible the observed address is mapped to a country using [IPinfo](https://ipinfo.io/developers) and [IPWhois](https://ipwhois.io/documentation); these lookups send the observed public IP to those services. Unknown, malformed or expired observations must not produce an invented country flag. A metadata/API outage or isolated UDP failure does not authorize direct fallback. A TCP outage with a still-working UDP route is also treated as partially available, not an outage authorizing direct fallback. Unsupported UDP must not silently use the direct server route.
+
+The Xray subscription preserves the manual name, transport parameters and URL. `[PROXY ON]` means the selected SOCKS5 exit is currently verified. `[PROXY OFF]` means direct egress is selected or an explicitly permitted fallback is active. `[OFF]` means the selected proxy has no currently verified usable exit: it may be unavailable, blocked, still being checked, or its health or route evidence may be unknown or expired. A flag is included only with a verified external IPv4 and country; `[OFF]` never has a flag. These labels describe the latest server-side evidence, not proof that all client traffic is flowing or blocked. The actual route and per-connection fallback policy are enforced independently. An aggregate with different statuses uses `[MIXED]`; a shared status with different or unknown countries has no group flag. Individual profiles retain their own labels. The client sees new metadata only when it refreshes the same URL. If the bot is offline, metadata can remain stale while the dataplane uses its committed route policy. See [subscription UI and migration](TELETHON.md#dynamic-subscription-names).
+
+Automatic Xray transitions are isolated to managed per-inbound services. A legacy shared process with several active inbounds must not be automatically restarted for a single route. Use managed independent inbounds before relying on automatic fallback for such a configuration. Managed FreeTurn direct fallback requires proof that live and saved WireGuard peer allowed-address lists are IPv4-only. Otherwise it is not applied. None of these checks globally disable IPv6 or change unrelated connections.
+
+## Verification before deployment
+
+Use a separate test environment with two controlled endpoints and a client for each affected connection. Confirm the observed external address through the client, both TCP and UDP/DNS behavior, no direct egress when the exit or transparent proxy stops and direct fallback is disabled, explicit direct fallback and recovery when enabled, no IPv6 leak, no effect on a different inbound or the server's control traffic, and restoration across restart. Explicitly switch back to current server and confirm proxy-specific resources are cleaned up. Do not change client credentials or subscriptions just to switch the exit.
+
+Configuration validation, mocked command tests and real Xray validation are different levels of evidence. A successful local test suite does not establish that a specific Linux host, its firewall, network interface, provider or client has passed the live checks. FreeTurn currently has a single installed plan in OBHOD; the transparent proxy option applies to the managed systemd WireGuard backend, not an external or Docker backend. The Network setting is stored for that installed plan; other network interfaces are not changed.
+
+## Updating the shared Xray core
+
+Xray 26.12.22 requires flat SOCKS outbound settings (`address`, `port`, and optional `user`/`pass`). New FreeTurn transparent proxy configuration uses this shape, also accepted by the supported older core. A verified legacy managed FreeTurn configuration can be repaired through the existing protected reapply path while the current core still runs. Do not edit the live configuration blindly. The core installer stages the proposed executable and assets and tests saved Xray and FreeTurn configurations before committing. An incompatible saved configuration blocks installation and preserves the previous files. Publishing a binary does not restart the currently running services; verify each managed service after its explicitly requested restart. A failed or interrupted multi-file publication still requires review; this is not a crash-atomic system upgrade.
