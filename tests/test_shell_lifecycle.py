@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from BOT.shell import LocalShell, MAX_AGENT_ARG, ShellError, ShellOutput, STAGE_MARKER, agent_argv
+from BOT.shell import LocalShell, MAX_AGENT_ARG, ShellError, agent_argv
 
 
 async def await_path(path: Path) -> None:
@@ -72,27 +72,27 @@ def test_timeout_prevents_late_child_effect(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("failure", ["cancel", "error"])
-def test_staged_private_payload_removed_on_failed_spawn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
-    stage = tmp_path / "private-stage"
-    stage.touch(mode=0o600)
+def test_sudo_pipes_private_payload_on_failed_spawn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
     body = b"synthetic-private-fixture"
     shell = LocalShell()
+    target = str(tmp_path / "destination")
+    monkeypatch.setattr(LocalShell, "escalated", property(lambda self: True))
+    monkeypatch.setattr(shell, "require_root", lambda: None)
+    monkeypatch.setenv("OBHOD_STAGE_DIR", str(tmp_path))
+    shell._sudo = True
+    seen = []
 
-    async def helper(mode, args, limit):
-        return ShellOutput(text=STAGE_MARKER + json.dumps({"path": str(stage), "mode": "write"}))
-
-    async def spawn(argv, stdin, limit, cwd="", stdin_file=""):
-        assert stage.read_bytes() == body
-        assert stage.stat().st_mode & 0o777 == 0o600
+    async def spawn(argv, stdin, limit):
+        seen.append((argv, stdin))
         if failure == "cancel":
             raise asyncio.CancelledError
         raise ShellError("fixture failure")
 
-    monkeypatch.setattr(shell, "_helper", helper)
     monkeypatch.setattr(shell, "_spawn", spawn)
     with pytest.raises(asyncio.CancelledError if failure == "cancel" else ShellError):
-        asyncio.run(shell._staged(["tee", str(tmp_path / "destination")], body, 10))
-    assert not stage.exists()
+        asyncio.run(shell.run_argv(["tee", target], body, 10))
+    assert seen == [(["sudo", "-n", "--", "tee", target], body)]
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("chunked", [False, True])

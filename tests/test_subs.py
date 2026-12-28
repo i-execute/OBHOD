@@ -527,8 +527,8 @@ def test_the_agent_takes_a_large_registry_over_stdin(tmp_path: Path) -> None:
     assert base64.b64decode(big_stdin) == big
 
 
-def test_the_agent_reads_the_stdin_payload_and_reports_a_bad_one(tmp_path: Path) -> None:
-    server = tmp_path / "obhod-sub"
+def test_the_agent_reads_the_stdin_payload_and_reports_a_bad_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XRAY_ROOT", str(tmp_path))
     good = base64.b64encode(json.dumps({"entries": {}, "port": 2096}).encode())
     no_domain = subprocess.run(
         [sys.executable, str(AGENT), "sub-sync", "--registry-b64=-", "--port=2096"],
@@ -553,7 +553,7 @@ def test_the_agent_reads_the_stdin_payload_and_reports_a_bad_one(tmp_path: Path)
         timeout=60,
     )
     assert "bad_arg" in bad.stdout.decode("utf-8", "replace")
-    assert server.name in "obhod-sub"
+    assert (tmp_path / "var/lib/obhod/xray").is_dir()
 
 
 def test_a_non_iterable_link_list_is_refused_quietly() -> None:

@@ -37,7 +37,7 @@
     "BOT/rkn_transaction.py": "787d5f7184e32f38916d899c88c30fe18e15f8a364fd920f5bf843eec3b21ea8",
     "BOT/rkn_update.py": "0f2e47859de24fecfd1e2c79bb88dce698bda57208bc6088575eb0039db86040",
     "BOT/seclog.py": "63690ada1741536a6d103ae0423c17925e37b0b567e9d85fa2e1bc2cd569be21",
-    "BOT/shell.py": "ddc6abfd7cfeb737a368d489b803c2b17033001529220cd1707df980b3139f62",
+    "BOT/shell.py": "0db46f054ee4f3c49c5d7a2b58adea9a0df745ba347f0acd8d117f9d94f5e657",
     "BOT/socks5.py": "52aa09d9ee65c74c7556af33a95536c50521e0b6814a920a938f6c581fec2a39",
     "BOT/store.py": "7f9449cb68e959db4d167d9c2705ad4f9d6ce22d81f0d7634ca38d7f3c23ef8e",
     "BOT/sub_names.py": "6e04aaf5acb88260cb65daba987914ce0f99a76d1f7c434b3483cd3d3121f0d4",

@@ -309,6 +309,7 @@ def test_settings_never_keep_a_credential(tmp_path: Path) -> None:
         }
     }
     path.write_text(json.dumps(payload), encoding="utf-8")
+    path.chmod(0o600)
     ssh = Store(path).load().ssh
     assert ssh.port == 22
     for name in ("host", "user", "password", "key", "passphrase", "sudo_password", "fingerprint", "auth", "mode"):
@@ -530,6 +531,7 @@ def test_the_ui_has_no_credential_fields(tmp_path: Path) -> None:
 def test_a_state_file_cannot_add_a_credential(tmp_path: Path) -> None:
     path = tmp_path / "state.json"
     path.write_text(json.dumps({"ssh": {"host": "203.0.113.10", "password": "pw", "port": 2222}}), encoding="utf-8")
+    path.chmod(0o600)
     ssh = Store(path).load().ssh
     assert ssh.port == 2222
     assert "password" not in ssh.to_dict()
